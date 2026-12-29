@@ -1,0 +1,19 @@
+name = "bedstone-eval-worker"
+main = "../../dist/workers/eval-worker.js"
+compatibility_date = "2025-05-01"
+
+[[durable_objects.bindings]]
+name = "BEDSTONE_DO"
+class_name = "BedstoneDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["BedstoneDO"]
+
+[[r2_buckets]]
+binding = "BEDSTONE_BLOBS"
+bucket_name = "bedstone-eval-blobs"
+
+[[queues.producers]]
+binding = "BEDSTONE_EVENTS"
+queue = "bedstone-eval-events"

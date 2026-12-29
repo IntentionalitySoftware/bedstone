@@ -98,6 +98,7 @@ export {
 } from "./ports.js";
 
 export {
+  MAX_JCS_DEPTH,
   base64UrlToBytes,
   bytesToBase64Url,
   bytesToHex,

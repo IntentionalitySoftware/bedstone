@@ -13,7 +13,17 @@
     "test:cli": "vitest run packages/cli/test",
     "test:cloudflare": "pnpm --filter @bedstone/cloudflare test:workers",
     "test:bun": "bun test packages/core/test/parity.bun.test.ts && node packages/core/scripts/cross-runtime-parity.mjs && node packages/cli/scripts/cli-parity.mjs",
-    "eval:seedspec": "node --no-warnings=ExperimentalWarning evals/seedspec-scale/src/runner.ts"
+    "eval:seedspec": "node --no-warnings=ExperimentalWarning evals/seedspec-scale/src/runner.ts",
+    "evals:build": "tsc -p evals/tsconfig.json",
+    "evals:typecheck": "tsc -p evals/tsconfig.json --noEmit",
+    "fuzz": "tsc -p evals/tsconfig.json && node dist/fuzz/run-all.js",
+    "fuzz:smoke": "tsc -p evals/tsconfig.json && node dist/fuzz/run-all.js --smoke",
+    "fuzz:stateful": "tsc -p evals/tsconfig.json && node dist/fuzz/stateful-fuzzer.js",
+    "fuzz:mutation": "tsc -p evals/tsconfig.json && node dist/fuzz/mutation-fuzzer.js",
+    "fuzz:diff": "tsc -p evals/tsconfig.json && node dist/fuzz/differential-fuzzer.js",
+    "bench": "tsc -p evals/tsconfig.json && node dist/bench/bench-core.js",
+    "bench:workers": "tsc -p evals/tsconfig.json && node dist/bench/bench-workers.js",
+    "bench:all": "tsc -p evals/tsconfig.json && node dist/bench/bench-core.js && node dist/bench/bench-workers.js"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

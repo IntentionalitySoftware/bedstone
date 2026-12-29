@@ -105,11 +105,22 @@ function serializeJcsString(
   return ok(out);
 }
 
+/** Maximum permitted nesting depth for RFC 8785 JCS serialization to guarantee fail-closed, cross-runtime parity. */
+export const MAX_JCS_DEPTH = 128 as const;
+
 function serializeJcsValue(
   value: unknown,
   path: string,
   seen: Set<object>,
+  depth: number,
 ): Result<string, BedstoneError> {
+  if (depth > MAX_JCS_DEPTH) {
+    return err({
+      code: "InvalidManifest",
+      message: `Maximum JCS nesting depth (${MAX_JCS_DEPTH}) exceeded`,
+      path,
+    });
+  }
   if (value === null) {
     return ok("null");
   }
@@ -156,7 +167,7 @@ function serializeJcsValue(
         if (Array.isArray(value)) {
           const parts: string[] = [];
           for (let i = 0; i < value.length; i++) {
-            const elemRes = serializeJcsValue(value[i], `${path}[${i}]`, seen);
+            const elemRes = serializeJcsValue(value[i], `${path}[${i}]`, seen, depth + 1);
             if (!elemRes.ok) {
               return elemRes;
             }
@@ -187,7 +198,7 @@ function serializeJcsValue(
           if (!keyRes.ok) {
             return keyRes;
           }
-          const valRes = serializeJcsValue(propVal, keyPath, seen);
+          const valRes = serializeJcsValue(propVal, keyPath, seen, depth + 1);
           if (!valRes.ok) {
             return valRes;
           }
@@ -214,7 +225,7 @@ function serializeJcsValue(
  * circular references, and top-level / array undefined values.
  */
 export function canonicalizeJcs(value: unknown): Result<string, BedstoneError> {
-  return serializeJcsValue(value, "$", new Set<object>());
+  return serializeJcsValue(value, "$", new Set<object>(), 0);
 }
 
 const HEX_TABLE: readonly string[] = Array.from({ length: 256 }, (_, i) =>

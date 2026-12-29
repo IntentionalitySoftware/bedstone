@@ -1,0 +1,21 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "../dist",
+    "types": [
+      "node",
+      "@cloudflare/workers-types"
+    ],
+    "typeRoots": [
+      "../node_modules/@types",
+      "../packages/cloudflare/node_modules"
+    ]
+  },
+  "include": [
+    "shared/**/*.ts",
+    "fuzz/**/*.ts",
+    "bench/**/*.ts",
+    "workers/**/*.ts"
+  ]
+}

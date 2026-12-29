@@ -64,3 +64,6 @@ jobs:
 
       - name: Cross-runtime parity (Bun + Node 24)
         run: pnpm test:bun
+
+      - name: Typecheck evals & run bounded fuzz smoke suite (<5s)
+        run: pnpm evals:typecheck && pnpm fuzz:smoke
