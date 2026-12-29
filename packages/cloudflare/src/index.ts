@@ -43,14 +43,17 @@ export {
 } from "./schema.js";
 
 export {
+  applyRefTreeDiffAndFtsSync,
   applyVerifiedArtifactSync,
   buildExpectedFtsRows,
+  buildFileFtsBody,
   decodeSearchableText,
   detectProjectionDivergenceSync,
   querySearchFtsSync,
   readDerivedProjectionSync,
   readRepoStateResponseSync,
   rebuildDerivedProjectionsSync,
+  type ApplyVerifiedArtifactInput,
   type FtsRow,
   type SnapshotProjectionResult,
 } from "./projection-sql.js";

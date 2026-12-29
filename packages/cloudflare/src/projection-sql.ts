@@ -1,6 +1,7 @@
 import {
   canonicalizeJcs,
   compareUtf16CodeUnits,
+  diffTrees,
   err,
   ok,
   verifyProjectionIntegrity,
@@ -9,6 +10,7 @@ import {
   type ApprovalDecision,
   type ApprovalProjection,
   type BedstoneError,
+  type FileEntry,
   type FileTree,
   type NoteProjection,
   type Policy,
@@ -24,12 +26,13 @@ import {
   type VerifiedRepoState,
 } from "@bedstone/core";
 import { readInlineBlobSync } from "./blobs.js";
-import type {
-  RepoStateResponse,
-  SearchEntityKind,
-  SearchHit,
-  SearchRequest,
-  SearchResponse,
+import {
+  INLINE_BLOB_MAX_BYTES,
+  type RepoStateResponse,
+  type SearchEntityKind,
+  type SearchHit,
+  type SearchRequest,
+  type SearchResponse,
 } from "./types.js";
 
 const FTS_MAX_TEXT_DECODE_BYTES = 262_144;
@@ -97,6 +100,21 @@ function alertFtsBody(alert: AlertProjection): string {
   return `${alert.severity} ${alert.message}`;
 }
 
+/**
+ * Deterministic FTS5 body builder for file entries:
+ * - Inline blobs (<= 64 KiB): full-text UTF-8 indexed (specs, YAML, context modules, skills, policies).
+ * - R2-spilled blobs (> 64 KiB): metadata-only indexing without pulling large R2 payloads back into SQLite FTS5.
+ */
+export function buildFileFtsBody(
+  entry: FileEntry,
+  bytes: Uint8Array | undefined | null,
+): string {
+  if (entry.size > INLINE_BLOB_MAX_BYTES) {
+    return `r2 spillover size=${entry.size} mode=${entry.mode} sha256=${entry.sha256}`;
+  }
+  return decodeSearchableText(bytes);
+}
+
 export function buildExpectedFtsRows(
   state: VerifiedRepoState,
   blobs: ReadonlyMap<string, Uint8Array>,
@@ -109,13 +127,16 @@ export function buildExpectedFtsRows(
     for (const path of paths) {
       const entry = tree[path]!;
       const bytes =
-        blobs.get(entry.sha256) ?? (sql ? readInlineBlobSync(sql, entry.sha256) : null);
+        entry.size <= INLINE_BLOB_MAX_BYTES
+          ? blobs.get(entry.sha256) ??
+            (sql ? readInlineBlobSync(sql, entry.sha256) : null)
+          : null;
       rows.push({
         entity_kind: "file",
         entity_id: path,
         ref,
         title: path,
-        body: decodeSearchableText(bytes),
+        body: buildFileFtsBody(entry, bytes),
       });
     }
   }
@@ -220,15 +241,16 @@ export function rebuildDerivedProjectionsSync(
   sql.exec("DELETE FROM alerts");
   sql.exec("DELETE FROM approvals");
   sql.exec("DELETE FROM policy_state");
+  sql.exec("DELETE FROM policies");
+  sql.exec("DELETE FROM artifact_policies");
   sql.exec("DELETE FROM search_fts");
 
   sql.exec(
     `INSERT INTO policy_state (
       id, bedstone_id, rp_id, allowed_origins_json, inception_digest,
       active_policy_json, active_policy_digest,
-      policy_by_ref_json, policy_digest_by_ref_json,
-      policy_at_artifact_json, policy_digest_at_artifact_json
-    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      policy_by_ref_json, policy_digest_by_ref_json
+    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)`,
     state.bedstoneId,
     state.rpId,
     JSON.stringify(state.allowedOrigins),
@@ -237,9 +259,32 @@ export function rebuildDerivedProjectionsSync(
     state.activePolicyDigest,
     JSON.stringify(state.policyByRef),
     JSON.stringify(state.policyDigestByRef),
-    JSON.stringify(state.policyAtArtifact),
-    JSON.stringify(state.policyDigestAtArtifact),
   );
+
+  const insertedPolicies = new Set<string>();
+  const upsertPolicy = (pDigest: string, policy: Policy) => {
+    if (insertedPolicies.has(pDigest)) return;
+    insertedPolicies.add(pDigest);
+    sql.exec(
+      "INSERT OR REPLACE INTO policies (digest, policy_json) VALUES (?, ?)",
+      pDigest,
+      JSON.stringify(policy),
+    );
+  };
+  upsertPolicy(state.activePolicyDigest, state.activePolicy);
+  for (const [artDigest, pDigest] of Object.entries(state.policyDigestAtArtifact)) {
+    const policy = Object.hasOwn(state.policyAtArtifact, artDigest)
+      ? state.policyAtArtifact[artDigest]
+      : undefined;
+    if (policy) {
+      upsertPolicy(pDigest, policy);
+    }
+    sql.exec(
+      "INSERT INTO artifact_policies (artifact_digest, policy_digest) VALUES (?, ?)",
+      artDigest,
+      pDigest,
+    );
+  }
 
   for (const [ref, headDigest] of Object.entries(state.refs)) {
     const headEntry = state.artifactByDigest[headDigest];
@@ -366,42 +411,92 @@ export function rebuildDerivedProjectionsSync(
   }
 }
 
-function replaceRefFilesAndFtsSync(
+/**
+ * Incrementally applies ONLY added, modified, and removed paths from diffTrees(prevTree, nextTree)
+ * to `files` and `search_fts` inside ctx.storage.transactionSync(...).
+ */
+export function applyRefTreeDiffAndFtsSync(
   sql: SqlStorage,
   ref: string,
-  tree: FileTree,
+  prevTree: FileTree,
+  nextTree: FileTree,
   blobs: ReadonlyMap<string, Uint8Array>,
 ): void {
-  sql.exec("DELETE FROM files WHERE ref = ?", ref);
-  sql.exec("DELETE FROM search_fts WHERE entity_kind = 'file' AND ref = ?", ref);
+  const diff = diffTrees(prevTree, nextTree);
+  for (const change of diff.entries) {
+    if (change.kind === "removed") {
+      sql.exec("DELETE FROM files WHERE ref = ? AND path = ?", ref, change.path);
+      sql.exec(
+        "DELETE FROM search_fts WHERE entity_kind = 'file' AND ref = ? AND entity_id = ?",
+        ref,
+        change.path,
+      );
+      continue;
+    }
 
-  for (const path of Object.keys(tree).sort()) {
-    const entry = tree[path]!;
-    sql.exec(
-      "INSERT INTO files (ref, path, sha256, size, mode) VALUES (?, ?, ?, ?, ?)",
-      ref,
-      path,
-      entry.sha256,
-      entry.size,
-      entry.mode,
-    );
-    const bytes = blobs.get(entry.sha256) ?? readInlineBlobSync(sql, entry.sha256);
+    const entry = change.after!;
+    if (change.kind === "added") {
+      sql.exec(
+        "INSERT INTO files (ref, path, sha256, size, mode) VALUES (?, ?, ?, ?, ?)",
+        ref,
+        change.path,
+        entry.sha256,
+        entry.size,
+        entry.mode,
+      );
+    } else {
+      sql.exec(
+        "UPDATE files SET sha256 = ?, size = ?, mode = ? WHERE ref = ? AND path = ?",
+        entry.sha256,
+        entry.size,
+        entry.mode,
+        ref,
+        change.path,
+      );
+      sql.exec(
+        "DELETE FROM search_fts WHERE entity_kind = 'file' AND ref = ? AND entity_id = ?",
+        ref,
+        change.path,
+      );
+    }
+
+    const bytes =
+      entry.size <= INLINE_BLOB_MAX_BYTES
+        ? blobs.get(entry.sha256) ?? readInlineBlobSync(sql, entry.sha256)
+        : null;
     insertFtsRowSync(sql, {
       entity_kind: "file",
-      entity_id: path,
+      entity_id: change.path,
       ref,
-      title: path,
-      body: decodeSearchableText(bytes),
+      title: change.path,
+      body: buildFileFtsBody(entry, bytes),
     });
   }
 }
 
-function updatePolicyStateMapSync(
+function recordArtifactPolicySync(
   sql: SqlStorage,
-  digest: string,
-  policyForArtifact: Policy,
-  policyDigestForArtifact: string,
-  refUpdate?: {
+  artifactDigest: string,
+  policyDigest: string,
+  policy?: Policy,
+): void {
+  if (policy !== undefined) {
+    sql.exec(
+      "INSERT OR IGNORE INTO policies (digest, policy_json) VALUES (?, ?)",
+      policyDigest,
+      JSON.stringify(policy),
+    );
+  }
+  sql.exec(
+    "INSERT OR REPLACE INTO artifact_policies (artifact_digest, policy_digest) VALUES (?, ?)",
+    artifactDigest,
+    policyDigest,
+  );
+}
+
+function updatePolicyRefHeadSync(
+  sql: SqlStorage,
+  refUpdate: {
     readonly ref: string;
     readonly policy: Policy;
     readonly policyDigest: string;
@@ -414,41 +509,26 @@ function updatePolicyStateMapSync(
       active_policy_digest: string;
       policy_by_ref_json: string;
       policy_digest_by_ref_json: string;
-      policy_at_artifact_json: string;
-      policy_digest_at_artifact_json: string;
     }>(
       `SELECT active_policy_json, active_policy_digest,
-              policy_by_ref_json, policy_digest_by_ref_json,
-              policy_at_artifact_json, policy_digest_at_artifact_json
+              policy_by_ref_json, policy_digest_by_ref_json
        FROM policy_state WHERE id = 1`,
     )
     .toArray()[0];
   if (!row) return;
 
-  const policyAtArtifact = JSON.parse(row.policy_at_artifact_json) as Record<
-    string,
-    Policy
-  >;
-  policyAtArtifact[digest] = policyForArtifact;
-
-  const policyDigestAtArtifact = JSON.parse(
-    row.policy_digest_at_artifact_json,
-  ) as Record<string, string>;
-  policyDigestAtArtifact[digest] = policyDigestForArtifact;
-
   const policyByRef = JSON.parse(row.policy_by_ref_json) as Record<string, Policy>;
   const policyDigestByRef = JSON.parse(
     row.policy_digest_by_ref_json,
   ) as Record<string, string>;
+  setOwn(policyByRef, refUpdate.ref, refUpdate.policy);
+  setOwn(policyDigestByRef, refUpdate.ref, refUpdate.policyDigest);
+
   let activePolicyJson = row.active_policy_json;
   let activePolicyDigest = row.active_policy_digest;
-  if (refUpdate) {
-    policyByRef[refUpdate.ref] = refUpdate.policy;
-    policyDigestByRef[refUpdate.ref] = refUpdate.policyDigest;
-    if (refUpdate.updateActive) {
-      activePolicyJson = JSON.stringify(refUpdate.policy);
-      activePolicyDigest = refUpdate.policyDigest;
-    }
+  if (refUpdate.updateActive) {
+    activePolicyJson = JSON.stringify(refUpdate.policy);
+    activePolicyDigest = refUpdate.policyDigest;
   }
 
   sql.exec(
@@ -456,43 +536,58 @@ function updatePolicyStateMapSync(
      SET active_policy_json = ?,
          active_policy_digest = ?,
          policy_by_ref_json = ?,
-         policy_digest_by_ref_json = ?,
-         policy_at_artifact_json = ?,
-         policy_digest_at_artifact_json = ?
+         policy_digest_by_ref_json = ?
      WHERE id = 1`,
     activePolicyJson,
     activePolicyDigest,
     JSON.stringify(policyByRef),
     JSON.stringify(policyDigestByRef),
-    JSON.stringify(policyAtArtifact),
-    JSON.stringify(policyDigestAtArtifact),
   );
 }
 
+export interface ApplyVerifiedArtifactInput {
+  readonly entry: VerifiedArtifactEntry;
+  readonly bedstoneId: string;
+  readonly artifactPolicy: Policy;
+  readonly artifactPolicyDigest: string;
+  /** Present on commit/promote and on policy creating a brand-new ref. */
+  readonly treeUpdate?: {
+    readonly prevTree: FileTree;
+    readonly nextTree: FileTree;
+    readonly treeDigest: string;
+  };
+  /** Required only for inception to seed initial projection tables. */
+  readonly inceptionState?: VerifiedRepoState;
+}
+
 /**
- * Incrementally applies a newly verified artifact to derived projection tables + search_fts
- * inside ctx.storage.transactionSync(...).
+ * Incrementally applies a newly verified artifact against LIVE SQLite projection rows
+ * inside ctx.storage.transactionSync(...), avoiding any stale pre-await snapshot overwrites.
  */
 export function applyVerifiedArtifactSync(
   sql: SqlStorage,
-  entry: VerifiedArtifactEntry,
-  nextState: VerifiedRepoState,
+  input: ApplyVerifiedArtifactInput,
   blobs: ReadonlyMap<string, Uint8Array>,
 ): void {
+  const { entry, artifactPolicy, artifactPolicyDigest, treeUpdate } = input;
   const { artifact, digest, verifiedSigners } = entry;
 
   switch (artifact.kind) {
     case "inception": {
-      rebuildDerivedProjectionsSync(sql, nextState, blobs);
+      rebuildDerivedProjectionsSync(sql, input.inceptionState!, blobs);
       return;
     }
 
     case "policy": {
-      const parentTree = nextState.trees[artifact.ref] ?? {};
-      const treeDigest = resolveTreeDigestForRef(nextState, digest);
       const existingRef = sql
-        .exec<{ ref: string }>("SELECT ref FROM refs WHERE ref = ?", artifact.ref)
+        .exec<{ ref: string; tree_digest: string }>(
+          "SELECT ref, tree_digest FROM refs WHERE ref = ?",
+          artifact.ref,
+        )
         .toArray()[0];
+      const treeDigest = existingRef
+        ? existingRef.tree_digest
+        : treeUpdate?.treeDigest ?? "";
       sql.exec(
         `INSERT INTO refs (ref, head_digest, tree_digest, updated_at)
          VALUES (?, ?, ?, ?)
@@ -505,10 +600,20 @@ export function applyVerifiedArtifactSync(
         treeDigest,
         artifact.signed_at,
       );
-      if (!existingRef) {
-        replaceRefFilesAndFtsSync(sql, artifact.ref, parentTree, blobs);
+      if (!existingRef && treeUpdate) {
+        applyRefTreeDiffAndFtsSync(sql, artifact.ref, {}, treeUpdate.nextTree, blobs);
       }
-      updatePolicyStateMapSync(sql, digest, artifact.policy, digest, {
+      sql.exec(
+        "INSERT OR REPLACE INTO policies (digest, policy_json) VALUES (?, ?)",
+        digest,
+        JSON.stringify(artifact.policy),
+      );
+      sql.exec(
+        "INSERT OR REPLACE INTO artifact_policies (artifact_digest, policy_digest) VALUES (?, ?)",
+        digest,
+        digest,
+      );
+      updatePolicyRefHeadSync(sql, {
         ref: artifact.ref,
         policy: artifact.policy,
         policyDigest: digest,
@@ -518,8 +623,6 @@ export function applyVerifiedArtifactSync(
     }
 
     case "commit": {
-      const effectivePolicy = nextState.policyAtArtifact[digest]!;
-      const effectivePolicyDigest = nextState.policyDigestAtArtifact[digest]!;
       sql.exec(
         `INSERT INTO refs (ref, head_digest, tree_digest, updated_at)
          VALUES (?, ?, ?, ?)
@@ -532,18 +635,24 @@ export function applyVerifiedArtifactSync(
         artifact.tree_digest,
         artifact.signed_at,
       );
-      replaceRefFilesAndFtsSync(sql, artifact.ref, artifact.tree, blobs);
-      updatePolicyStateMapSync(sql, digest, effectivePolicy, effectivePolicyDigest, {
+      applyRefTreeDiffAndFtsSync(
+        sql,
+        artifact.ref,
+        treeUpdate?.prevTree ?? {},
+        artifact.tree,
+        blobs,
+      );
+      recordArtifactPolicySync(sql, digest, artifactPolicyDigest, artifactPolicy);
+      updatePolicyRefHeadSync(sql, {
         ref: artifact.ref,
-        policy: effectivePolicy,
-        policyDigest: effectivePolicyDigest,
+        policy: artifactPolicy,
+        policyDigest: artifactPolicyDigest,
         updateActive: false,
       });
       return;
     }
 
     case "stage": {
-      const effectivePolicy = nextState.policyAtArtifact[digest]!;
       sql.exec(
         `INSERT INTO stages (
           digest, stage_id, base_commit, policy_ref, tree_json, tree_digest, summary,
@@ -561,7 +670,7 @@ export function applyVerifiedArtifactSync(
         artifact.ttl_ms ?? null,
         artifact.target_ref ?? null,
       );
-      updatePolicyStateMapSync(sql, digest, effectivePolicy, artifact.policy_ref);
+      recordArtifactPolicySync(sql, digest, artifact.policy_ref);
       insertFtsRowSync(sql, {
         entity_kind: "stage",
         entity_id: digest,
@@ -573,9 +682,6 @@ export function applyVerifiedArtifactSync(
     }
 
     case "promote": {
-      const effectivePolicy = nextState.policyAtArtifact[digest]!;
-      const effectivePolicyDigest = nextState.policyDigestAtArtifact[digest]!;
-      const resultingTree = nextState.trees[artifact.ref] ?? {};
       const parentDigest = artifact.parents[0]!;
       sql.exec(
         `INSERT INTO refs (ref, head_digest, tree_digest, updated_at)
@@ -589,7 +695,13 @@ export function applyVerifiedArtifactSync(
         artifact.tree_digest,
         artifact.signed_at,
       );
-      replaceRefFilesAndFtsSync(sql, artifact.ref, resultingTree, blobs);
+      applyRefTreeDiffAndFtsSync(
+        sql,
+        artifact.ref,
+        treeUpdate?.prevTree ?? {},
+        treeUpdate?.nextTree ?? {},
+        blobs,
+      );
       sql.exec(
         "UPDATE stages SET status = 'promoted', promoted_by_digest = ? WHERE digest = ?",
         digest,
@@ -606,17 +718,17 @@ export function applyVerifiedArtifactSync(
         parentDigest,
         artifact.ref,
       );
-      updatePolicyStateMapSync(sql, digest, effectivePolicy, effectivePolicyDigest, {
+      recordArtifactPolicySync(sql, digest, artifactPolicyDigest, artifactPolicy);
+      updatePolicyRefHeadSync(sql, {
         ref: artifact.ref,
-        policy: effectivePolicy,
-        policyDigest: effectivePolicyDigest,
+        policy: artifactPolicy,
+        policyDigest: artifactPolicyDigest,
         updateActive: false,
       });
       return;
     }
 
     case "ticket_delta": {
-      const effectivePolicy = nextState.policyAtArtifact[digest]!;
       const existingRow = sql
         .exec<{
           title: string;
@@ -633,12 +745,19 @@ export function applyVerifiedArtifactSync(
         )
         .toArray()[0];
 
-      const mergedFields: Record<string, TicketFieldValue> = existingRow
-        ? (JSON.parse(existingRow.fields_json) as Record<string, TicketFieldValue>)
-        : {};
+      const mergedFields: Record<string, TicketFieldValue> = {};
+      if (existingRow) {
+        const parsedFields = JSON.parse(existingRow.fields_json) as Record<
+          string,
+          TicketFieldValue
+        >;
+        for (const [k, v] of Object.entries(parsedFields)) {
+          setOwn(mergedFields, k, v);
+        }
+      }
       if (artifact.fields) {
         for (const [k, v] of Object.entries(artifact.fields)) {
-          mergedFields[k] = v;
+          setOwn(mergedFields, k, v);
         }
       }
       const linkedSet = new Set<string>(
@@ -700,7 +819,7 @@ export function applyVerifiedArtifactSync(
         ticket.createdAt,
         ticket.updatedAt,
       );
-      updatePolicyStateMapSync(sql, digest, effectivePolicy, artifact.policy_ref);
+      recordArtifactPolicySync(sql, digest, artifact.policy_ref);
       sql.exec(
         "DELETE FROM search_fts WHERE entity_kind = 'ticket' AND entity_id = ?",
         ticket.ticketId,
@@ -716,7 +835,6 @@ export function applyVerifiedArtifactSync(
     }
 
     case "note": {
-      const effectivePolicy = nextState.policyAtArtifact[digest]!;
       const note: NoteProjection = {
         digest,
         policyRef: artifact.policy_ref,
@@ -740,7 +858,7 @@ export function applyVerifiedArtifactSync(
         JSON.stringify(note.authorIds),
         note.signedAt,
       );
-      updatePolicyStateMapSync(sql, digest, effectivePolicy, artifact.policy_ref);
+      recordArtifactPolicySync(sql, digest, artifact.policy_ref);
       insertFtsRowSync(sql, {
         entity_kind: "note",
         entity_id: note.digest,
@@ -752,7 +870,6 @@ export function applyVerifiedArtifactSync(
     }
 
     case "alert": {
-      const effectivePolicy = nextState.policyAtArtifact[digest]!;
       const alert: AlertProjection = {
         digest,
         policyRef: artifact.policy_ref,
@@ -794,7 +911,7 @@ export function applyVerifiedArtifactSync(
           artifact.resolves_alert,
         );
       }
-      updatePolicyStateMapSync(sql, digest, effectivePolicy, artifact.policy_ref);
+      recordArtifactPolicySync(sql, digest, artifact.policy_ref);
       insertFtsRowSync(sql, {
         entity_kind: "alert",
         entity_id: alert.digest,
@@ -806,7 +923,6 @@ export function applyVerifiedArtifactSync(
     }
 
     case "approval": {
-      const effectivePolicy = nextState.policyAtArtifact[digest]!;
       sql.exec(
         `INSERT INTO approvals (
           digest, policy_ref, target_digest, decision, scope, comment, approver_ids_json, created_at
@@ -820,7 +936,7 @@ export function applyVerifiedArtifactSync(
         JSON.stringify(verifiedSigners),
         artifact.signed_at,
       );
-      updatePolicyStateMapSync(sql, digest, effectivePolicy, artifact.policy_ref);
+      recordArtifactPolicySync(sql, digest, artifact.policy_ref);
       return;
     }
   }
@@ -852,13 +968,10 @@ export function readDerivedProjectionSync(
       active_policy_digest: string;
       policy_by_ref_json: string;
       policy_digest_by_ref_json: string;
-      policy_at_artifact_json: string;
-      policy_digest_at_artifact_json: string;
     }>(
       `SELECT bedstone_id, rp_id, allowed_origins_json, inception_digest,
               active_policy_json, active_policy_digest,
-              policy_by_ref_json, policy_digest_by_ref_json,
-              policy_at_artifact_json, policy_digest_at_artifact_json
+              policy_by_ref_json, policy_digest_by_ref_json
        FROM policy_state WHERE id = 1`,
     )
     .toArray()[0];
@@ -898,18 +1011,46 @@ export function readDerivedProjectionSync(
     } catch {
       corruptFields.push("policyDigestByRef");
     }
+
+    const policiesByDigest = new Map<string, Policy>();
+    let policiesCorrupt = false;
     try {
-      projection["policyAtArtifact"] = JSON.parse(
-        policyRow.policy_at_artifact_json,
-      ) as Record<string, Policy>;
+      for (const pRow of sql
+        .exec<{ digest: string; policy_json: string }>(
+          "SELECT digest, policy_json FROM policies",
+        )
+        .toArray()) {
+        policiesByDigest.set(pRow.digest, JSON.parse(pRow.policy_json) as Policy);
+      }
+    } catch {
+      policiesCorrupt = true;
+    }
+
+    const policyAtArtifact: Record<string, Policy> = {};
+    const policyDigestAtArtifact: Record<string, string> = {};
+    let missingReferencedPolicy = false;
+    try {
+      for (const apRow of sql
+        .exec<{ artifact_digest: string; policy_digest: string }>(
+          "SELECT artifact_digest, policy_digest FROM artifact_policies",
+        )
+        .toArray()) {
+        setOwn(policyDigestAtArtifact, apRow.artifact_digest, apRow.policy_digest);
+        const resolved = policiesByDigest.get(apRow.policy_digest);
+        if (resolved !== undefined) {
+          setOwn(policyAtArtifact, apRow.artifact_digest, resolved);
+        } else {
+          missingReferencedPolicy = true;
+        }
+      }
+      projection["policyDigestAtArtifact"] = policyDigestAtArtifact;
+      if (policiesCorrupt || missingReferencedPolicy) {
+        corruptFields.push("policyAtArtifact");
+      } else {
+        projection["policyAtArtifact"] = policyAtArtifact;
+      }
     } catch {
       corruptFields.push("policyAtArtifact");
-    }
-    try {
-      projection["policyDigestAtArtifact"] = JSON.parse(
-        policyRow.policy_digest_at_artifact_json,
-      ) as Record<string, string>;
-    } catch {
       corruptFields.push("policyDigestAtArtifact");
     }
   } else {

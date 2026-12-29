@@ -34,10 +34,15 @@ export function compareUtf16CodeUnits(a: string, b: string): number {
   return a.length - b.length;
 }
 
+const JCS_STRING_NEEDS_SCAN = /[\u0000-\u001f"\\\ud800-\udfff]/;
+
 function serializeJcsString(
   str: string,
   path: string,
 ): Result<string, BedstoneError> {
+  if (!JCS_STRING_NEEDS_SCAN.test(str)) {
+    return ok('"' + str + '"');
+  }
   let out = '"';
   for (let i = 0; i < str.length; i++) {
     const code = str.charCodeAt(i);
@@ -263,6 +268,31 @@ for (let i = 0; i < BASE64URL_ALPHABET.length; i++) {
 }
 
 export function bytesToBase64Url(bytes: Uint8Array): string {
+  if (bytes.length === 0) return "";
+  if (typeof btoa === "function") {
+    const CHUNK = 32_766; // exact multiple of 3 for padding-free chunk concatenation
+    const SUB = 4_096;
+    const encodeSlice = (slice: Uint8Array): string => {
+      let bin = "";
+      for (let i = 0; i < slice.length; i += SUB) {
+        const subEnd = Math.min(i + SUB, slice.length);
+        bin += String.fromCharCode.apply(
+          null,
+          slice.subarray(i, subEnd) as unknown as number[],
+        );
+      }
+      return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    };
+    if (bytes.length <= CHUNK) {
+      return encodeSlice(bytes);
+    }
+    const parts: string[] = [];
+    for (let offset = 0; offset < bytes.length; offset += CHUNK) {
+      const end = Math.min(offset + CHUNK, bytes.length);
+      parts.push(encodeSlice(bytes.subarray(offset, end)));
+    }
+    return parts.join("");
+  }
   let out = "";
   let i = 0;
   for (; i + 2 < bytes.length; i += 3) {

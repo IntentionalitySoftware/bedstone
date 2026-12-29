@@ -165,9 +165,13 @@ export {
 
 export {
   verifyArtifact,
+  verifyArtifactIncremental,
   verifyRepository,
+  type ArtifactVerificationContext,
   type RepositoryArtifactRecord,
   type VerificationMode,
+  type VerifyArtifactIncrementalInput,
+  type VerifyArtifactIncrementalResult,
   type VerifyArtifactInput,
   type VerifyArtifactResult,
   type VerifyOptions,

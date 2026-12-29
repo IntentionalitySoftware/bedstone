@@ -183,19 +183,57 @@ export async function* encodeBundleStream(
     yield ok(lineRes.value + "\n");
   }
 
-  // Gather and deterministically sort blobs by sha256
+  const encodeBlobLine = async (
+    hash: string,
+    bytes: Uint8Array,
+  ): Promise<Result<string, BedstoneError>> => {
+    const actualSha = await sha256Hex(bytes, cryptoPort);
+    if (actualSha !== hash) {
+      return err({
+        code: "DigestMismatch",
+        message: `Blob digest mismatch while encoding bundle for ${hash}`,
+        expected: hash,
+        actual: actualSha,
+        target: `blob:${hash}`,
+      });
+    }
+    const record: BundleBlobRecord = {
+      type: "blob",
+      sha256: hash,
+      size: bytes.byteLength,
+      bytes_b64u: bytesToBase64Url(bytes),
+    };
+    const lineRes = canonicalizeJcs(record);
+    if (!lineRes.ok) {
+      return lineRes;
+    }
+    return ok(lineRes.value + "\n");
+  };
+
+  // Stream blobs in deterministic sha256 order; when backed by BlobStorePort, fetch one blob at a time (O(1) RAM).
+  if (isBlobStorePort(input.blobs)) {
+    const sortedBlobHashes = Array.from(
+      collectReferencedBlobHashes(validatedArtifacts),
+    ).sort(compareUtf16CodeUnits);
+    for (const hash of sortedBlobHashes) {
+      const bytes = await input.blobs.get(hash);
+      if (bytes === null) {
+        continue;
+      }
+      const lineRes = await encodeBlobLine(hash, bytes);
+      if (!lineRes.ok) {
+        yield lineRes;
+        return;
+      }
+      yield lineRes;
+    }
+    return;
+  }
+
   const blobMap = new Map<string, Uint8Array>();
   if (input.blobs instanceof Map) {
     for (const [k, v] of input.blobs.entries()) {
       blobMap.set(k, v);
-    }
-  } else if (isBlobStorePort(input.blobs)) {
-    const referenced = collectReferencedBlobHashes(validatedArtifacts);
-    for (const hash of referenced) {
-      const bytes = await input.blobs.get(hash);
-      if (bytes !== null) {
-        blobMap.set(hash, bytes);
-      }
     }
   } else if (input.blobs !== undefined) {
     for (const [k, v] of Object.entries(input.blobs)) {
@@ -206,29 +244,12 @@ export async function* encodeBundleStream(
   const sortedBlobHashes = Array.from(blobMap.keys()).sort(compareUtf16CodeUnits);
   for (const hash of sortedBlobHashes) {
     const bytes = blobMap.get(hash)!;
-    const actualSha = await sha256Hex(bytes, cryptoPort);
-    if (actualSha !== hash) {
-      yield err({
-        code: "DigestMismatch",
-        message: `Blob digest mismatch while encoding bundle for ${hash}`,
-        expected: hash,
-        actual: actualSha,
-        target: `blob:${hash}`,
-      });
-      return;
-    }
-    const record: BundleBlobRecord = {
-      type: "blob",
-      sha256: hash,
-      size: bytes.byteLength,
-      bytes_b64u: bytesToBase64Url(bytes),
-    };
-    const lineRes = canonicalizeJcs(record);
+    const lineRes = await encodeBlobLine(hash, bytes);
     if (!lineRes.ok) {
       yield lineRes;
       return;
     }
-    yield ok(lineRes.value + "\n");
+    yield lineRes;
   }
 }
 

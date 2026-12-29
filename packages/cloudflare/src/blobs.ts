@@ -62,11 +62,14 @@ export async function storeBlob(params: {
   readonly bytes: Uint8Array;
   readonly bedstoneId: string | null;
   readonly expectedSha256?: string;
+  /** Optional already-verified SHA-256 hex digest of params.bytes to avoid double-hashing. */
+  readonly precomputedSha256?: string;
   readonly crypto?: CryptoPort;
   /** When true, skips SQLite write for inline blobs (caller writes inside transactionSync). */
   readonly deferInlineWrite?: boolean;
 }): Promise<Result<PutBlobResponse, BedstoneError>> {
-  const actualSha = await sha256Hex(params.bytes, params.crypto);
+  const actualSha =
+    params.precomputedSha256 ?? (await sha256Hex(params.bytes, params.crypto));
   if (
     params.expectedSha256 !== undefined &&
     params.expectedSha256 !== actualSha

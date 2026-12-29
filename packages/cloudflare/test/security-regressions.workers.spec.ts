@@ -10,6 +10,7 @@ import {
   type PolicyManifestUnsigned,
   type PromoteManifestUnsigned,
   type StageManifestUnsigned,
+  type TicketDeltaManifestUnsigned,
 } from "@bedstone/core";
 import {
   formatR2BlobKey,
@@ -416,7 +417,7 @@ describe("Security Review #1 Regressions (@bedstone/cloudflare)", () => {
       repo.incDigest,
       files,
       t0 + 10,
-      100,
+      10_000,
     );
     const s1Res = await repo.stub.submitArtifact({
       artifact: stage1.artifact,
@@ -438,10 +439,10 @@ describe("Security Review #1 Regressions (@bedstone/cloudflare)", () => {
       t0 + 500,
     );
 
-    const outcome = await runInDurableObject(repo.stub, async (instance: any) => {
+    const outcome = await runInDurableObject(repo.stub, async (instance: any, state: any) => {
       const gcPromise = instance.gcStages({
         token: repo.token,
-        nowMs: t0 + 1_000,
+        nowMs: t0 + 20_000,
       });
       await Promise.resolve();
       const submitPromise = instance.submitArtifact({
@@ -453,8 +454,9 @@ describe("Security Review #1 Regressions (@bedstone/cloudflare)", () => {
       const [gcRes, s2Res] = await Promise.all([gcPromise, submitPromise]);
       const rebuild = await instance.verifyAndRebuild({
         token: repo.token,
-        nowMs: t0 + 1_000,
+        nowMs: t0 + 20_000,
       });
+      await state.storage.deleteAlarm();
       return {
         gcOk: gcRes.ok,
         deletesTarget: gcRes.ok
@@ -769,5 +771,291 @@ describe("Security Review #1 Regressions (@bedstone/cloudflare)", () => {
     );
     expect(badRepoTok.ok).toBe(false);
     if (!badRepoTok.ok) expect(badRepoTok.error.code).toBe("InvalidManifest");
+  });
+
+  it("Wave 2: concurrent ticket_delta (same ticket_id) and concurrent note submissions preserve BOTH writes with zero verifyAndRebuild divergence", async () => {
+    const t0 = Date.now();
+    const repo = await setupRepo("reg-w2-concurrent-nonref", t0);
+
+    const td1U: TicketDeltaManifestUnsigned = {
+      format: 1,
+      kind: "ticket_delta",
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.incDigest,
+      parents: [repo.incDigest],
+      signed_at: t0 + 10,
+      ticket_id: "CONC-42",
+      title: "Concurrent ticket title",
+      status: "in_progress",
+      fields: { owner: "alpha", severity: "high" },
+      linked_digests: [repo.incDigest],
+      comment: "first_concurrent_ticket_comment_alpha",
+    };
+    const td2U: TicketDeltaManifestUnsigned = {
+      format: 1,
+      kind: "ticket_delta",
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.incDigest,
+      parents: [repo.incDigest],
+      signed_at: t0 + 20,
+      ticket_id: "CONC-42",
+      fields: { reviewer: "beta" },
+      comment: "second_concurrent_ticket_comment_beta",
+    };
+    const note1U: NoteManifestUnsigned = {
+      format: 1,
+      kind: "note",
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.incDigest,
+      parents: [repo.incDigest],
+      signed_at: t0 + 30,
+      title: "Concurrent note one",
+      body: "concurrent_note_marker_one",
+      tags: ["conc-1"],
+    };
+    const note2U: NoteManifestUnsigned = {
+      format: 1,
+      kind: "note",
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.incDigest,
+      parents: [repo.incDigest],
+      signed_at: t0 + 40,
+      title: "Concurrent note two",
+      body: "concurrent_note_marker_two",
+      tags: ["conc-2"],
+    };
+
+    const td1 = {
+      ...td1U,
+      signatures: [await mustSignEd25519(repo.founder, "founder", td1U)],
+    };
+    const td2 = {
+      ...td2U,
+      signatures: [await mustSignEd25519(repo.founder, "founder", td2U)],
+    };
+    const note1 = {
+      ...note1U,
+      signatures: [await mustSignEd25519(repo.founder, "founder", note1U)],
+    };
+    const note2 = {
+      ...note2U,
+      signatures: [await mustSignEd25519(repo.founder, "founder", note2U)],
+    };
+
+    const outcome = await runInDurableObject(repo.stub, async (instance: any) => {
+      const [rTd1, rTd2, rNote1, rNote2] = await Promise.all([
+        instance.submitArtifact({ artifact: td1, token: repo.token, nowMs: t0 + 50 }),
+        instance.submitArtifact({ artifact: td2, token: repo.token, nowMs: t0 + 50 }),
+        instance.submitArtifact({ artifact: note1, token: repo.token, nowMs: t0 + 50 }),
+        instance.submitArtifact({ artifact: note2, token: repo.token, nowMs: t0 + 50 }),
+      ]);
+      const stateRes = await instance.getState({ token: repo.token, nowMs: t0 + 50 });
+      const searchAlpha = await instance.search({
+        query: "first_concurrent_ticket_comment_alpha",
+        kind: "ticket",
+        token: repo.token,
+      });
+      const searchBeta = await instance.search({
+        query: "second_concurrent_ticket_comment_beta",
+        kind: "ticket",
+        token: repo.token,
+      });
+      const searchNote1 = await instance.search({
+        query: "concurrent_note_marker_one",
+        kind: "note",
+        token: repo.token,
+      });
+      const searchNote2 = await instance.search({
+        query: "concurrent_note_marker_two",
+        kind: "note",
+        token: repo.token,
+      });
+      const rebuildRes = await instance.verifyAndRebuild({
+        token: repo.token,
+        nowMs: t0 + 50,
+      });
+      return {
+        allOk: rTd1.ok && rTd2.ok && rNote1.ok && rNote2.ok,
+        ticket: stateRes.ok ? stateRes.value.tickets["CONC-42"] : null,
+        notesCount: stateRes.ok ? stateRes.value.notes.length : -1,
+        noteBodies: stateRes.ok ? stateRes.value.notes.map((n: any) => n.body) : [],
+        searchAlphaHits: searchAlpha.ok ? searchAlpha.value.hits.length : 0,
+        searchBetaHits: searchBeta.ok ? searchBeta.value.hits.length : 0,
+        searchNote1Hits: searchNote1.ok ? searchNote1.value.hits.length : 0,
+        searchNote2Hits: searchNote2.ok ? searchNote2.value.hits.length : 0,
+        rebuildOk: rebuildRes.ok,
+        divergenceDetected: rebuildRes.ok ? rebuildRes.value.divergenceDetected : true,
+        divergentFields: rebuildRes.ok ? rebuildRes.value.divergentFields : ["failed"],
+      };
+    });
+
+    expect(outcome.allOk).toBe(true);
+    expect(outcome.ticket).not.toBeNull();
+    expect(outcome.ticket.deltas.length).toBe(2);
+    expect(outcome.ticket.comments.length).toBe(2);
+    expect(outcome.ticket.fields.owner).toBe("alpha");
+    expect(outcome.ticket.fields.reviewer).toBe("beta");
+    expect(outcome.notesCount).toBe(2);
+    expect(outcome.noteBodies).toContain("concurrent_note_marker_one");
+    expect(outcome.noteBodies).toContain("concurrent_note_marker_two");
+    expect(outcome.searchAlphaHits).toBe(1);
+    expect(outcome.searchBetaHits).toBe(1);
+    expect(outcome.searchNote1Hits).toBe(1);
+    expect(outcome.searchNote2Hits).toBe(1);
+    expect(outcome.rebuildOk).toBe(true);
+    expect(outcome.divergenceDetected).toBe(false);
+    expect(outcome.divergentFields).toEqual([]);
+  });
+
+  it("Wave 2: putBlob pins >64KiB R2 blob and awaits active R2 deletes against concurrent gcStages", async () => {
+    const t0 = Date.now();
+    const repo = await setupRepo("reg-w2-putblob-gc-race", t0);
+
+    const files: Record<string, Uint8Array> = {};
+    const targetName = "zz-putblob-target.bin";
+    const targetBytes = makeLargeTextBlob("putblob-gc-target", 70_000);
+    for (let i = 0; i < 20; i++) {
+      files[`a-${String(i).padStart(2, "0")}.bin`] = makeLargeTextBlob(
+        `putblob-filler-${i}`,
+        66_000,
+      );
+    }
+    files[targetName] = targetBytes;
+
+    const stage1 = await makeStage(
+      repo,
+      "expired-putblob-race",
+      repo.incDigest,
+      files,
+      t0 + 10,
+      10_000,
+    );
+    const s1Res = await repo.stub.submitArtifact({
+      artifact: stage1.artifact,
+      blobs: stage1.blobs,
+      token: repo.agentToken,
+      nowMs: t0 + 10,
+    });
+    expect(s1Res.ok).toBe(true);
+
+    const targetSha = stage1.tree[targetName]!.sha256;
+    const r2Key = formatR2BlobKey(repo.bedstoneId, targetSha);
+    expect(await env.BEDSTONE_BLOBS.head(r2Key)).not.toBeNull();
+
+    const outcome = await runInDurableObject(repo.stub, async (instance: any, state: any) => {
+      const gcPromise = instance.gcStages({
+        token: repo.token,
+        nowMs: t0 + 20_000,
+      });
+      await Promise.resolve();
+      const putPromise = instance.putBlob({
+        bytes: targetBytes,
+        expectedSha256: targetSha,
+        token: repo.agentToken,
+      });
+      const [gcRes, putRes] = await Promise.all([gcPromise, putPromise]);
+      const readRes = await instance.getBlob({
+        sha256: targetSha,
+        token: repo.token,
+      });
+      await state.storage.deleteAlarm();
+      return {
+        gcOk: gcRes.ok,
+        putOk: putRes.ok,
+        readOk: readRes.ok && readRes.value !== null && readRes.value.size === targetBytes.byteLength,
+      };
+    });
+
+    expect(outcome.gcOk).toBe(true);
+    expect(outcome.putOk).toBe(true);
+    expect(outcome.readOk).toBe(true);
+    expect(await env.BEDSTONE_BLOBS.head(r2Key)).not.toBeNull();
+  });
+
+  it("Wave 2: scheduleNextStageAlarm clamps expired unprotected stages to >= nowMs + 1000 instead of dropping them", async () => {
+    const t0 = Date.now();
+    const repo = await setupRepo("reg-w2-alarm-clamp", t0);
+
+    // Submit an unprotected stage whose ttl_ms is already expired relative to submission nowMs (t0 + 5_000)
+    const expiredStage = await makeStage(
+      repo,
+      "already-expired-unprotected",
+      repo.incDigest,
+      { "tmp.txt": "expired" },
+      t0 + 10,
+      100,
+    );
+    const sRes = await repo.stub.submitArtifact({
+      artifact: expiredStage.artifact,
+      blobs: expiredStage.blobs,
+      token: repo.agentToken,
+      nowMs: t0 + 5_000,
+    });
+    expect(sRes.ok).toBe(true);
+
+    const alarmAt = await runInDurableObject(
+      repo.stub,
+      async (_instance: unknown, state: any) => {
+        const current = await state.storage.getAlarm();
+        await state.storage.deleteAlarm();
+        return current;
+      },
+    );
+    expect(alarmAt).not.toBeNull();
+    expect(alarmAt).toBeGreaterThanOrEqual(t0 + 6_000);
+  });
+
+  it("Wave 2: verifyAndRebuild detects and repairs tampering in normalized policies and artifact_policies tables", async () => {
+    const t0 = Date.now();
+    const repo = await setupRepo("reg-w2-normalized-policy-repair", t0);
+
+    const noteU: NoteManifestUnsigned = {
+      format: 1,
+      kind: "note",
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.incDigest,
+      parents: [repo.incDigest],
+      signed_at: t0 + 10,
+      title: "Policy norm check",
+      body: "Checking normalized artifact_policies table repair",
+    };
+    const noteRes = await repo.stub.submitArtifact({
+      artifact: {
+        ...noteU,
+        signatures: [await mustSignEd25519(repo.founder, "founder", noteU)],
+      },
+      token: repo.token,
+      nowMs: t0 + 10,
+    });
+    expect(noteRes.ok).toBe(true);
+    if (!noteRes.ok) return;
+
+    await runInDurableObject(repo.stub, (_instance: unknown, state: any) => {
+      state.storage.sql.exec(
+        "UPDATE artifact_policies SET policy_digest = ? WHERE artifact_digest = ?",
+        "f".repeat(64),
+        noteRes.value.digest,
+      );
+    });
+
+    const rebuildRes = await repo.stub.verifyAndRebuild({
+      token: repo.token,
+      nowMs: t0 + 20,
+    });
+    expect(rebuildRes.ok).toBe(true);
+    if (!rebuildRes.ok) return;
+    expect(rebuildRes.value.divergenceDetected).toBe(true);
+    expect(rebuildRes.value.divergentFields).toContain("policyAtArtifact");
+    expect(rebuildRes.value.divergentFields).toContain("policyDigestAtArtifact");
+
+    const cleanRes = await repo.stub.verifyAndRebuild({
+      token: repo.token,
+      nowMs: t0 + 20,
+    });
+    expect(cleanRes.ok).toBe(true);
+    if (cleanRes.ok) {
+      expect(cleanRes.value.divergenceDetected).toBe(false);
+      expect(cleanRes.value.divergentFields).toEqual([]);
+    }
   });
 });

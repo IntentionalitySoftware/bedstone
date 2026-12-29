@@ -2,7 +2,14 @@ import { verifyEd25519, verifyWebAuthnAssertion } from "./crypto.js";
 import { diffTrees } from "./diff.js";
 import { computeTreeDigest, digestManifest, sha256Hex } from "./jcs.js";
 import { createDefaultPorts, type BedstonePorts } from "./ports.js";
-import { reduceProjections, verifyProjectionIntegrity } from "./reducer.js";
+import {
+  applyEntryToMutableProjection,
+  applyVerifiedEntryToProjection,
+  createMutableProjection,
+  freezeMutableProjection,
+  verifyProjectionIntegrity,
+  type MutableProjection,
+} from "./reducer.js";
 import { err, ok, type BedstoneError, type Result } from "./result.js";
 import {
   formatBedstoneId,
@@ -16,6 +23,7 @@ import {
   type Role,
   type SignedArtifact,
   type SignerEntry,
+  type StageProjection,
   type VerifiedArtifactEntry,
   type VerifiedRepoState,
 } from "./types.js";
@@ -49,25 +57,106 @@ function matchesPathRulePrefix(filePath: string, prefix: string): boolean {
   return filePath === prefix || filePath.startsWith(prefix + "/");
 }
 
-function resolveTreeAtArtifact(
+function setOwn<T>(record: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(record, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+/**
+ * Minimal indexed read-only context required by V0–V6 artifact verification.
+ * Enables O(1) verification against SQLite-backed Durable Objects or mutable batch accumulators
+ * without replaying the entire artifact log.
+ */
+export interface ArtifactVerificationContext {
+  readonly bedstoneId: string;
+  readonly rpId: string;
+  readonly allowedOrigins: readonly string[];
+  readonly activePolicyDigest: string;
+  readonly inceptionDigest: string;
+  hasArtifact(digest: string): boolean;
+  getArtifact(digest: string): VerifiedArtifactEntry | undefined;
+  getRefHead(ref: string): string | undefined;
+  getRefTree(ref: string): FileTree | undefined;
+  getPolicyAtArtifact(digest: string): Policy | undefined;
+  getPolicyDigestAtArtifact(digest: string): string | undefined;
+  getStage(digest: string): StageProjection | undefined;
+  getTreeAtArtifact?(digest: string): FileTree | undefined;
+}
+
+function createContextFromVerifiedState(
   state: VerifiedRepoState,
+): ArtifactVerificationContext {
+  return {
+    bedstoneId: state.bedstoneId,
+    rpId: state.rpId,
+    allowedOrigins: state.allowedOrigins,
+    activePolicyDigest: state.activePolicyDigest,
+    inceptionDigest: state.inceptionDigest,
+    hasArtifact: (digest) => Object.hasOwn(state.artifactByDigest, digest),
+    getArtifact: (digest) => getOwn(state.artifactByDigest, digest),
+    getRefHead: (ref) => getOwn(state.refs, ref),
+    getRefTree: (ref) => getOwn(state.trees, ref),
+    getPolicyAtArtifact: (digest) => getOwn(state.policyAtArtifact, digest),
+    getPolicyDigestAtArtifact: (digest) => getOwn(state.policyDigestAtArtifact, digest),
+    getStage: (digest) => getOwn(state.stages, digest),
+  };
+}
+
+function createContextFromMutableAccumulator(
+  projection: MutableProjection,
+  artifactByDigest: Readonly<Record<string, VerifiedArtifactEntry>>,
+  inceptionDigest: string,
+): ArtifactVerificationContext {
+  return {
+    get bedstoneId() {
+      return projection.bedstoneId;
+    },
+    get rpId() {
+      return projection.rpId;
+    },
+    get allowedOrigins() {
+      return projection.allowedOrigins;
+    },
+    get activePolicyDigest() {
+      return projection.activePolicyDigest;
+    },
+    inceptionDigest,
+    hasArtifact: (digest) => Object.hasOwn(artifactByDigest, digest),
+    getArtifact: (digest) => getOwn(artifactByDigest, digest),
+    getRefHead: (ref) => getOwn(projection.refs, ref),
+    getRefTree: (ref) => getOwn(projection.trees, ref),
+    getPolicyAtArtifact: (digest) => getOwn(projection.policyAtArtifact, digest),
+    getPolicyDigestAtArtifact: (digest) =>
+      getOwn(projection.policyDigestAtArtifact, digest),
+    getStage: (digest) => getOwn(projection.stages, digest),
+    getTreeAtArtifact: (digest) => getOwn(projection.treeAtArtifact, digest),
+  };
+}
+
+function resolveTreeAtArtifactFromContext(
+  ctx: ArtifactVerificationContext,
   digest: string,
 ): FileTree {
+  const direct = ctx.getTreeAtArtifact?.(digest);
+  if (direct !== undefined) {
+    return direct;
+  }
   let current: string | undefined = digest;
   const visited = new Set<string>();
   while (current !== undefined && !visited.has(current)) {
     visited.add(current);
-    const entry: VerifiedArtifactEntry | undefined = getOwn(
-      state.artifactByDigest,
-      current,
-    );
+    const entry: VerifiedArtifactEntry | undefined = ctx.getArtifact(current);
     if (!entry) return {};
     const art: SignedArtifact = entry.artifact;
     if (art.kind === "inception") return art.initial_tree ?? {};
     if (art.kind === "commit" || art.kind === "stage") return art.tree;
     if (art.kind === "promote") {
       if (art.tree !== undefined) return art.tree;
-      const st = getOwn(state.stages, art.stage_digest);
+      const st = ctx.getStage(art.stage_digest);
       return st ? st.tree : {};
     }
     if (art.kind === "policy") {
@@ -234,8 +323,23 @@ async function verifyTreeBlobs(
   tree: FileTree,
   ports: BedstonePorts,
   requireAllBlobs: boolean,
+  verifiedBlobs?: Map<string, number>,
 ): Promise<Result<void, BedstoneError>> {
   for (const [path, entry] of Object.entries(tree)) {
+    const knownByteLength = verifiedBlobs?.get(entry.sha256);
+    if (knownByteLength !== undefined) {
+      if (knownByteLength !== entry.size) {
+        return err({
+          code: "DigestMismatch",
+          message: `Blob size mismatch for path "${path}": expected ${entry.size}, got ${knownByteLength}`,
+          expected: String(entry.size),
+          actual: String(knownByteLength),
+          target: `blob:${path}`,
+        });
+      }
+      continue;
+    }
+
     const bytes = await ports.blobs.get(entry.sha256);
     if (bytes === null) {
       if (requireAllBlobs) {
@@ -267,6 +371,7 @@ async function verifyTreeBlobs(
         target: `blob:${path}`,
       });
     }
+    verifiedBlobs?.set(entry.sha256, bytes.byteLength);
   }
   return ok(undefined);
 }
@@ -307,6 +412,8 @@ export interface VerifyOptions {
   readonly expectedPolicyRef?: string;
   /** Optional expected WebAuthn clientDataJSON.origin for live host verification (further narrows repository allowed_origins). */
   readonly expectedOrigin?: string;
+  /** Optional shared map (sha256 -> verified byteLength) to deduplicate blob SHA-256 verification across trees while still enforcing entry.size on every reference. */
+  readonly verifiedBlobs?: Map<string, number>;
 }
 
 export interface VerifyArtifactResult {
@@ -314,15 +421,40 @@ export interface VerifyArtifactResult {
   readonly state: VerifiedRepoState;
 }
 
-/**
- * Verifies a single artifact against V0–V6 (and updates the VerifiedRepoState).
- */
-export async function verifyArtifact(
-  input: VerifyArtifactInput,
+export interface VerifyArtifactIncrementalInput {
+  readonly artifact?: unknown;
+  readonly rawJson?: string;
+  readonly expectedDigest?: string;
+  /** Minimal indexed verification context; omit or pass null for inception. */
+  readonly context?: ArtifactVerificationContext | null;
+  readonly seq?: number;
+  readonly expectedBedstoneId?: string;
+  readonly expectedPolicyRef?: string;
+  readonly expectedRef?: string;
+  readonly expectedParents?: readonly string[];
+  readonly expectedTargetDigest?: string;
+}
+
+export interface VerifyArtifactIncrementalResult {
+  readonly entry: VerifiedArtifactEntry;
+  readonly bedstoneId: string;
+  /** Policy recorded at this newly verified artifact (for policy/inception: artifact.policy; otherwise governing policy). */
+  readonly artifactPolicy: Policy;
+  /** Policy digest recorded at this newly verified artifact. */
+  readonly artifactPolicyDigest: string;
+  /** Resulting materialized tree for commit/promote/inception/stage artifacts. */
+  readonly resultingTree?: FileTree;
+  /** Resulting canonical tree digest when applicable. */
+  readonly resultingTreeDigest?: string;
+}
+
+async function verifyArtifactCore(
+  input: VerifyArtifactIncrementalInput,
+  ports: BedstonePorts,
   options?: VerifyOptions,
-): Promise<Result<VerifyArtifactResult, BedstoneError>> {
-  const ports = createDefaultPorts(options?.ports);
+): Promise<Result<VerifyArtifactIncrementalResult, BedstoneError>> {
   const requireBlobs = options?.verifyBlobs === true;
+  const verifiedBlobs = options?.verifiedBlobs;
 
   // 1. Parse rawJson strictly if provided (detects tampered JCS key order / whitespace)
   let rawCandidate: unknown = input.artifact;
@@ -364,13 +496,16 @@ export async function verifyArtifact(
     });
   }
 
-  const prevState = input.state ?? null;
+  const ctx = input.context ?? null;
   const isLiveMode = options?.mode === "live";
   const useLiveClock = isLiveMode || options?.enforceClockWindow === true;
   const clockNow = useLiveClock ? ports.clock.now() : undefined;
 
   // 4. V0 — Inception root of trust vs non-inception parent/pinned policy checks
+  let bedstoneId: string;
   let effectivePolicy: Policy;
+  let artifactPolicy: Policy;
+  let artifactPolicyDigest: string;
   let rpId: string;
   let allowedOrigins: readonly string[];
   let requiredRoles: readonly Role[];
@@ -379,8 +514,10 @@ export async function verifyArtifact(
   let stageAuthorIds: readonly string[] = [];
   const stageAuthorKeyFingerprints = new Set<string>();
   let changedPathsForTreeMutation: readonly string[] = [];
+  let resultingTree: FileTree | undefined;
+  let resultingTreeDigest: string | undefined;
 
-  if (prevState !== null && Object.hasOwn(prevState.artifactByDigest, artifactDigest)) {
+  if (ctx !== null && ctx.hasArtifact(artifactDigest)) {
     return err({
       code: "BindingMismatch",
       message: `Duplicate artifact digest "${artifactDigest}" already exists in repository`,
@@ -390,7 +527,7 @@ export async function verifyArtifact(
   }
 
   if (artifact.kind === "inception") {
-    if (prevState !== null) {
+    if (ctx !== null) {
       return err({
         code: "BindingMismatch",
         message: "Cannot append an inception artifact to an already initialized repository",
@@ -431,18 +568,27 @@ export async function verifyArtifact(
         artifact.initial_tree,
         ports,
         requireBlobs,
+        verifiedBlobs,
       );
       if (!blobCheck.ok) return blobCheck;
+      resultingTree = artifact.initial_tree;
+      resultingTreeDigest = artifact.tree_digest ?? tdRes.value;
+    } else {
+      resultingTree = {};
+      resultingTreeDigest = artifact.tree_digest ?? "";
     }
 
+    bedstoneId = derivedBedstoneId;
     effectivePolicy = artifact.policy;
+    artifactPolicy = artifact.policy;
+    artifactPolicyDigest = artifactDigest;
     rpId = artifact.rp_id;
     allowedOrigins = artifact.allowed_origins;
     const quorum = effectivePolicy.policyQuorum ?? effectivePolicy.promotionQuorum;
     requiredRoles = quorum.roles ?? ["promoter"];
     requiredQuorumK = quorum.k;
   } else {
-    if (prevState === null) {
+    if (ctx === null) {
       return err({
         code: "InvalidManifest",
         message: `First artifact in repository must be "inception", got "${artifact.kind}"`,
@@ -450,15 +596,17 @@ export async function verifyArtifact(
       });
     }
 
+    bedstoneId = ctx.bedstoneId;
+
     // V3 — Repository ID binding
-    const targetRepoId = input.expectedBedstoneId ?? prevState.bedstoneId;
-    if (artifact.bedstone_id !== targetRepoId || artifact.bedstone_id !== prevState.bedstoneId) {
+    const targetRepoId = input.expectedBedstoneId ?? ctx.bedstoneId;
+    if (artifact.bedstone_id !== targetRepoId || artifact.bedstone_id !== ctx.bedstoneId) {
       return err({
         code: "BindingMismatch",
-        message: `Artifact bedstone_id "${artifact.bedstone_id}" does not match repository "${prevState.bedstoneId}"`,
+        message: `Artifact bedstone_id "${artifact.bedstone_id}" does not match repository "${ctx.bedstoneId}"`,
         artifactDigest,
         field: "bedstone_id",
-        expected: prevState.bedstoneId,
+        expected: ctx.bedstoneId,
         actual: artifact.bedstone_id,
       });
     }
@@ -519,11 +667,11 @@ export async function verifyArtifact(
 
     // V3 — All referenced parents must exist in this repository & V4 causal monotonicity
     for (const parentDigest of artifact.parents) {
-      const parentEntry = getOwn(prevState.artifactByDigest, parentDigest);
+      const parentEntry = ctx.getArtifact(parentDigest);
       if (!parentEntry) {
         return err({
           code: "BindingMismatch",
-          message: `Parent artifact "${parentDigest}" does not exist in repository "${prevState.bedstoneId}"`,
+          message: `Parent artifact "${parentDigest}" does not exist in repository "${ctx.bedstoneId}"`,
           artifactDigest,
           field: "parents",
           actual: parentDigest,
@@ -553,8 +701,8 @@ export async function verifyArtifact(
 
     let resolvedPolicyRef: string;
     if (isBranchArtifact) {
-      const parentPolicy = getOwn(prevState.policyAtArtifact, firstParent);
-      const parentPolicyDigest = getOwn(prevState.policyDigestAtArtifact, firstParent);
+      const parentPolicy = ctx.getPolicyAtArtifact(firstParent);
+      const parentPolicyDigest = ctx.getPolicyDigestAtArtifact(firstParent);
       if (!parentPolicy || !parentPolicyDigest) {
         return err({
           code: "CorruptProjection",
@@ -563,7 +711,7 @@ export async function verifyArtifact(
         });
       }
       if (artifact.policy_ref !== undefined) {
-        const refEntry = getOwn(prevState.artifactByDigest, artifact.policy_ref);
+        const refEntry = ctx.getArtifact(artifact.policy_ref);
         if (
           !refEntry ||
           (refEntry.artifact.kind !== "inception" &&
@@ -591,11 +739,11 @@ export async function verifyArtifact(
       resolvedPolicyRef = parentPolicyDigest;
       effectivePolicy = parentPolicy;
     } else {
-      const refEntry = getOwn(prevState.artifactByDigest, artifact.policy_ref);
+      const refEntry = ctx.getArtifact(artifact.policy_ref);
       if (!refEntry) {
         return err({
           code: "BindingMismatch",
-          message: `policy_ref "${artifact.policy_ref}" does not exist in repository "${prevState.bedstoneId}"`,
+          message: `policy_ref "${artifact.policy_ref}" does not exist in repository "${ctx.bedstoneId}"`,
           artifactDigest,
           field: "policy_ref",
           actual: artifact.policy_ref,
@@ -624,7 +772,7 @@ export async function verifyArtifact(
           actual: String(artifact.signed_at),
         });
       }
-      const pinnedPolicy = getOwn(prevState.policyAtArtifact, artifact.policy_ref);
+      const pinnedPolicy = ctx.getPolicyAtArtifact(artifact.policy_ref);
       if (!pinnedPolicy) {
         return err({
           code: "CorruptProjection",
@@ -657,25 +805,27 @@ export async function verifyArtifact(
     if (
       enforceActivePolicyHead &&
       !isBranchArtifact &&
-      resolvedPolicyRef !== prevState.activePolicyDigest
+      resolvedPolicyRef !== ctx.activePolicyDigest
     ) {
       return err({
         code: "BindingMismatch",
-        message: `Live ingestion requires policy_ref to equal current active policy head "${prevState.activePolicyDigest}", got "${resolvedPolicyRef}"`,
+        message: `Live ingestion requires policy_ref to equal current active policy head "${ctx.activePolicyDigest}", got "${resolvedPolicyRef}"`,
         artifactDigest,
         field: "policy_ref",
-        expected: prevState.activePolicyDigest,
+        expected: ctx.activePolicyDigest,
         actual: resolvedPolicyRef,
       });
     }
 
-    rpId = prevState.rpId;
-    allowedOrigins = prevState.allowedOrigins;
+    rpId = ctx.rpId;
+    allowedOrigins = ctx.allowedOrigins;
+    artifactPolicy = artifact.kind === "policy" ? artifact.policy : effectivePolicy;
+    artifactPolicyDigest = artifact.kind === "policy" ? artifactDigest : resolvedPolicyRef;
 
     // Kind-specific cryptographic binding, CAS, and blob checks
     switch (artifact.kind) {
       case "policy": {
-        const currentHead = getOwn(prevState.refs, artifact.ref);
+        const currentHead = ctx.getRefHead(artifact.ref);
         if (currentHead !== undefined && currentHead !== firstParent) {
           return err({
             code: "HeadMismatch",
@@ -715,7 +865,7 @@ export async function verifyArtifact(
             actual: artifact.tree_digest,
           });
         }
-        const currentHead = getOwn(prevState.refs, artifact.ref);
+        const currentHead = ctx.getRefHead(artifact.ref);
         if (currentHead !== undefined && currentHead !== firstParent) {
           return err({
             code: "HeadMismatch",
@@ -726,15 +876,24 @@ export async function verifyArtifact(
             actualParent: firstParent,
           });
         }
-        const blobCheck = await verifyTreeBlobs(artifact.tree, ports, requireBlobs);
+        const blobCheck = await verifyTreeBlobs(
+          artifact.tree,
+          ports,
+          requireBlobs,
+          verifiedBlobs,
+        );
         if (!blobCheck.ok) return blobCheck;
 
-        const parentTree =
-          getOwn(prevState.trees, artifact.ref) ??
-          resolveTreeAtArtifact(prevState, firstParent);
-        changedPathsForTreeMutation = diffTrees(parentTree, artifact.tree).entries.map(
-          (e) => e.path,
-        );
+        if (effectivePolicy.pathRules !== undefined && effectivePolicy.pathRules.length > 0) {
+          const parentTree =
+            ctx.getRefTree(artifact.ref) ??
+            resolveTreeAtArtifactFromContext(ctx, firstParent);
+          changedPathsForTreeMutation = diffTrees(parentTree, artifact.tree).entries.map(
+            (e) => e.path,
+          );
+        }
+        resultingTree = artifact.tree;
+        resultingTreeDigest = artifact.tree_digest;
         requiredRoles = defaultRolesForKind("commit", effectivePolicy, artifact.ref);
         requiredQuorumK = 1;
         break;
@@ -763,16 +922,23 @@ export async function verifyArtifact(
             actual: artifact.tree_digest,
           });
         }
-        const blobCheck = await verifyTreeBlobs(artifact.tree, ports, requireBlobs);
+        const blobCheck = await verifyTreeBlobs(
+          artifact.tree,
+          ports,
+          requireBlobs,
+          verifiedBlobs,
+        );
         if (!blobCheck.ok) return blobCheck;
 
+        resultingTree = artifact.tree;
+        resultingTreeDigest = artifact.tree_digest;
         requiredRoles = defaultRolesForKind("stage", effectivePolicy);
         requiredQuorumK = 1;
         break;
       }
 
       case "promote": {
-        const stage = getOwn(prevState.stages, artifact.stage_digest);
+        const stage = ctx.getStage(artifact.stage_digest);
         if (!stage) {
           return err({
             code: "BindingMismatch",
@@ -804,7 +970,7 @@ export async function verifyArtifact(
           });
         }
         for (const parentDigest of artifact.parents) {
-          const parentEntry = getOwn(prevState.artifactByDigest, parentDigest);
+          const parentEntry = ctx.getArtifact(parentDigest);
           if (!parentEntry || !COMMITTED_PARENT_KINDS.has(parentEntry.artifact.kind)) {
             return err({
               code: "BindingMismatch",
@@ -815,7 +981,7 @@ export async function verifyArtifact(
             });
           }
         }
-        const currentHead = getOwn(prevState.refs, artifact.ref);
+        const currentHead = ctx.getRefHead(artifact.ref);
         if (currentHead !== undefined && currentHead !== firstParent) {
           return err({
             code: "HeadMismatch",
@@ -860,7 +1026,12 @@ export async function verifyArtifact(
                 actual: artifact.tree_digest,
               });
             }
-            const blobCheck = await verifyTreeBlobs(artifact.tree, ports, requireBlobs);
+            const blobCheck = await verifyTreeBlobs(
+              artifact.tree,
+              ports,
+              requireBlobs,
+              verifiedBlobs,
+            );
             if (!blobCheck.ok) return blobCheck;
           } else {
             if (artifact.tree_digest !== stage.treeDigest) {
@@ -873,7 +1044,12 @@ export async function verifyArtifact(
                 actual: artifact.tree_digest,
               });
             }
-            const blobCheck = await verifyTreeBlobs(stage.tree, ports, requireBlobs);
+            const blobCheck = await verifyTreeBlobs(
+              stage.tree,
+              ports,
+              requireBlobs,
+              verifiedBlobs,
+            );
             if (!blobCheck.ok) return blobCheck;
           }
         } else {
@@ -908,17 +1084,25 @@ export async function verifyArtifact(
               actual: artifact.tree_digest,
             });
           }
-          const blobCheck = await verifyTreeBlobs(artifact.tree, ports, requireBlobs);
+          const blobCheck = await verifyTreeBlobs(
+            artifact.tree,
+            ports,
+            requireBlobs,
+            verifiedBlobs,
+          );
           if (!blobCheck.ok) return blobCheck;
         }
 
-        const resultingTree = artifact.tree ?? stage.tree;
-        const parentTree =
-          getOwn(prevState.trees, artifact.ref) ??
-          resolveTreeAtArtifact(prevState, firstParent);
-        changedPathsForTreeMutation = diffTrees(parentTree, resultingTree).entries.map(
-          (e) => e.path,
-        );
+        resultingTree = artifact.tree ?? stage.tree;
+        resultingTreeDigest = artifact.tree_digest;
+        if (effectivePolicy.pathRules !== undefined && effectivePolicy.pathRules.length > 0) {
+          const parentTree =
+            ctx.getRefTree(artifact.ref) ??
+            resolveTreeAtArtifactFromContext(ctx, firstParent);
+          changedPathsForTreeMutation = diffTrees(parentTree, resultingTree).entries.map(
+            (e) => e.path,
+          );
+        }
 
         const quorum = effectivePolicy.promotionQuorum;
         requiredRoles = quorum.roles ?? ["promoter"];
@@ -926,7 +1110,7 @@ export async function verifyArtifact(
         distinctFromAuthor = quorum.distinctFromAuthor === true;
         stageAuthorIds = stage.authorIds;
         if (distinctFromAuthor) {
-          const stagePolicy = getOwn(prevState.policyAtArtifact, stage.policyRef);
+          const stagePolicy = ctx.getPolicyAtArtifact(stage.policyRef);
           for (const authorId of stage.authorIds) {
             const authorInStagePolicy = getOwn(stagePolicy?.signers, authorId);
             if (authorInStagePolicy) {
@@ -1167,31 +1351,98 @@ export async function verifyArtifact(
     });
   }
 
-  // 7. Build updated VerifiedRepoState via pure reducer
-  const seq = prevState ? prevState.artifacts.length + 1 : 1;
   const entry: VerifiedArtifactEntry = {
-    seq,
+    seq: input.seq ?? 1,
     digest: artifactDigest,
     artifact,
     verifiedSigners: Array.from(verifiedSigners),
   };
 
+  return ok({
+    entry,
+    bedstoneId,
+    artifactPolicy,
+    artifactPolicyDigest,
+    ...(resultingTree !== undefined ? { resultingTree } : {}),
+    ...(resultingTreeDigest !== undefined ? { resultingTreeDigest } : {}),
+  });
+}
+
+/**
+ * Verifies a single artifact against V0–V6 using a minimal indexed ArtifactVerificationContext
+ * without loading or replaying the full artifact history.
+ */
+export async function verifyArtifactIncremental(
+  input: VerifyArtifactIncrementalInput,
+  options?: VerifyOptions,
+): Promise<Result<VerifyArtifactIncrementalResult, BedstoneError>> {
+  const ports = createDefaultPorts(options?.ports);
+  return verifyArtifactCore(input, ports, options);
+}
+
+/**
+ * Verifies a single artifact against V0–V6 (and updates the VerifiedRepoState incrementally).
+ */
+export async function verifyArtifact(
+  input: VerifyArtifactInput,
+  options?: VerifyOptions,
+): Promise<Result<VerifyArtifactResult, BedstoneError>> {
+  const ports = createDefaultPorts(options?.ports);
+  const prevState = input.state ?? null;
+  const ctx = prevState !== null ? createContextFromVerifiedState(prevState) : null;
+  const seq = prevState ? prevState.artifacts.length + 1 : 1;
+
+  const coreRes = await verifyArtifactCore(
+    {
+      artifact: input.artifact,
+      rawJson: input.rawJson,
+      expectedDigest: input.expectedDigest,
+      context: ctx,
+      seq,
+      expectedBedstoneId: input.expectedBedstoneId,
+      expectedPolicyRef: input.expectedPolicyRef,
+      expectedRef: input.expectedRef,
+      expectedParents: input.expectedParents,
+      expectedTargetDigest: input.expectedTargetDigest,
+    },
+    ports,
+    options,
+  );
+  if (!coreRes.ok) {
+    return coreRes;
+  }
+
+  const { entry } = coreRes.value;
+  let nextProjection: RepoProjection;
+  if (prevState === null) {
+    const initRes = createMutableProjection(entry);
+    if (!initRes.ok) return initRes;
+    nextProjection = freezeMutableProjection(initRes.value);
+  } else {
+    const resolvedParentTree =
+      entry.artifact.kind === "policy"
+        ? resolveTreeAtArtifactFromContext(ctx!, entry.artifact.parents[0]!)
+        : undefined;
+    const stepProjRes = applyVerifiedEntryToProjection(
+      prevState,
+      entry,
+      resolvedParentTree,
+    );
+    if (!stepProjRes.ok) return stepProjRes;
+    nextProjection = stepProjRes.value;
+  }
+
   const allEntries: VerifiedArtifactEntry[] = prevState
     ? [...prevState.artifacts, entry]
     : [entry];
-
-  const reducedRes = reduceProjections(allEntries);
-  if (!reducedRes.ok) {
-    return reducedRes;
-  }
-
   const artifactByDigest: Record<string, VerifiedArtifactEntry> = prevState
-    ? { ...prevState.artifactByDigest, [artifactDigest]: entry }
-    : { [artifactDigest]: entry };
+    ? { ...prevState.artifactByDigest }
+    : {};
+  setOwn(artifactByDigest, entry.digest, entry);
 
   const nextState: VerifiedRepoState = {
-    ...reducedRes.value,
-    inceptionDigest: prevState ? prevState.inceptionDigest : artifactDigest,
+    ...nextProjection,
+    inceptionDigest: prevState ? prevState.inceptionDigest : entry.digest,
     artifacts: allEntries,
     artifactByDigest,
   };
@@ -1226,8 +1477,8 @@ function isRecordWrapper(
 }
 
 /**
- * Walks an entire repository from inception, strictly enforcing V0–V7,
- * and returns Result<VerifiedRepoState, BedstoneError>.
+ * Walks an entire repository from inception in O(A) linear time with deduplicated blob verification,
+ * strictly enforcing V0–V7, and returns Result<VerifiedRepoState, BedstoneError>.
  */
 export async function verifyRepository(
   input: VerifyRepositoryInput,
@@ -1240,7 +1491,18 @@ export async function verifyRepository(
     });
   }
 
-  let currentState: VerifiedRepoState | null = null;
+  const ports = createDefaultPorts(options?.ports);
+  const verifiedBlobs = options?.verifiedBlobs ?? new Map<string, number>();
+  const stepOptions: VerifyOptions = {
+    ...options,
+    verifiedBlobs,
+  };
+
+  let mutableProjection: MutableProjection | null = null;
+  let inceptionDigest = "";
+  const artifacts: VerifiedArtifactEntry[] = [];
+  const artifactByDigest: Record<string, VerifiedArtifactEntry> = {};
+  let mutableCtx: ArtifactVerificationContext | null = null;
 
   for (let i = 0; i < input.artifacts.length; i++) {
     const item = input.artifacts[i]!;
@@ -1248,43 +1510,57 @@ export async function verifyRepository(
       ? item
       : { artifact: item };
 
-    const stepRes = await verifyArtifact(
+    const stepRes = await verifyArtifactCore(
       {
         artifact: wrapped.artifact,
         rawJson: wrapped.rawJson,
         expectedDigest: wrapped.expectedDigest,
-        state: currentState,
+        context: mutableCtx,
+        seq: i + 1,
         expectedBedstoneId:
-          i === 0 ? input.expectedBedstoneId : currentState?.bedstoneId,
+          i === 0 ? input.expectedBedstoneId : mutableProjection?.bedstoneId,
       },
-      options,
+      ports,
+      stepOptions,
     );
     if (!stepRes.ok) {
       return stepRes;
     }
-    currentState = stepRes.value.state;
+
+    const { entry } = stepRes.value;
+    if (mutableProjection === null) {
+      const initRes = createMutableProjection(entry);
+      if (!initRes.ok) return initRes;
+      mutableProjection = initRes.value;
+      inceptionDigest = entry.digest;
+      artifacts.push(entry);
+      setOwn(artifactByDigest, entry.digest, entry);
+      mutableCtx = createContextFromMutableAccumulator(
+        mutableProjection,
+        artifactByDigest,
+        inceptionDigest,
+      );
+    } else {
+      const applyRes = applyEntryToMutableProjection(mutableProjection, entry);
+      if (!applyRes.ok) return applyRes;
+      artifacts.push(entry);
+      setOwn(artifactByDigest, entry.digest, entry);
+    }
   }
 
-  if (currentState === null) {
+  if (mutableProjection === null) {
     return err({
       code: "InvalidManifest",
       message: "Repository verification produced no state",
     });
   }
 
-  // V7 — Projection Integrity verification via deterministic replay
-  const replayRes = reduceProjections(currentState.artifacts);
-  if (!replayRes.ok) {
-    return replayRes;
-  }
-  const selfCheck = verifyProjectionIntegrity(replayRes.value, currentState);
-  if (!selfCheck.ok) {
-    return selfCheck;
-  }
+  const finalProjection = freezeMutableProjection(mutableProjection);
 
+  // V7 — Claimed projection integrity verification
   if (input.claimedProjection !== undefined) {
     const claimedCheck = verifyProjectionIntegrity(
-      replayRes.value,
+      finalProjection,
       input.claimedProjection,
     );
     if (!claimedCheck.ok) {
@@ -1292,5 +1568,10 @@ export async function verifyRepository(
     }
   }
 
-  return ok(currentState);
+  return ok({
+    ...finalProjection,
+    inceptionDigest,
+    artifacts,
+    artifactByDigest,
+  });
 }

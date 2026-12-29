@@ -168,18 +168,57 @@ export function inspectPersistDirectory(persistDir: string): SqliteStorageBreakd
     const outboxCount =
       (db.prepare("SELECT COUNT(*) AS cnt FROM event_outbox").get() as { cnt: number }).cnt;
 
-    const psRow = db
-      .prepare(
-        `SELECT
-          COALESCE(LENGTH(CAST(active_policy_json AS BLOB)), 0) +
-          COALESCE(LENGTH(CAST(policy_by_ref_json AS BLOB)), 0) +
-          COALESCE(LENGTH(CAST(policy_digest_by_ref_json AS BLOB)), 0) +
-          COALESCE(LENGTH(CAST(policy_at_artifact_json AS BLOB)), 0) +
-          COALESCE(LENGTH(CAST(policy_digest_at_artifact_json AS BLOB)), 0) AS total_bytes,
-          COALESCE(LENGTH(CAST(policy_at_artifact_json AS BLOB)), 0) AS paa_bytes
-        FROM policy_state WHERE id = 1`,
-      )
-      .get() as { total_bytes: number; paa_bytes: number } | undefined;
+    const psCols = new Set(
+      (db.prepare("PRAGMA table_info(policy_state)").all() as { name: string }[]).map(
+        (c) => c.name,
+      ),
+    );
+    let policyStateBytes = 0;
+    let policyAtArtifactJsonBytes = 0;
+    if (psCols.has("policy_at_artifact_json")) {
+      const psRow = db
+        .prepare(
+          `SELECT
+            COALESCE(LENGTH(CAST(active_policy_json AS BLOB)), 0) +
+            COALESCE(LENGTH(CAST(policy_by_ref_json AS BLOB)), 0) +
+            COALESCE(LENGTH(CAST(policy_digest_by_ref_json AS BLOB)), 0) +
+            COALESCE(LENGTH(CAST(policy_at_artifact_json AS BLOB)), 0) +
+            COALESCE(LENGTH(CAST(policy_digest_at_artifact_json AS BLOB)), 0) AS total_bytes,
+            COALESCE(LENGTH(CAST(policy_at_artifact_json AS BLOB)), 0) AS paa_bytes
+          FROM policy_state WHERE id = 1`,
+        )
+        .get() as { total_bytes: number; paa_bytes: number } | undefined;
+      policyStateBytes = psRow?.total_bytes ?? 0;
+      policyAtArtifactJsonBytes = psRow?.paa_bytes ?? 0;
+    } else {
+      const psRow = db
+        .prepare(
+          `SELECT
+            COALESCE(LENGTH(CAST(active_policy_json AS BLOB)), 0) +
+            COALESCE(LENGTH(CAST(policy_by_ref_json AS BLOB)), 0) +
+            COALESCE(LENGTH(CAST(policy_digest_by_ref_json AS BLOB)), 0) AS total_bytes
+          FROM policy_state WHERE id = 1`,
+        )
+        .get() as { total_bytes: number } | undefined;
+      let normalizedBytes = 0;
+      try {
+        const polRow = db
+          .prepare(
+            "SELECT COALESCE(SUM(LENGTH(digest) + LENGTH(CAST(policy_json AS BLOB))), 0) AS bytes FROM policies",
+          )
+          .get() as { bytes: number };
+        const apRow = db
+          .prepare(
+            "SELECT COALESCE(SUM(LENGTH(artifact_digest) + LENGTH(policy_digest)), 0) AS bytes FROM artifact_policies",
+          )
+          .get() as { bytes: number };
+        normalizedBytes = polRow.bytes + apRow.bytes;
+      } catch {
+        normalizedBytes = 0;
+      }
+      policyStateBytes = (psRow?.total_bytes ?? 0) + normalizedBytes;
+      policyAtArtifactJsonBytes = normalizedBytes;
+    }
 
     // Sum FTS5 shadow table payload bytes (data + content + idx + docsize)
     let searchFtsShadowBytes = 0;
@@ -228,8 +267,8 @@ export function inspectPersistDirectory(persistDir: string): SqliteStorageBreakd
         ticketsCount,
         notesCount,
         outboxCount,
-        policyStateBytes: psRow?.total_bytes ?? 0,
-        policyAtArtifactJsonBytes: psRow?.paa_bytes ?? 0,
+        policyStateBytes,
+        policyAtArtifactJsonBytes,
         searchFtsShadowBytes,
       },
     };

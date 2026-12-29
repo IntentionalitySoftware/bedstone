@@ -1,27 +1,31 @@
 import { DurableObject } from "cloudflare:workers";
 import {
+  bytesToHex,
   canonicalizeJcs,
   createFixedClock,
   createSystemClock,
   createWebCryptoPort,
   digestManifest,
-  encodeBundle,
+  encodeBundleStream,
   err,
   formatBedstoneId,
   isValidSha256Hex,
   ok,
   parseStrictCanonicalJson,
-  reduceProjections,
   sha256Hex,
   validateSignedArtifact,
-  verifyArtifact,
+  verifyArtifactIncremental,
   verifyRepository,
+  type ArtifactVerificationContext,
   type BedstoneError,
+  type BlobStorePort,
   type ClockPort,
+  type FileEntry,
   type FileTree,
   type Policy,
   type Result,
   type SignedArtifact,
+  type StageProjection,
   type VerifiedArtifactEntry,
   type VerifiedRepoState,
 } from "@bedstone/core";
@@ -208,6 +212,10 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
   private customTokenVerifierConfig: CapabilityTokenVerifierConfig | null = null;
   private readonly inFlightBlobs = new Map<string, number>();
   private readonly activeR2DeletePromises = new Map<string, Promise<void>>();
+  private activeGcCount = 0;
+  private readonly gcProtectedBlobs = new Set<string>();
+  private readonly verifiedBlobSizes = new Map<string, number>();
+  private static readonly MAX_VERIFIED_BLOB_CACHE = 100_000;
 
   constructor(ctx: DurableObjectState, env: BedstoneEnv) {
     super(ctx, env);
@@ -390,52 +398,289 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       .toArray();
   }
 
-  private reconstructVerifiedStateFromLogSync(
-    rows: readonly StoredArtifactRow[],
-  ): Result<VerifiedRepoState | null, BedstoneError> {
-    if (rows.length === 0) {
-      return ok(null);
+  private loadRefTreeSync(ref: string): FileTree | undefined {
+    const refRow = this.sql
+      .exec<{ ref: string }>("SELECT ref FROM refs WHERE ref = ? LIMIT 1", ref)
+      .toArray()[0];
+    if (!refRow) return undefined;
+    const tree: Record<string, FileEntry> = {};
+    for (const row of this.sql
+      .exec<{ path: string; sha256: string; size: number; mode: string }>(
+        "SELECT path, sha256, size, mode FROM files WHERE ref = ?",
+        ref,
+      )
+      .toArray()) {
+      Object.defineProperty(tree, row.path, {
+        value: { sha256: row.sha256, size: row.size, mode: row.mode },
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
     }
-    const entries: VerifiedArtifactEntry[] = [];
-    const artifactByDigest: Record<string, VerifiedArtifactEntry> = {};
+    return tree;
+  }
 
-    for (const row of rows) {
-      const parsedRes = parseStrictCanonicalJson(row.raw_json);
-      if (!parsedRes.ok) {
-        return err({
-          code: "DigestMismatch",
-          message: `Authoritative artifact row seq=${row.seq} has corrupted raw_json: ${parsedRes.error.message}`,
-          target: `artifacts:${row.seq}`,
-        });
-      }
-      const valRes = validateSignedArtifact(parsedRes.value);
-      if (!valRes.ok) {
-        return valRes;
-      }
-      const verifiedSigners = Array.from(
-        new Set(valRes.value.signatures.map((s) => s.signer_id)),
-      );
-      const entry: VerifiedArtifactEntry = {
-        seq: row.seq,
-        digest: row.digest,
-        artifact: valRes.value,
-        verifiedSigners,
+  private readArtifactEntryByDigestSync(
+    digest: string,
+  ): VerifiedArtifactEntry | undefined {
+    const row = this.sql
+      .exec<{ seq: number; digest: string; raw_json: string }>(
+        "SELECT seq, digest, raw_json FROM artifacts WHERE digest = ? LIMIT 1",
+        digest,
+      )
+      .toArray()[0];
+    if (!row) return undefined;
+    const parsedRes = parseStrictCanonicalJson(row.raw_json);
+    if (!parsedRes.ok) return undefined;
+    const valRes = validateSignedArtifact(parsedRes.value);
+    if (!valRes.ok) return undefined;
+    const verifiedSigners = Array.from(
+      new Set(valRes.value.signatures.map((s) => s.signer_id)),
+    );
+    return {
+      seq: row.seq,
+      digest: row.digest,
+      artifact: valRes.value,
+      verifiedSigners,
+    };
+  }
+
+  private readStageProjectionByDigestSync(
+    digest: string,
+  ): StageProjection | undefined {
+    const s = this.sql
+      .exec<{
+        digest: string;
+        stage_id: string;
+        base_commit: string;
+        policy_ref: string;
+        tree_json: string;
+        tree_digest: string;
+        summary: string;
+        author_ids_json: string;
+        created_at: number;
+        ttl_ms: number | null;
+        target_ref: string | null;
+        status: string;
+        promoted_by_digest: string | null;
+      }>("SELECT * FROM stages WHERE digest = ? LIMIT 1", digest)
+      .toArray()[0];
+    if (!s) return undefined;
+    try {
+      return {
+        digest: s.digest,
+        stageId: s.stage_id,
+        baseCommit: s.base_commit,
+        policyRef: s.policy_ref,
+        tree: JSON.parse(s.tree_json) as FileTree,
+        treeDigest: s.tree_digest,
+        summary: s.summary,
+        authorIds: JSON.parse(s.author_ids_json) as string[],
+        signedAt: s.created_at,
+        ...(s.ttl_ms !== null ? { ttlMs: s.ttl_ms } : {}),
+        ...(s.target_ref !== null ? { targetRef: s.target_ref } : {}),
+        status: s.status as StageProjection["status"],
+        ...(s.promoted_by_digest !== null
+          ? { promotedByDigest: s.promoted_by_digest }
+          : {}),
       };
-      entries.push(entry);
-      artifactByDigest[row.digest] = entry;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private resolveAncestorTreeSync(startDigest: string): {
+    readonly tree: FileTree;
+    readonly treeDigest: string;
+  } {
+    let cursor: string | undefined = startDigest;
+    const visited = new Set<string>();
+    while (cursor !== undefined && !visited.has(cursor)) {
+      visited.add(cursor);
+      const entry = this.readArtifactEntryByDigestSync(cursor);
+      if (!entry) break;
+      const art = entry.artifact;
+      if (art.kind === "inception") {
+        return { tree: art.initial_tree ?? {}, treeDigest: art.tree_digest ?? "" };
+      }
+      if (art.kind === "commit" || art.kind === "stage") {
+        return { tree: art.tree, treeDigest: art.tree_digest };
+      }
+      if (art.kind === "promote") {
+        if (art.tree !== undefined) {
+          return { tree: art.tree, treeDigest: art.tree_digest };
+        }
+        const st = this.readStageProjectionByDigestSync(art.stage_digest);
+        return { tree: st?.tree ?? {}, treeDigest: art.tree_digest };
+      }
+      if (art.kind === "policy") {
+        cursor = art.parents[0];
+        continue;
+      }
+      break;
+    }
+    return { tree: {}, treeDigest: "" };
+  }
+
+  /**
+   * Builds a lazy indexed ArtifactVerificationContext backed directly by DO SQLite tables
+   * so submitArtifact() runs in O(1) for non-tree artifacts and O(changed files) for tree artifacts.
+   */
+  private createSqlVerificationContextSync(): Result<
+    ArtifactVerificationContext | null,
+    BedstoneError
+  > {
+    const ps = this.sql
+      .exec<{
+        bedstone_id: string;
+        rp_id: string;
+        allowed_origins_json: string;
+        inception_digest: string;
+        active_policy_digest: string;
+      }>(
+        `SELECT bedstone_id, rp_id, allowed_origins_json, inception_digest, active_policy_digest
+         FROM policy_state WHERE id = 1`,
+      )
+      .toArray()[0];
+
+    if (!ps) {
+      const cnt =
+        this.sql
+          .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM artifacts")
+          .toArray()[0]?.cnt ?? 0;
+      if (cnt === 0) {
+        return ok(null);
+      }
+      return err({
+        code: "CorruptProjection",
+        message:
+          "Derived policy_state table is missing on an initialized repository; run verifyAndRebuild()",
+        field: "policy_state",
+      });
     }
 
-    const reducedRes = reduceProjections(entries);
-    if (!reducedRes.ok) {
-      return reducedRes;
+    let allowedOrigins: string[];
+    try {
+      allowedOrigins = JSON.parse(ps.allowed_origins_json) as string[];
+    } catch {
+      return err({
+        code: "CorruptProjection",
+        message: "Corrupted allowed_origins_json in policy_state; run verifyAndRebuild()",
+        field: "allowedOrigins",
+      });
     }
 
-    return ok({
-      ...reducedRes.value,
-      inceptionDigest: entries[0]!.digest,
-      artifacts: entries,
-      artifactByDigest,
-    });
+    const artifactCache = new Map<string, VerifiedArtifactEntry | null>();
+    const policyDigestCache = new Map<string, string | null>();
+    const policyByDigestCache = new Map<string, Policy | null>();
+    const refHeadCache = new Map<string, string | null>();
+    const refTreeCache = new Map<string, FileTree | null>();
+    const stageCache = new Map<string, StageProjection | null>();
+
+    const getPolicyDigest = (digest: string): string | undefined => {
+      if (policyDigestCache.has(digest)) {
+        return policyDigestCache.get(digest) ?? undefined;
+      }
+      const row = this.sql
+        .exec<{ policy_digest: string }>(
+          "SELECT policy_digest FROM artifact_policies WHERE artifact_digest = ? LIMIT 1",
+          digest,
+        )
+        .toArray()[0];
+      const value = row?.policy_digest ?? null;
+      policyDigestCache.set(digest, value);
+      return value ?? undefined;
+    };
+
+    const getPolicyByDigest = (pDigest: string): Policy | undefined => {
+      if (policyByDigestCache.has(pDigest)) {
+        return policyByDigestCache.get(pDigest) ?? undefined;
+      }
+      const row = this.sql
+        .exec<{ policy_json: string }>(
+          "SELECT policy_json FROM policies WHERE digest = ? LIMIT 1",
+          pDigest,
+        )
+        .toArray()[0];
+      if (!row) {
+        policyByDigestCache.set(pDigest, null);
+        return undefined;
+      }
+      try {
+        const parsed = JSON.parse(row.policy_json) as Policy;
+        policyByDigestCache.set(pDigest, parsed);
+        return parsed;
+      } catch {
+        policyByDigestCache.set(pDigest, null);
+        return undefined;
+      }
+    };
+
+    const ctx: ArtifactVerificationContext = {
+      bedstoneId: ps.bedstone_id,
+      rpId: ps.rp_id,
+      allowedOrigins,
+      activePolicyDigest: ps.active_policy_digest,
+      inceptionDigest: ps.inception_digest,
+      hasArtifact: (digest) => {
+        if (artifactCache.has(digest)) {
+          return artifactCache.get(digest) !== null;
+        }
+        const row = this.sql
+          .exec<{ found: number }>(
+            "SELECT 1 AS found FROM artifacts WHERE digest = ? LIMIT 1",
+            digest,
+          )
+          .toArray()[0];
+        return row !== undefined;
+      },
+      getArtifact: (digest) => {
+        if (artifactCache.has(digest)) {
+          return artifactCache.get(digest) ?? undefined;
+        }
+        const entry = this.readArtifactEntryByDigestSync(digest) ?? null;
+        artifactCache.set(digest, entry);
+        return entry ?? undefined;
+      },
+      getRefHead: (ref) => {
+        if (refHeadCache.has(ref)) {
+          return refHeadCache.get(ref) ?? undefined;
+        }
+        const row = this.sql
+          .exec<{ head_digest: string }>(
+            "SELECT head_digest FROM refs WHERE ref = ? LIMIT 1",
+            ref,
+          )
+          .toArray()[0];
+        const value = row?.head_digest ?? null;
+        refHeadCache.set(ref, value);
+        return value ?? undefined;
+      },
+      getRefTree: (ref) => {
+        if (refTreeCache.has(ref)) {
+          return refTreeCache.get(ref) ?? undefined;
+        }
+        const tree = this.loadRefTreeSync(ref) ?? null;
+        refTreeCache.set(ref, tree);
+        return tree ?? undefined;
+      },
+      getPolicyDigestAtArtifact: getPolicyDigest,
+      getPolicyAtArtifact: (digest) => {
+        const pDigest = getPolicyDigest(digest);
+        if (!pDigest) return undefined;
+        return getPolicyByDigest(pDigest);
+      },
+      getStage: (digest) => {
+        if (stageCache.has(digest)) {
+          return stageCache.get(digest) ?? undefined;
+        }
+        const stage = this.readStageProjectionByDigestSync(digest) ?? null;
+        stageCache.set(digest, stage);
+        return stage ?? undefined;
+      },
+    };
+
+    return ok(ctx);
   }
 
   private computeProtectedStageDigestsSync(): Set<string> {
@@ -479,20 +724,26 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       if (protectedDigests.has(stage.digest)) {
         continue;
       }
-      if (nowMs !== undefined && stage.expiry <= nowMs) {
-        continue;
-      }
       if (nextExpiry === null || stage.expiry < nextExpiry) {
         nextExpiry = stage.expiry;
       }
     }
 
     if (nextExpiry !== null) {
-      await this.ctx.storage.setAlarm(nextExpiry);
-    } else {
-      await this.ctx.storage.deleteAlarm();
+      const effectiveNow = Math.max(
+        nowMs ?? this.clockPort.now(),
+        this.clockPort.now(),
+      );
+      const scheduledAt =
+        nextExpiry <= effectiveNow
+          ? Math.max(nextExpiry, effectiveNow + 1000)
+          : nextExpiry;
+      await this.ctx.storage.setAlarm(scheduledAt);
+      return scheduledAt;
     }
-    return nextExpiry;
+
+    await this.ctx.storage.deleteAlarm();
+    return null;
   }
 
   /** Initializes a repository with its root `inception` artifact. */
@@ -584,18 +835,15 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         }
       }
 
-      const existingRows = this.readAllArtifactRowsSync();
-      const prevStateRes = this.reconstructVerifiedStateFromLogSync(existingRows);
-      if (!prevStateRes.ok) return prevStateRes;
-      const prevState = prevStateRes.value;
+      const sqlCtxRes = this.createSqlVerificationContextSync();
+      if (!sqlCtxRes.ok) return sqlCtxRes;
+      const sqlCtx = sqlCtxRes.value;
 
-      const fetchedBlobsCache = new Map<string, Uint8Array>(overlayBlobs);
       const blobPort = createDoBlobStorePort({
         sql: this.sql,
         bucket: this.env.BEDSTONE_BLOBS,
         bedstoneId: targetBedstoneId,
         overlay: overlayBlobs,
-        cache: fetchedBlobsCache,
       });
 
       const clock =
@@ -603,13 +851,23 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           ? createFixedClock(req.nowMs)
           : this.clockPort;
 
+      const isTreeBearing =
+        artifact.kind === "inception" ||
+        artifact.kind === "commit" ||
+        artifact.kind === "stage" ||
+        artifact.kind === "promote";
+      const stepVerifiedBlobs = isTreeBearing
+        ? new Map<string, number>(this.verifiedBlobSizes)
+        : undefined;
+      const priorVerifiedCount = this.verifiedBlobSizes.size;
+
       const liveClockEnabled = req.enforceClockWindow !== false;
       const requireActivePolicyHead = req.requireActivePolicyHead ?? true;
-      const verifyRes = await verifyArtifact(
+      const verifyRes = await verifyArtifactIncremental(
         {
           rawJson: canonicalJson,
           expectedDigest: artifactDigest,
-          state: prevState,
+          context: sqlCtx,
           expectedBedstoneId: existingBedstoneId ?? targetBedstoneId,
           expectedPolicyRef: req.expectedPolicyRef,
         },
@@ -624,32 +882,21 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           enforceClockWindow: liveClockEnabled,
           requireActivePolicyHead,
           expectedOrigin: this.env.BEDSTONE_EXPECTED_ORIGIN,
+          verifiedBlobs: stepVerifiedBlobs,
         },
       );
       if (!verifyRes.ok) {
         return verifyRes;
       }
 
-      const { entry, state: nextState } = verifyRes.value;
-
-      const targetRef =
-        "ref" in artifact
-          ? artifact.ref
-          : artifact.kind === "inception"
-            ? "main"
-            : undefined;
-      if (targetRef !== undefined) {
-        const refTree = Object.hasOwn(nextState.trees, targetRef)
-          ? nextState.trees[targetRef]
-          : undefined;
-        if (refTree) {
-          for (const fileEntry of Object.values(refTree)) {
-            if (!fetchedBlobsCache.has(fileEntry.sha256)) {
-              await blobPort.get(fileEntry.sha256);
-            }
-          }
-        }
-      }
+      const {
+        entry,
+        bedstoneId: verifiedBedstoneId,
+        artifactPolicy,
+        artifactPolicyDigest,
+        resultingTree,
+        resultingTreeDigest,
+      } = verifyRes.value;
 
       const txResult = this.ctx.storage.transactionSync(
         (): Result<SubmitArtifactResponse, BedstoneError> => {
@@ -821,15 +1068,77 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             seq,
           };
 
+          let treeUpdate:
+            | {
+                readonly prevTree: FileTree;
+                readonly nextTree: FileTree;
+                readonly treeDigest: string;
+              }
+            | undefined;
+          let inceptionState: VerifiedRepoState | undefined;
+
+          if (artifact.kind === "inception") {
+            const initialTree = artifact.initial_tree ?? {};
+            inceptionState = {
+              bedstoneId: verifiedBedstoneId,
+              rpId: artifact.rp_id,
+              allowedOrigins: [...artifact.allowed_origins],
+              inceptionDigest: artifactDigest,
+              refs: { main: artifactDigest },
+              trees: { main: initialTree },
+              activePolicy: artifact.policy,
+              activePolicyDigest: artifactDigest,
+              policyByRef: { main: artifact.policy },
+              policyDigestByRef: { main: artifactDigest },
+              policyAtArtifact: { [artifactDigest]: artifact.policy },
+              policyDigestAtArtifact: { [artifactDigest]: artifactDigest },
+              stages: {},
+              tickets: {},
+              notes: [],
+              alerts: {},
+              approvals: [],
+              artifacts: [committedEntry],
+              artifactByDigest: { [artifactDigest]: committedEntry },
+            };
+          } else if (artifact.kind === "commit" || artifact.kind === "promote") {
+            const prevTree = this.loadRefTreeSync(artifact.ref) ?? {};
+            treeUpdate = {
+              prevTree,
+              nextTree: resultingTree ?? {},
+              treeDigest: resultingTreeDigest ?? artifact.tree_digest,
+            };
+          } else if (artifact.kind === "policy") {
+            const existingRef = this.sql
+              .exec<{ ref: string }>(
+                "SELECT ref FROM refs WHERE ref = ? LIMIT 1",
+                artifact.ref,
+              )
+              .toArray()[0];
+            if (!existingRef) {
+              const ancestor = this.resolveAncestorTreeSync(artifact.parents[0]!);
+              treeUpdate = {
+                prevTree: {},
+                nextTree: ancestor.tree,
+                treeDigest: ancestor.treeDigest,
+              };
+            }
+          }
+
           applyVerifiedArtifactSync(
             this.sql,
-            committedEntry,
-            nextState,
-            fetchedBlobsCache,
+            {
+              entry: committedEntry,
+              bedstoneId: verifiedBedstoneId,
+              artifactPolicy,
+              artifactPolicyDigest,
+              ...(treeUpdate ? { treeUpdate } : {}),
+              ...(inceptionState ? { inceptionState } : {}),
+            },
+            overlayBlobs,
           );
 
           const event = buildClaimCheckEvent({
-            bedstoneId: nextState.bedstoneId,
+            bedstoneId: verifiedBedstoneId,
             seq,
             digest: artifactDigest,
             artifact,
@@ -850,7 +1159,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           return ok({
             seq,
             digest: artifactDigest,
-            bedstoneId: nextState.bedstoneId,
+            bedstoneId: verifiedBedstoneId,
             kind: artifact.kind,
             ...(event.ref !== undefined ? { ref: event.ref } : {}),
             verifiedSigners: entry.verifiedSigners,
@@ -863,8 +1172,17 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         return txResult;
       }
 
+      if (stepVerifiedBlobs && stepVerifiedBlobs.size > priorVerifiedCount) {
+        if (stepVerifiedBlobs.size > BedstoneDO.MAX_VERIFIED_BLOB_CACHE) {
+          this.verifiedBlobSizes.clear();
+        }
+        for (const [sha, size] of stepVerifiedBlobs) {
+          this.verifiedBlobSizes.set(sha, size);
+        }
+      }
+
       if (artifact.kind === "stage" && artifact.ttl_ms !== undefined) {
-        await this.scheduleNextStageAlarm();
+        await this.scheduleNextStageAlarm(clock.now());
       }
 
       return txResult;
@@ -889,14 +1207,38 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
 
     const bytes =
       req.bytes instanceof Uint8Array ? req.bytes : new Uint8Array(req.bytes);
-    return storeBlob({
-      sql: this.sql,
-      bucket: this.env.BEDSTONE_BLOBS,
-      bytes,
-      bedstoneId: targetBedstoneId,
-      expectedSha256: req.expectedSha256,
-      crypto: this.cryptoPort,
-    });
+    const actualSha = await sha256Hex(bytes, this.cryptoPort);
+    if (
+      req.expectedSha256 !== undefined &&
+      req.expectedSha256 !== actualSha
+    ) {
+      return err({
+        code: "DigestMismatch",
+        message: "Blob SHA-256 does not match expected sha256",
+        expected: req.expectedSha256,
+        actual: actualSha,
+        target: `blob:${req.expectedSha256}`,
+      });
+    }
+
+    const releasePin = this.pinInFlightBlobs([actualSha]);
+    if (this.activeGcCount > 0) {
+      this.gcProtectedBlobs.add(actualSha);
+    }
+    try {
+      await this.awaitActiveR2Deletes([actualSha]);
+      return await storeBlob({
+        sql: this.sql,
+        bucket: this.env.BEDSTONE_BLOBS,
+        bytes,
+        bedstoneId: targetBedstoneId,
+        expectedSha256: actualSha,
+        precomputedSha256: actualSha,
+        crypto: this.cryptoPort,
+      });
+    } finally {
+      releasePin();
+    }
   }
 
   /** Reads a content-addressed blob from SQLite or R2, verifying SHA-256 on fetch. */
@@ -1075,13 +1417,12 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         }
       }
 
-      const fetchedBlobsCache = new Map<string, Uint8Array>();
       const blobPort = createDoBlobStorePort({
         sql: this.sql,
         bucket: this.env.BEDSTONE_BLOBS,
         bedstoneId: expectedBedstoneId,
-        cache: fetchedBlobsCache,
       });
+      const verifiedBlobs = new Map<string, number>();
 
       const verifiedRes = await verifyRepository(
         {
@@ -1098,6 +1439,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           },
           mode: "offline",
           verifyBlobs: true,
+          verifiedBlobs,
         },
       );
       if (!verifiedRes.ok) {
@@ -1105,14 +1447,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       }
 
       const verifiedState = verifiedRes.value;
-
-      for (const tree of Object.values(verifiedState.trees)) {
-        for (const entry of Object.values(tree)) {
-          if (!fetchedBlobsCache.has(entry.sha256)) {
-            await blobPort.get(entry.sha256);
-          }
-        }
-      }
+      const emptyOverlay = new Map<string, Uint8Array>();
 
       const txOutcome = this.ctx.storage.transactionSync(() => {
         const currentLog = this.sql
@@ -1132,9 +1467,9 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         const divergent = detectProjectionDivergenceSync(
           this.sql,
           verifiedState,
-          fetchedBlobsCache,
+          emptyOverlay,
         );
-        rebuildDerivedProjectionsSync(this.sql, verifiedState, fetchedBlobsCache);
+        rebuildDerivedProjectionsSync(this.sql, verifiedState, emptyOverlay);
         return { stale: false as const, divergentFields: divergent };
       });
 
@@ -1320,35 +1655,12 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         this.sql.exec("DELETE FROM stages WHERE digest = ?", digest);
         this.sql.exec("DELETE FROM artifacts WHERE digest = ?", digest);
         this.sql.exec(
-          "DELETE FROM search_fts WHERE entity_kind = 'stage' AND entity_id = ?",
+          "DELETE FROM artifact_policies WHERE artifact_digest = ?",
           digest,
         );
-      }
-
-      const psRow = this.sql
-        .exec<{
-          policy_at_artifact_json: string;
-          policy_digest_at_artifact_json: string;
-        }>(
-          "SELECT policy_at_artifact_json, policy_digest_at_artifact_json FROM policy_state WHERE id = 1",
-        )
-        .toArray()[0];
-      if (psRow) {
-        const policyMap = JSON.parse(psRow.policy_at_artifact_json) as Record<
-          string,
-          Policy
-        >;
-        const policyDigestMap = JSON.parse(
-          psRow.policy_digest_at_artifact_json,
-        ) as Record<string, string>;
-        for (const digest of deletedStages) {
-          delete policyMap[digest];
-          delete policyDigestMap[digest];
-        }
         this.sql.exec(
-          "UPDATE policy_state SET policy_at_artifact_json = ?, policy_digest_at_artifact_json = ? WHERE id = 1",
-          JSON.stringify(policyMap),
-          JSON.stringify(policyDigestMap),
+          "DELETE FROM search_fts WHERE entity_kind = 'stage' AND entity_id = ?",
+          digest,
         );
       }
 
@@ -1360,38 +1672,54 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       };
     });
 
-    const deletedR2Blobs: string[] = [];
-    if (plan.bedstoneId) {
-      const isStillUnreferenced = (sha: string): boolean => {
-        if ((this.inFlightBlobs.get(sha) ?? 0) > 0) {
-          return false;
-        }
-        return this.ctx.storage.transactionSync(
-          () => !this.isBlobReferencedSync(sha),
-        );
-      };
+    for (const sha of plan.deletedInlineBlobs) {
+      this.verifiedBlobSizes.delete(sha);
+    }
 
-      for (const sha of plan.r2CandidateBlobs) {
-        if (!isStillUnreferenced(sha)) {
-          continue;
-        }
-        const r2Key = formatR2BlobKey(plan.bedstoneId, sha);
-        const head = await this.env.BEDSTONE_BLOBS.head(r2Key);
-        if (head === null) {
-          continue;
-        }
-        if (!isStillUnreferenced(sha)) {
-          continue;
-        }
-        const deletePromise = this.env.BEDSTONE_BLOBS.delete(r2Key);
-        this.activeR2DeletePromises.set(sha, deletePromise);
-        try {
-          await deletePromise;
-          deletedR2Blobs.push(sha);
-        } finally {
-          if (this.activeR2DeletePromises.get(sha) === deletePromise) {
-            this.activeR2DeletePromises.delete(sha);
+    const deletedR2Blobs: string[] = [];
+    if (plan.bedstoneId && plan.r2CandidateBlobs.length > 0) {
+      this.activeGcCount++;
+      try {
+        const isStillUnreferenced = (sha: string): boolean => {
+          if (
+            (this.inFlightBlobs.get(sha) ?? 0) > 0 ||
+            this.gcProtectedBlobs.has(sha)
+          ) {
+            return false;
           }
+          return this.ctx.storage.transactionSync(
+            () => !this.isBlobReferencedSync(sha),
+          );
+        };
+
+        for (const sha of plan.r2CandidateBlobs) {
+          if (!isStillUnreferenced(sha)) {
+            continue;
+          }
+          const r2Key = formatR2BlobKey(plan.bedstoneId, sha);
+          const head = await this.env.BEDSTONE_BLOBS.head(r2Key);
+          if (head === null) {
+            continue;
+          }
+          if (!isStillUnreferenced(sha)) {
+            continue;
+          }
+          const deletePromise = this.env.BEDSTONE_BLOBS.delete(r2Key);
+          this.activeR2DeletePromises.set(sha, deletePromise);
+          try {
+            await deletePromise;
+            this.verifiedBlobSizes.delete(sha);
+            deletedR2Blobs.push(sha);
+          } finally {
+            if (this.activeR2DeletePromises.get(sha) === deletePromise) {
+              this.activeR2DeletePromises.delete(sha);
+            }
+          }
+        }
+      } finally {
+        this.activeGcCount--;
+        if (this.activeGcCount === 0) {
+          this.gcProtectedBlobs.clear();
         }
       }
     }
@@ -1489,28 +1817,22 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     });
   }
 
-  /** Exports a deterministic NDJSON bundle via @bedstone/core containing all artifacts and verified blobs. */
-  async exportBundle(
-    req: ReadRequest = {},
-  ): Promise<Result<ExportBundleResponse, BedstoneError>> {
+  private prepareBundleExportSync(): Result<
+    {
+      readonly bedstoneId: string;
+      readonly artifacts: readonly SignedArtifact[];
+      readonly referencedBlobHashes: ReadonlySet<string>;
+    },
+    BedstoneError
+  > {
     const rows = this.readAllArtifactRowsSync();
-    const bedstoneId =
-      rows.length > 0 ? formatBedstoneId(rows[0]!.digest) : undefined;
-
-    const authRes = await this.authorize({
-      token: req.token,
-      requiredScope: "read",
-      expectedBedstoneId: bedstoneId,
-    });
-    if (!authRes.ok) return authRes;
-
-    if (rows.length === 0 || !bedstoneId) {
+    if (rows.length === 0) {
       return err({
         code: "InvalidManifest",
         message: "Cannot export bundle from an uninitialized repository",
       });
     }
-
+    const bedstoneId = formatBedstoneId(rows[0]!.digest);
     const artifacts: SignedArtifact[] = [];
     const referencedBlobHashes = new Set<string>();
 
@@ -1532,42 +1854,230 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       }
     }
 
-    const verifiedBlobs = new Map<string, Uint8Array>();
-    for (const sha of referencedBlobHashes) {
-      const blobRes = await fetchVerifiedBlob({
-        sql: this.sql,
-        bucket: this.env.BEDSTONE_BLOBS,
-        bedstoneId,
-        sha256: sha,
+    return ok({ bedstoneId, artifacts, referencedBlobHashes });
+  }
+
+  private createStrictStreamingBlobPort(
+    bedstoneId: string,
+    missingTracker: { sha: string | null },
+  ): BlobStorePort {
+    const basePort = createDoBlobStorePort({
+      sql: this.sql,
+      bucket: this.env.BEDSTONE_BLOBS,
+      bedstoneId,
+    });
+    return {
+      async get(sha256: string): Promise<Uint8Array | null> {
+        const bytes = await basePort.get(sha256);
+        if (bytes === null) {
+          missingTracker.sha = sha256;
+        }
+        return bytes;
+      },
+      put: basePort.put,
+      has: basePort.has,
+    };
+  }
+
+  /** Exports a deterministic NDJSON bundle via @bedstone/core containing all artifacts and verified blobs. */
+  async exportBundle(
+    req: ReadRequest = {},
+  ): Promise<Result<ExportBundleResponse, BedstoneError>> {
+    const existingBedstoneId = this.getInitializedBedstoneIdSync();
+    const authRes = await this.authorize({
+      token: req.token,
+      requiredScope: "read",
+      expectedBedstoneId: existingBedstoneId ?? undefined,
+    });
+    if (!authRes.ok) return authRes;
+
+    const prepRes = this.prepareBundleExportSync();
+    if (!prepRes.ok) return prepRes;
+    const { bedstoneId, artifacts, referencedBlobHashes } = prepRes.value;
+
+    const releasePins = this.pinInFlightBlobs(referencedBlobHashes);
+    try {
+      const missing = { sha: null as string | null };
+      const blobPort = this.createStrictStreamingBlobPort(bedstoneId, missing);
+      const chunks: string[] = [];
+      for await (const chunk of encodeBundleStream({
+        artifacts,
+        blobs: blobPort,
         crypto: this.cryptoPort,
-      });
-      if (!blobRes.ok) return blobRes;
-      if (blobRes.value === null) {
+      })) {
+        if (!chunk.ok) return chunk;
+        if (missing.sha !== null) {
+          return err({
+            code: "DigestMismatch",
+            message: `Missing referenced blob ${missing.sha} during bundle export`,
+            expected: missing.sha,
+            target: `blob:${missing.sha}`,
+          });
+        }
+        chunks.push(chunk.value);
+      }
+      if (missing.sha !== null) {
         return err({
           code: "DigestMismatch",
-          message: `Missing referenced blob ${sha} during bundle export`,
-          expected: sha,
-          target: `blob:${sha}`,
+          message: `Missing referenced blob ${missing.sha} during bundle export`,
+          expected: missing.sha,
+          target: `blob:${missing.sha}`,
         });
       }
-      verifiedBlobs.set(sha, blobRes.value.bytes);
+      const ndjson = chunks.join("");
+      const bundleSha = await sha256Hex(ndjson, this.cryptoPort);
+      return ok({
+        bedstoneId,
+        ndjson,
+        artifactCount: artifacts.length,
+        blobCount: referencedBlobHashes.size,
+        sha256: bundleSha,
+      });
+    } finally {
+      releasePins();
+    }
+  }
+
+  /**
+   * Streams GET /bundle via encodeBundleStream -> ReadableStream to avoid double-buffering
+   * giant NDJSON bundles in Workers isolate RAM while failing closed and emitting x-bedstone-bundle-sha256.
+   */
+  private async handleGetBundleHttp(token?: string): Promise<Response> {
+    const existingBedstoneId = this.getInitializedBedstoneIdSync();
+    const authRes = await this.authorize({
+      token,
+      requiredScope: "read",
+      expectedBedstoneId: existingBedstoneId ?? undefined,
+    });
+    if (!authRes.ok) return resultToHttpResponse(authRes);
+
+    const prepRes = this.prepareBundleExportSync();
+    if (!prepRes.ok) return resultToHttpResponse(prepRes);
+    const { bedstoneId, artifacts, referencedBlobHashes } = prepRes.value;
+
+    const DigestStreamCtor = (
+      crypto as unknown as {
+        DigestStream?: new (algorithm: string) => WritableStream<Uint8Array> & {
+          readonly digest: Promise<ArrayBuffer>;
+        };
+      }
+    ).DigestStream;
+
+    if (typeof DigestStreamCtor !== "function") {
+      const res = await this.exportBundle({ token });
+      if (!res.ok) return resultToHttpResponse(res);
+      return new Response(res.value.ndjson, {
+        status: 200,
+        headers: {
+          "content-type": "application/x-ndjson; charset=utf-8",
+          "x-bedstone-id": res.value.bedstoneId,
+          "x-bedstone-bundle-sha256": res.value.sha256,
+        },
+      });
     }
 
-    const bundleRes = await encodeBundle({
-      artifacts,
-      blobs: verifiedBlobs,
-      crypto: this.cryptoPort,
-    });
-    if (!bundleRes.ok) return bundleRes;
+    const releasePins = this.pinInFlightBlobs(referencedBlobHashes);
+    let pinsTransferred = false;
+    try {
+      const encoder = new TextEncoder();
 
-    const bundleSha = await sha256Hex(bundleRes.value, this.cryptoPort);
-    return ok({
-      bedstoneId,
-      ndjson: bundleRes.value,
-      artifactCount: artifacts.length,
-      blobCount: verifiedBlobs.size,
-      sha256: bundleSha,
-    });
+      // Pass 1: O(1)-RAM streaming integrity & SHA-256 computation via DigestStream
+      // so missing/tampered blobs fail closed with HTTP 422 before sending HTTP 200.
+      const digestStream = new DigestStreamCtor("SHA-256");
+      const writer = digestStream.getWriter();
+      const missingPass1 = { sha: null as string | null };
+      const portPass1 = this.createStrictStreamingBlobPort(bedstoneId, missingPass1);
+      for await (const chunk of encodeBundleStream({
+        artifacts,
+        blobs: portPass1,
+        crypto: this.cryptoPort,
+      })) {
+        if (!chunk.ok) {
+          await writer.abort().catch(() => {});
+          return resultToHttpResponse(chunk);
+        }
+        if (missingPass1.sha !== null) {
+          await writer.abort().catch(() => {});
+          return resultToHttpResponse(
+            err({
+              code: "DigestMismatch",
+              message: `Missing referenced blob ${missingPass1.sha} during bundle export`,
+              expected: missingPass1.sha,
+              target: `blob:${missingPass1.sha}`,
+            }),
+          );
+        }
+        await writer.write(encoder.encode(chunk.value));
+      }
+      if (missingPass1.sha !== null) {
+        await writer.abort().catch(() => {});
+        return resultToHttpResponse(
+          err({
+            code: "DigestMismatch",
+            message: `Missing referenced blob ${missingPass1.sha} during bundle export`,
+            expected: missingPass1.sha,
+            target: `blob:${missingPass1.sha}`,
+          }),
+        );
+      }
+      await writer.close();
+      const bundleSha = bytesToHex(new Uint8Array(await digestStream.digest));
+
+      // Pass 2: lazy ReadableStream directly from encodeBundleStream (zero full-bundle buffering).
+      const missingPass2 = { sha: null as string | null };
+      const portPass2 = this.createStrictStreamingBlobPort(bedstoneId, missingPass2);
+      const gen = encodeBundleStream({
+        artifacts,
+        blobs: portPass2,
+        crypto: this.cryptoPort,
+      });
+      let released = false;
+      const releaseOnce = () => {
+        if (!released) {
+          released = true;
+          releasePins();
+        }
+      };
+
+      const body = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          try {
+            const next = await gen.next();
+            if (next.done) {
+              releaseOnce();
+              controller.close();
+              return;
+            }
+            if (!next.value.ok) {
+              releaseOnce();
+              controller.error(new Error(next.value.error.message));
+              return;
+            }
+            controller.enqueue(encoder.encode(next.value.value));
+          } catch (e) {
+            releaseOnce();
+            controller.error(e);
+          }
+        },
+        async cancel() {
+          releaseOnce();
+          await gen.return(undefined);
+        },
+      });
+      pinsTransferred = true;
+      return new Response(body, {
+        status: 200,
+        headers: {
+          "content-type": "application/x-ndjson; charset=utf-8",
+          "x-bedstone-id": bedstoneId,
+          "x-bedstone-bundle-sha256": bundleSha,
+        },
+      });
+    } finally {
+      if (!pinsTransferred) {
+        releasePins();
+      }
+    }
   }
 
   /** HTTP fetch handler inside the Durable Object for RESTful Worker routing. */
@@ -1753,16 +2263,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       }
 
       if (method === "GET" && pathname === "/bundle") {
-        const res = await this.exportBundle({ token });
-        if (!res.ok) return resultToHttpResponse(res);
-        return new Response(res.value.ndjson, {
-          status: 200,
-          headers: {
-            "content-type": "application/x-ndjson; charset=utf-8",
-            "x-bedstone-id": res.value.bedstoneId,
-            "x-bedstone-bundle-sha256": res.value.sha256,
-          },
-        });
+        return this.handleGetBundleHttp(token);
       }
 
       return jsonResponse(

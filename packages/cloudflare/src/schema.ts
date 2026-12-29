@@ -110,7 +110,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     created_at INTEGER NOT NULL
   )`,
 
-  // Derived projection: singleton repository identity and policy snapshots
+  // Derived projection: singleton repository identity and constant-size policy head metadata
   `CREATE TABLE IF NOT EXISTS policy_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     bedstone_id TEXT NOT NULL,
@@ -120,9 +120,19 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     active_policy_json TEXT NOT NULL,
     active_policy_digest TEXT NOT NULL,
     policy_by_ref_json TEXT NOT NULL,
-    policy_digest_by_ref_json TEXT NOT NULL,
-    policy_at_artifact_json TEXT NOT NULL,
-    policy_digest_at_artifact_json TEXT NOT NULL
+    policy_digest_by_ref_json TEXT NOT NULL
+  )`,
+
+  // Derived projection: deduplicated policy snapshots keyed by inception/policy artifact digest
+  `CREATE TABLE IF NOT EXISTS policies (
+    digest TEXT PRIMARY KEY,
+    policy_json TEXT NOT NULL
+  )`,
+
+  // Derived projection: normalized mapping from each artifact digest to its governing policy digest
+  `CREATE TABLE IF NOT EXISTS artifact_policies (
+    artifact_digest TEXT PRIMARY KEY,
+    policy_digest TEXT NOT NULL
   )`,
 
   // Derived projection: FTS5 full-text search index over files, tickets, notes, alerts, stages
@@ -151,6 +161,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
 
   `CREATE INDEX IF NOT EXISTS idx_files_sha256 ON files(sha256)`,
   `CREATE INDEX IF NOT EXISTS idx_stages_status ON stages(status)`,
+  `CREATE INDEX IF NOT EXISTS idx_artifact_policies_policy_digest ON artifact_policies(policy_digest)`,
   `CREATE INDEX IF NOT EXISTS idx_outbox_undelivered ON event_outbox(delivered_at, id)`,
 ];
 
