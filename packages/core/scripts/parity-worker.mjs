@@ -85,9 +85,9 @@ if (!tdRes.ok) throw new Error(tdRes.error.message);
 const inceptionUnsigned = {
   format: 1,
   kind: "inception",
-  parents: [],
-  created_at: 1767000000000,
+  signed_at: 1767000000000,
   rp_id: "bedstone.dev",
+  allowed_origins: ["https://bedstone.dev"],
   policy: {
     signers: {
       founder: {

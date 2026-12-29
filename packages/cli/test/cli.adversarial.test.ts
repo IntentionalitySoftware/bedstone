@@ -412,4 +412,144 @@ describe("@bedstone/cli adversarial & tamper tests", () => {
     expect(JSON.parse(dupQuorumFresh.stdout).error.code).toBe("QuorumNotMet");
     expect(dupQuorum.exitCode).toBe(1);
   });
+
+  it("verifies short-lived 1-hour agent key offline 10 days after expiry via bedstone verify, rejects invalid --allowed-origin, and supports --jwk Ed25519 keys", async () => {
+    const root = await makeTempDir("bedstone-cli-shortlived-");
+    const repoDir = join(root, "repo");
+    const stageDir = join(root, "stage");
+    await mkdir(repoDir, { recursive: true });
+    await mkdir(stageDir, { recursive: true });
+    await writeFile(join(stageDir, "spec.md"), "# Short-lived proposal\n", "utf8");
+
+    const T0 = 1_767_000_000_000;
+    const ONE_HOUR = 3_600_000;
+    const TEN_DAYS = 10 * 86_400_000;
+    const { io, setNow } = createOfflineIo(root, T0);
+
+    // Reject disallowed --allowed-origin mismatching --rp-id
+    const badInit = await runCli(
+      [
+        "init",
+        "--dir",
+        repoDir,
+        "--rp-id",
+        "bedstone.dev",
+        "--allowed-origin",
+        "https://evil.example",
+        "--json",
+      ],
+      io,
+    );
+    expect(badInit.exitCode).toBe(1);
+    expect(JSON.parse(badInit.stdout).error.code).toBe("InvalidManifest");
+
+    // Valid init with explicit --allowed-origin and --jwk
+    const okInit = await runCli(
+      [
+        "init",
+        "--dir",
+        repoDir,
+        "--rp-id",
+        "bedstone.dev",
+        "--allowed-origin",
+        "https://bedstone.dev",
+        "--allowed-origin",
+        "https://app.bedstone.dev",
+        "--jwk",
+        "--key-id",
+        "founder",
+        "--json",
+      ],
+      io,
+    );
+    expect(okInit.exitCode).toBe(0);
+    const okInitJson = JSON.parse(okInit.stdout);
+    expect(okInitJson.allowedOrigins).toEqual([
+      "https://bedstone.dev",
+      "https://app.bedstone.dev",
+    ]);
+    expect(okInitJson.publicKey.kty).toBe("OKP");
+    expect(okInitJson.publicKey.crv).toBe("Ed25519");
+
+    // Admit 1-hour short-lived agent key in JWK format
+    const notAfter = T0 + ONE_HOUR;
+    const admit = await runCli(
+      [
+        "policy",
+        "admit",
+        "--dir",
+        repoDir,
+        "--key-id",
+        "ephemeral-1h",
+        "--roles",
+        "stage",
+        "--not-before",
+        String(T0),
+        "--not-after",
+        String(notAfter),
+        "--jwk",
+        "--generate",
+        "--key",
+        "founder",
+        "--json",
+      ],
+      io,
+    );
+    expect(admit.exitCode).toBe(0);
+
+    // Stage and promote inside the 1-hour window
+    const st = await runCli(
+      [
+        "stage",
+        "--dir",
+        repoDir,
+        "--from",
+        stageDir,
+        "--key",
+        "ephemeral-1h",
+        "--json",
+      ],
+      io,
+    );
+    expect(st.exitCode).toBe(0);
+    const stageDigest: string = JSON.parse(st.stdout).stageDigest;
+
+    const promo = await runCli(
+      ["promote", stageDigest, "--dir", repoDir, "--key", "founder", "--json"],
+      io,
+    );
+    expect(promo.exitCode).toBe(0);
+
+    const bundlePath = join(root, "historical.ndjson");
+    const exp = await runCli(
+      ["export", "--dir", repoDir, "--out", bundlePath, "--json"],
+      io,
+    );
+    expect(exp.exitCode).toBe(0);
+
+    // Advance clock to notAfter + 10 days!
+    setNow(notAfter + TEN_DAYS);
+
+    // Offline bedstone verify MUST STILL PASS 10 days after agent key expired!
+    const verOffline = await runCli(["verify", bundlePath, "--json"], io);
+    expect(verOffline.exitCode).toBe(0);
+    expect(JSON.parse(verOffline.stdout).verified).toBe(true);
+
+    // New stage signed by expired agent key after notAfter fails with KeyExpired
+    const lateStage = await runCli(
+      [
+        "stage",
+        "--dir",
+        repoDir,
+        "--from",
+        stageDir,
+        "--key",
+        "ephemeral-1h",
+        "--json",
+      ],
+      io,
+    );
+    expect(lateStage.exitCode).toBe(1);
+    expect(JSON.parse(lateStage.stdout).error.code).toBe("KeyExpired");
+  });
 });

@@ -445,12 +445,15 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         ? createFixedClock(req.nowMs)
         : this.clockPort;
 
+    const liveClockEnabled = req.enforceClockWindow !== false;
+    const requireActivePolicyHead = req.requireActivePolicyHead ?? true;
     const verifyRes = await verifyArtifact(
       {
         rawJson: canonicalJson,
         expectedDigest: artifactDigest,
         state: prevState,
         expectedBedstoneId: existingBedstoneId ?? targetBedstoneId,
+        expectedPolicyRef: req.expectedPolicyRef,
       },
       {
         ports: {
@@ -458,8 +461,10 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           clock,
           crypto: this.cryptoPort,
         },
+        mode: liveClockEnabled ? "live" : "offline",
         verifyBlobs: true,
-        enforceClockWindow: req.enforceClockWindow !== false,
+        enforceClockWindow: liveClockEnabled,
+        requireActivePolicyHead,
         expectedOrigin: this.env.BEDSTONE_EXPECTED_ORIGIN,
       },
     );
@@ -537,6 +542,34 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           }
 
           if (
+            requireActivePolicyHead &&
+            (artifact.kind === "stage" ||
+              artifact.kind === "ticket_delta" ||
+              artifact.kind === "note" ||
+              artifact.kind === "alert" ||
+              artifact.kind === "approval")
+          ) {
+            const activePolicyRow = this.sql
+              .exec<{ active_policy_digest: string }>(
+                "SELECT active_policy_digest FROM policy_state WHERE id = 1",
+              )
+              .toArray()[0];
+            if (
+              activePolicyRow &&
+              activePolicyRow.active_policy_digest !== artifact.policy_ref
+            ) {
+              return err({
+                code: "BindingMismatch",
+                message: `Active policy head moved concurrently to "${activePolicyRow.active_policy_digest}", artifact policy_ref is "${artifact.policy_ref}"`,
+                artifactDigest,
+                field: "policy_ref",
+                expected: activePolicyRow.active_policy_digest,
+                actual: artifact.policy_ref,
+              });
+            }
+          }
+
+          if (
             artifact.kind === "policy" ||
             artifact.kind === "commit" ||
             artifact.kind === "promote"
@@ -601,9 +634,9 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           "INSERT INTO artifacts (digest, kind, parent_digests, raw_json, created_at) VALUES (?, ?, ?, ?, ?)",
           artifactDigest,
           artifact.kind,
-          JSON.stringify(artifact.parents),
+          JSON.stringify(artifact.kind === "inception" ? [] : artifact.parents),
           canonicalJson,
-          artifact.created_at,
+          clock.now(),
         );
         const seq =
           this.sql
@@ -884,6 +917,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           blobs: blobPort,
           crypto: this.cryptoPort,
         },
+        mode: "offline",
         verifyBlobs: true,
       },
     );
@@ -1006,8 +1040,10 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         const parsed = JSON.parse(row.raw_json) as SignedArtifact;
         parsedArtifactsByDigest.set(row.digest, parsed);
         if (eligibleStageDigests.has(row.digest)) continue;
-        for (const p of parsed.parents) {
-          protectedDigests.add(p);
+        if (parsed.kind !== "inception") {
+          for (const p of parsed.parents) {
+            protectedDigests.add(p);
+          }
         }
         if (parsed.kind === "promote") {
           protectedDigests.add(parsed.stage_digest);
@@ -1079,21 +1115,29 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       }
 
       const psRow = this.sql
-        .exec<{ policy_at_artifact_json: string }>(
-          "SELECT policy_at_artifact_json FROM policy_state WHERE id = 1",
+        .exec<{
+          policy_at_artifact_json: string;
+          policy_digest_at_artifact_json: string;
+        }>(
+          "SELECT policy_at_artifact_json, policy_digest_at_artifact_json FROM policy_state WHERE id = 1",
         )
         .toArray()[0];
       if (psRow) {
-        const map = JSON.parse(psRow.policy_at_artifact_json) as Record<
+        const policyMap = JSON.parse(psRow.policy_at_artifact_json) as Record<
           string,
           Policy
         >;
+        const policyDigestMap = JSON.parse(
+          psRow.policy_digest_at_artifact_json,
+        ) as Record<string, string>;
         for (const digest of deletedStages) {
-          delete map[digest];
+          delete policyMap[digest];
+          delete policyDigestMap[digest];
         }
         this.sql.exec(
-          "UPDATE policy_state SET policy_at_artifact_json = ? WHERE id = 1",
-          JSON.stringify(map),
+          "UPDATE policy_state SET policy_at_artifact_json = ?, policy_digest_at_artifact_json = ? WHERE id = 1",
+          JSON.stringify(policyMap),
+          JSON.stringify(policyDigestMap),
         );
       }
 
@@ -1324,18 +1368,23 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       if (method === "POST" && pathname === "/artifacts") {
         const body = (await request.json()) as {
           artifact?: unknown;
+          manifest?: unknown;
           rawJson?: string;
           blobs?: Record<string, string>;
           enforceClockWindow?: boolean;
+          requireActivePolicyHead?: boolean;
+          expectedPolicyRef?: string;
         };
         const blobs = decodeBase64UrlBlobMap(body.blobs);
         if (!blobs.ok) return resultToHttpResponse(blobs);
         return resultToHttpResponse(
           await this.submitArtifact({
-            artifact: body.artifact,
+            artifact: body.artifact ?? body.manifest,
             rawJson: body.rawJson,
             blobs: blobs.value,
             enforceClockWindow: body.enforceClockWindow,
+            requireActivePolicyHead: body.requireActivePolicyHead,
+            expectedPolicyRef: body.expectedPolicyRef,
             token,
           }),
           201,

@@ -7,9 +7,13 @@ import {
   generateEd25519KeyPair,
   ok,
   validateSignature,
+  validateSignerPublicKey,
   type ArtifactSignature,
   type BedstoneError,
+  type Ed25519PublicKeyJwk,
+  type KeyAlgorithm,
   type Result,
+  type SignerPublicKey,
 } from "@bedstone/core";
 
 export interface LocalEd25519KeyFile {
@@ -17,12 +21,14 @@ export interface LocalEd25519KeyFile {
   readonly id: string;
   readonly algorithm: "ed25519";
   readonly public_key: string;
+  readonly public_key_jwk?: Ed25519PublicKeyJwk;
   readonly private_key_pkcs8: string;
 }
 
 export interface LoadedEd25519Key {
   readonly id: string;
   readonly publicKeyBase64Url: string;
+  readonly publicKeyJwk: Ed25519PublicKeyJwk;
   readonly publicKey: CryptoKey;
   readonly privateKey: CryptoKey;
   readonly path?: string;
@@ -56,12 +62,14 @@ export async function createLocalEd25519Key(
     id: keyId,
     algorithm: "ed25519",
     public_key: pair.publicKeyBase64Url,
+    public_key_jwk: pair.publicKeyJwk,
     private_key_pkcs8: bytesToBase64Url(pkcs8),
   };
   return ok({
     key: {
       id: keyId,
       publicKeyBase64Url: pair.publicKeyBase64Url,
+      publicKeyJwk: pair.publicKeyJwk,
       publicKey: pair.publicKey,
       privateKey: pair.privateKey,
     },
@@ -168,6 +176,7 @@ async function parseKeyFileBytes(
     return ok({
       id: obj["id"],
       publicKeyBase64Url: obj["public_key"],
+      publicKeyJwk: { kty: "OKP", crv: "Ed25519", x: obj["public_key"] },
       publicKey,
       privateKey,
       path: filePath,
@@ -218,6 +227,48 @@ export async function loadLocalEd25519Key(
     code: "InvalidManifest",
     message: `Ed25519 signing key "${spec}" not found`,
   });
+}
+
+export async function parsePublicKeyInput(
+  raw: string,
+  algorithm: KeyAlgorithm,
+  cwd: string,
+): Promise<Result<SignerPublicKey, BedstoneError>> {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return err({
+        code: "InvalidManifest",
+        message: "Invalid JSON in --public-key JWK",
+      });
+    }
+    return validateSignerPublicKey(algorithm, parsed, "public_key");
+  }
+  if (trimmed.endsWith(".json") || trimmed.includes("/")) {
+    try {
+      const content = await readFile(resolve(cwd, trimmed), "utf8");
+      const parsed = JSON.parse(content) as unknown;
+      if (
+        parsed !== null &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        "public_key" in (parsed as Record<string, unknown>)
+      ) {
+        return validateSignerPublicKey(
+          algorithm,
+          (parsed as Record<string, unknown>)["public_key"],
+          "public_key",
+        );
+      }
+      return validateSignerPublicKey(algorithm, parsed, "public_key");
+    } catch {
+      // fall through to base64url validation
+    }
+  }
+  return validateSignerPublicKey(algorithm, trimmed, "public_key");
 }
 
 export async function loadSignatureFiles(

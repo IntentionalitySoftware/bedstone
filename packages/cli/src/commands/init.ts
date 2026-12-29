@@ -21,6 +21,7 @@ import { getStorePaths, initializeLocalStore } from "../store.js";
 import { scanDirectoryTree } from "../tree.js";
 import {
   mergeGlobalOptions,
+  parseCommaOrRepeatList,
   parseCommandArgs,
   parseIntFlag,
   type CommandResult,
@@ -34,12 +35,14 @@ export async function runInitCommand(
 ): Promise<CommandResult> {
   const parsed = parseCommandArgs(args, {
     "rp-id": { type: "string" },
+    "allowed-origin": { type: "string", multiple: true },
     "key-id": { type: "string" },
     key: { type: "string" },
+    jwk: { type: "boolean" },
     quorum: { type: "string" },
     "distinct-from-author": { type: "boolean" },
     "initial-dir": { type: "string" },
-    "created-at": { type: "string" },
+    "signed-at": { type: "string" },
   });
   if (!parsed.ok) return parsed;
 
@@ -65,9 +68,13 @@ export async function runInitCommand(
   if (!quorumRes.ok) return quorumRes;
   const quorumK = quorumRes.value ?? 1;
 
-  const createdAtRes = parseIntFlag(values["created-at"], "created-at", 0);
-  if (!createdAtRes.ok) return createdAtRes;
-  const createdAt = createdAtRes.value ?? io.now();
+  const signedAtRes = parseIntFlag(values["signed-at"], "signed-at", 0);
+  if (!signedAtRes.ok) return signedAtRes;
+  const signedAt = signedAtRes.value ?? io.now();
+
+  const rawAllowedOrigins = parseCommaOrRepeatList(values["allowed-origin"]);
+  const allowedOrigins =
+    rawAllowedOrigins.length > 0 ? rawAllowedOrigins : [`https://${rpId}`];
 
   const paths = getStorePaths(globals.dir);
 
@@ -105,12 +112,17 @@ export async function runInitCommand(
     treeDigest = td.value;
   }
 
+  const foundingPublicKey =
+    values["jwk"] === true
+      ? foundingKey.publicKeyJwk
+      : foundingKey.publicKeyBase64Url;
+
   const policy: Policy = {
     signers: {
       [foundingKey.id]: {
         id: foundingKey.id,
         algorithm: "ed25519",
-        public_key: foundingKey.publicKeyBase64Url,
+        public_key: foundingPublicKey,
         roles: ["promoter", "steward", "contributor", "observer", "approver"],
       },
     },
@@ -125,9 +137,9 @@ export async function runInitCommand(
   const unsigned: InceptionManifestUnsigned = {
     format: FORMAT_VERSION,
     kind: "inception",
-    parents: [],
-    created_at: createdAt,
+    signed_at: signedAt,
     rp_id: rpId,
+    allowed_origins: allowedOrigins,
     policy,
     ...(initialTree !== undefined ? { initial_tree: initialTree } : {}),
     ...(treeDigest !== undefined ? { tree_digest: treeDigest } : {}),
@@ -169,21 +181,24 @@ export async function runInitCommand(
     bedstoneId: state.bedstoneId,
     inceptionDigest: state.inceptionDigest,
     rpId: state.rpId,
+    allowedOrigins: state.allowedOrigins,
+    activePolicyDigest: state.activePolicyDigest,
     dir: initRes.value.paths.repoDir,
     keyId: foundingKey.id,
-    publicKey: foundingKey.publicKeyBase64Url,
+    publicKey: foundingPublicKey,
     ...(savedKeyPath ? { keyPath: savedKeyPath } : {}),
     refs: state.refs,
   };
 
   const human = [
     `Initialized Bedstone repository ${state.bedstoneId}`,
-    `  dir:       ${initRes.value.paths.repoDir}`,
-    `  rp_id:     ${state.rpId}`,
-    `  key_id:    ${foundingKey.id}`,
-    `  publicKey: ${foundingKey.publicKeyBase64Url}`,
-    ...(savedKeyPath ? [`  key_path:  ${savedKeyPath}`] : []),
-    `  main:      ${state.refs["main"]}`,
+    `  dir:             ${initRes.value.paths.repoDir}`,
+    `  rp_id:           ${state.rpId}`,
+    `  allowed_origins: ${state.allowedOrigins.join(", ")}`,
+    `  key_id:          ${foundingKey.id}`,
+    `  publicKey:       ${typeof foundingPublicKey === "string" ? foundingPublicKey : JSON.stringify(foundingPublicKey)}`,
+    ...(savedKeyPath ? [`  key_path:        ${savedKeyPath}`] : []),
+    `  main:            ${state.refs["main"]}`,
   ].join("\n");
 
   return ok({ data, human });

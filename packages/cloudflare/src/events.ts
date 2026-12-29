@@ -56,7 +56,7 @@ export function buildClaimCheckEvent(params: {
     ...(ref !== undefined ? { ref } : {}),
     actorKeyId: params.actorKeyId,
     summary: buildArtifactSummary(params.artifact),
-    occurredAt: params.artifact.created_at,
+    occurredAt: params.artifact.signed_at,
   };
 }
 

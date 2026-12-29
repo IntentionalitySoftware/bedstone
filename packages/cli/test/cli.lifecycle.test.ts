@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   bytesToBase64Url,
   decodeBundle,
+  exportEcdsaP256PublicKeyJwk,
   p1363ToDerSignature,
   utf8Encode,
   verifyRepository,
@@ -521,15 +522,13 @@ describe("@bedstone/cli offline lifecycle", () => {
     );
     expect(a1Admit.exitCode).toBe(0);
 
-    // Generate P-256 passkey and admit as webauthn-es256 promoter
+    // Generate P-256 passkey and admit as webauthn-es256 promoter using JWK { kty: "EC", crv: "P-256", x, y }
     const ecPair = await crypto.subtle.generateKey(
       { name: "ECDSA", namedCurve: "P-256" },
       true,
       ["sign", "verify"],
     );
-    const ecPubRaw = new Uint8Array(
-      await crypto.subtle.exportKey("raw", ecPair.publicKey),
-    );
+    const ecPubJwk = await exportEcdsaP256PublicKeyJwk(ecPair.publicKey);
 
     const pkAdmit = await runCli(
       [
@@ -542,7 +541,7 @@ describe("@bedstone/cli offline lifecycle", () => {
         "--algorithm",
         "webauthn-es256",
         "--public-key",
-        bytesToBase64Url(ecPubRaw),
+        JSON.stringify(ecPubJwk),
         "--roles",
         "promoter",
         "--key",
@@ -552,6 +551,7 @@ describe("@bedstone/cli offline lifecycle", () => {
       io,
     );
     expect(pkAdmit.exitCode).toBe(0);
+    expect(JSON.parse(pkAdmit.stdout).publicKey).toEqual(ecPubJwk);
 
     // Raise promotion quorum to k=2 with distinctFromAuthor=true
     const qRes = await runCli(
@@ -601,7 +601,7 @@ describe("@bedstone/cli offline lifecycle", () => {
         stageDigest,
         "--dir",
         repoDir,
-        "--created-at",
+        "--signed-at",
         String(fixedTs),
         "--prepare-unsigned",
         "--json",
@@ -663,7 +663,7 @@ describe("@bedstone/cli offline lifecycle", () => {
         stageDigest,
         "--dir",
         repoDir,
-        "--created-at",
+        "--signed-at",
         String(fixedTs),
         "--key",
         "promoter-2",

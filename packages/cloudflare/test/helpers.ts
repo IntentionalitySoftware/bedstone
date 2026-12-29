@@ -11,6 +11,7 @@ import {
   type FileEntry,
   type FileTree,
   type GeneratedEd25519KeyPair,
+  type P256PublicKeyJwk,
   type UnsignedArtifact,
   type WebAuthnEs256Signature,
 } from "@bedstone/core";
@@ -24,6 +25,7 @@ export interface GeneratedP256KeyPair {
   readonly privateKey: CryptoKey;
   readonly publicKeyRawBase64Url: string;
   readonly publicKeySpkiBase64Url: string;
+  readonly publicKeyJwk: P256PublicKeyJwk;
 }
 
 export async function generateP256KeyPair(): Promise<GeneratedP256KeyPair> {
@@ -34,11 +36,21 @@ export async function generateP256KeyPair(): Promise<GeneratedP256KeyPair> {
   )) as CryptoKeyPair;
   const raw = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
   const spki = new Uint8Array(await crypto.subtle.exportKey("spki", pair.publicKey));
+  const jwk = (await crypto.subtle.exportKey("jwk", pair.publicKey)) as {
+    x?: string;
+    y?: string;
+  };
   return {
     publicKey: pair.publicKey,
     privateKey: pair.privateKey,
     publicKeyRawBase64Url: bytesToBase64Url(raw),
     publicKeySpkiBase64Url: bytesToBase64Url(spki),
+    publicKeyJwk: {
+      kty: "EC",
+      crv: "P-256",
+      x: jwk.x!,
+      y: jwk.y!,
+    },
   };
 }
 

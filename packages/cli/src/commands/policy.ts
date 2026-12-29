@@ -8,11 +8,13 @@ import {
   type PolicyManifestUnsigned,
   type Role,
   type SignerEntry,
+  type SignerPublicKey,
 } from "@bedstone/core";
 import { summarizePolicy, type CliIo } from "../io.js";
 import {
   createLocalEd25519Key,
   loadLocalEd25519Key,
+  parsePublicKeyInput,
   sanitizeKeyFileName,
   saveLocalEd25519Key,
 } from "../keys.js";
@@ -87,6 +89,7 @@ export async function runPolicyCommand(
 
     const data = {
       bedstoneId: state.bedstoneId,
+      activePolicyDigest: state.activePolicyDigest,
       ...(ref ? { ref } : {}),
       policy: summary,
     };
@@ -109,7 +112,9 @@ export async function runPolicyCommand(
       roles: { type: "string", multiple: true },
       "public-key": { type: "string" },
       "key-file": { type: "string" },
+      "credential-id": { type: "string" },
       algorithm: { type: "string" },
+      jwk: { type: "boolean" },
       generate: { type: "boolean" },
       "not-before": { type: "string" },
       "not-after": { type: "string" },
@@ -117,7 +122,7 @@ export async function runPolicyCommand(
       ref: { type: "string" },
       key: { type: "string", multiple: true },
       "signature-file": { type: "string", multiple: true },
-      "created-at": { type: "string" },
+      "signed-at": { type: "string" },
     });
     if (!parsed.ok) return parsed;
     const { values, positionals } = parsed.value;
@@ -141,8 +146,8 @@ export async function runPolicyCommand(
     if (!notBeforeRes.ok) return notBeforeRes;
     const notAfterRes = parseIntFlag(values["not-after"], "not-after", 0);
     if (!notAfterRes.ok) return notAfterRes;
-    const createdAtRes = parseIntFlag(values["created-at"], "created-at", 0);
-    if (!createdAtRes.ok) return createdAtRes;
+    const signedAtRes = parseIntFlag(values["signed-at"], "signed-at", 0);
+    if (!signedAtRes.ok) return signedAtRes;
 
     const repoRes = await loadRepoForWrite(globals, io);
     if (!repoRes.ok) return repoRes;
@@ -151,11 +156,14 @@ export async function runPolicyCommand(
     const ref = typeof values["ref"] === "string" ? values["ref"] : "main";
     const parentDigest = state.refs[ref] ?? state.inceptionDigest;
     const parentPolicy = state.policyAtArtifact[parentDigest] ?? state.activePolicy;
+    const parentPolicyDigest =
+      state.policyDigestAtArtifact[parentDigest] ?? state.activePolicyDigest;
 
     const algorithm =
       values["algorithm"] === "webauthn-es256" ? "webauthn-es256" : "ed25519";
+    const useJwk = values["jwk"] === true;
 
-    let publicKey: string;
+    let publicKey: SignerPublicKey;
     let pendingGeneratedKey: {
       path: string;
       file: Parameters<typeof saveLocalEd25519Key>[1];
@@ -163,15 +171,33 @@ export async function runPolicyCommand(
     let generatedKeyPath: string | undefined;
 
     if (typeof values["public-key"] === "string") {
-      publicKey = values["public-key"];
-    } else if (typeof values["key-file"] === "string") {
-      const loaded = await loadLocalEd25519Key(
-        values["key-file"],
-        repo.storePaths?.keysDir ?? null,
+      const parsedKey = await parsePublicKeyInput(
+        values["public-key"],
+        algorithm,
         io.cwd,
       );
-      if (!loaded.ok) return loaded;
-      publicKey = loaded.value.publicKeyBase64Url;
+      if (!parsedKey.ok) return parsedKey;
+      publicKey = parsedKey.value;
+    } else if (typeof values["key-file"] === "string") {
+      if (algorithm === "webauthn-es256") {
+        const parsedKey = await parsePublicKeyInput(
+          values["key-file"],
+          algorithm,
+          io.cwd,
+        );
+        if (!parsedKey.ok) return parsedKey;
+        publicKey = parsedKey.value;
+      } else {
+        const loaded = await loadLocalEd25519Key(
+          values["key-file"],
+          repo.storePaths?.keysDir ?? null,
+          io.cwd,
+        );
+        if (!loaded.ok) return loaded;
+        publicKey = useJwk
+          ? loaded.value.publicKeyJwk
+          : loaded.value.publicKeyBase64Url;
+      }
     } else if (values["generate"] === true) {
       if (!repo.storePaths) {
         return err({
@@ -181,7 +207,9 @@ export async function runPolicyCommand(
       }
       const created = await createLocalEd25519Key(targetKeyId);
       if (!created.ok) return created;
-      publicKey = created.value.key.publicKeyBase64Url;
+      publicKey = useJwk
+        ? created.value.key.publicKeyJwk
+        : created.value.key.publicKeyBase64Url;
       pendingGeneratedKey = {
         path: join(repo.storePaths.keysDir, sanitizeKeyFileName(targetKeyId)),
         file: created.value.file,
@@ -199,13 +227,22 @@ export async function runPolicyCommand(
           message: `No public key found for "${targetKeyId}" (pass --public-key, --key-file, --generate, or run "bedstone keygen ${targetKeyId}" first)`,
         });
       }
-      publicKey = loaded.value.publicKeyBase64Url;
+      publicKey = useJwk
+        ? loaded.value.publicKeyJwk
+        : loaded.value.publicKeyBase64Url;
     }
+
+    const credentialId =
+      typeof values["credential-id"] === "string" &&
+      values["credential-id"].length > 0
+        ? values["credential-id"]
+        : undefined;
 
     const signerEntry: SignerEntry = {
       id: targetKeyId,
       algorithm,
       public_key: publicKey,
+      ...(credentialId !== undefined ? { credential_id: credentialId } : {}),
       roles: rolesParsed.roles,
       ...(notBeforeRes.value !== undefined ? { notBefore: notBeforeRes.value } : {}),
       ...(notAfterRes.value !== undefined ? { notAfter: notAfterRes.value } : {}),
@@ -230,7 +267,8 @@ export async function runPolicyCommand(
       bedstone_id: state.bedstoneId,
       ref,
       parents: [parentDigest],
-      created_at: createdAtRes.value ?? io.now(),
+      policy_ref: parentPolicyDigest,
+      signed_at: signedAtRes.value ?? io.now(),
       policy: nextPolicy,
       reason,
     };
@@ -278,7 +316,7 @@ export async function runPolicyCommand(
       ref: { type: "string" },
       key: { type: "string", multiple: true },
       "signature-file": { type: "string", multiple: true },
-      "created-at": { type: "string" },
+      "signed-at": { type: "string" },
     });
     if (!parsed.ok) return parsed;
     const { values, positionals } = parsed.value;
@@ -295,8 +333,8 @@ export async function runPolicyCommand(
 
     const revokedAtRes = parseIntFlag(values["revoked-at"], "revoked-at", 0);
     if (!revokedAtRes.ok) return revokedAtRes;
-    const createdAtRes = parseIntFlag(values["created-at"], "created-at", 0);
-    if (!createdAtRes.ok) return createdAtRes;
+    const signedAtRes = parseIntFlag(values["signed-at"], "signed-at", 0);
+    if (!signedAtRes.ok) return signedAtRes;
 
     const repoRes = await loadRepoForWrite(globals, io);
     if (!repoRes.ok) return repoRes;
@@ -305,6 +343,8 @@ export async function runPolicyCommand(
     const ref = typeof values["ref"] === "string" ? values["ref"] : "main";
     const parentDigest = state.refs[ref] ?? state.inceptionDigest;
     const parentPolicy = state.policyAtArtifact[parentDigest] ?? state.activePolicy;
+    const parentPolicyDigest =
+      state.policyDigestAtArtifact[parentDigest] ?? state.activePolicyDigest;
     const existing = parentPolicy.signers[targetKeyId];
     if (!existing) {
       return err({
@@ -314,7 +354,7 @@ export async function runPolicyCommand(
       });
     }
 
-    const createdAt = createdAtRes.value ?? io.now();
+    const signedAt = signedAtRes.value ?? io.now();
     const nextPolicy: Policy = {
       ...parentPolicy,
       signers: {
@@ -322,7 +362,7 @@ export async function runPolicyCommand(
         [targetKeyId]: {
           ...existing,
           revoked: true,
-          revokedAt: revokedAtRes.value ?? createdAt,
+          revokedAt: revokedAtRes.value ?? signedAt,
         },
       },
     };
@@ -333,7 +373,8 @@ export async function runPolicyCommand(
       bedstone_id: state.bedstoneId,
       ref,
       parents: [parentDigest],
-      created_at: createdAt,
+      policy_ref: parentPolicyDigest,
+      signed_at: signedAt,
       policy: nextPolicy,
       reason:
         typeof values["reason"] === "string"
@@ -373,7 +414,7 @@ export async function runPolicyCommand(
     ref: { type: "string" },
     key: { type: "string", multiple: true },
     "signature-file": { type: "string", multiple: true },
-    "created-at": { type: "string" },
+    "signed-at": { type: "string" },
   });
   if (!parsed.ok) return parsed;
   const { values } = parsed.value;
@@ -383,8 +424,8 @@ export async function runPolicyCommand(
   if (!kRes.ok) return kRes;
   const policyKRes = parseIntFlag(values["policy-k"], "policy-k", 1);
   if (!policyKRes.ok) return policyKRes;
-  const createdAtRes = parseIntFlag(values["created-at"], "created-at", 0);
-  if (!createdAtRes.ok) return createdAtRes;
+  const signedAtRes = parseIntFlag(values["signed-at"], "signed-at", 0);
+  if (!signedAtRes.ok) return signedAtRes;
 
   const repoRes = await loadRepoForWrite(globals, io);
   if (!repoRes.ok) return repoRes;
@@ -393,6 +434,8 @@ export async function runPolicyCommand(
   const ref = typeof values["ref"] === "string" ? values["ref"] : "main";
   const parentDigest = state.refs[ref] ?? state.inceptionDigest;
   const parentPolicy = state.policyAtArtifact[parentDigest] ?? state.activePolicy;
+  const parentPolicyDigest =
+    state.policyDigestAtArtifact[parentDigest] ?? state.activePolicyDigest;
 
   const distinctVal =
     values["distinct-from-author"] === "true"
@@ -431,7 +474,8 @@ export async function runPolicyCommand(
     bedstone_id: state.bedstoneId,
     ref,
     parents: [parentDigest],
-    created_at: createdAtRes.value ?? io.now(),
+    policy_ref: parentPolicyDigest,
+    signed_at: signedAtRes.value ?? io.now(),
     policy: nextPolicy,
     reason:
       typeof values["reason"] === "string"

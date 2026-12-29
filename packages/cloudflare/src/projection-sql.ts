@@ -214,20 +214,26 @@ export function rebuildDerivedProjectionsSync(
 
   sql.exec(
     `INSERT INTO policy_state (
-      id, bedstone_id, rp_id, inception_digest,
-      active_policy_json, policy_by_ref_json, policy_at_artifact_json
-    ) VALUES (1, ?, ?, ?, ?, ?, ?)`,
+      id, bedstone_id, rp_id, allowed_origins_json, inception_digest,
+      active_policy_json, active_policy_digest,
+      policy_by_ref_json, policy_digest_by_ref_json,
+      policy_at_artifact_json, policy_digest_at_artifact_json
+    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     state.bedstoneId,
     state.rpId,
+    JSON.stringify(state.allowedOrigins),
     state.inceptionDigest,
     JSON.stringify(state.activePolicy),
+    state.activePolicyDigest,
     JSON.stringify(state.policyByRef),
+    JSON.stringify(state.policyDigestByRef),
     JSON.stringify(state.policyAtArtifact),
+    JSON.stringify(state.policyDigestAtArtifact),
   );
 
   for (const [ref, headDigest] of Object.entries(state.refs)) {
     const headEntry = state.artifactByDigest[headDigest];
-    const updatedAt = headEntry ? headEntry.artifact.created_at : 0;
+    const updatedAt = headEntry ? headEntry.artifact.signed_at : 0;
     const treeDigest = resolveTreeDigestForRef(state, headDigest);
     sql.exec(
       "INSERT INTO refs (ref, head_digest, tree_digest, updated_at) VALUES (?, ?, ?, ?)",
@@ -253,17 +259,18 @@ export function rebuildDerivedProjectionsSync(
   for (const stage of Object.values(state.stages)) {
     sql.exec(
       `INSERT INTO stages (
-        digest, stage_id, base_commit, tree_json, tree_digest, summary,
+        digest, stage_id, base_commit, policy_ref, tree_json, tree_digest, summary,
         author_ids_json, created_at, ttl_ms, target_ref, status, promoted_by_digest
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       stage.digest,
       stage.stageId,
       stage.baseCommit,
+      stage.policyRef,
       JSON.stringify(stage.tree),
       stage.treeDigest,
       stage.summary,
       JSON.stringify(stage.authorIds),
-      stage.createdAt,
+      stage.signedAt,
       stage.ttlMs ?? null,
       stage.targetRef ?? null,
       stage.status,
@@ -292,26 +299,28 @@ export function rebuildDerivedProjectionsSync(
   for (const note of state.notes) {
     sql.exec(
       `INSERT INTO notes (
-        digest, title, body, target_digests_json, tags_json, author_ids_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        digest, policy_ref, title, body, target_digests_json, tags_json, author_ids_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       note.digest,
+      note.policyRef,
       note.title ?? null,
       note.body,
       JSON.stringify(note.targetDigests),
       JSON.stringify(note.tags),
       JSON.stringify(note.authorIds),
-      note.createdAt,
+      note.signedAt,
     );
   }
 
   for (const alert of Object.values(state.alerts)) {
     sql.exec(
       `INSERT INTO alerts (
-        digest, severity, code, message, target_digests_json,
+        digest, policy_ref, severity, code, message, target_digests_json,
         evidence_ref, resolves_alert, resolved, resolved_by_digest,
         author_ids_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       alert.digest,
+      alert.policyRef,
       alert.severity,
       alert.code,
       alert.message,
@@ -321,22 +330,23 @@ export function rebuildDerivedProjectionsSync(
       alert.resolved ? 1 : 0,
       alert.resolvedByDigest ?? null,
       JSON.stringify(alert.authorIds),
-      alert.createdAt,
+      alert.signedAt,
     );
   }
 
   for (const approval of state.approvals) {
     sql.exec(
       `INSERT INTO approvals (
-        digest, target_digest, decision, scope, comment, approver_ids_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        digest, policy_ref, target_digest, decision, scope, comment, approver_ids_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       approval.digest,
+      approval.policyRef,
       approval.targetDigest,
       approval.decision,
       approval.scope ?? null,
       approval.comment ?? null,
       JSON.stringify(approval.approverIds),
-      approval.createdAt,
+      approval.signedAt,
     );
   }
 
@@ -380,15 +390,27 @@ function updatePolicyStateMapSync(
   sql: SqlStorage,
   digest: string,
   policyForArtifact: Policy,
-  refUpdate?: { readonly ref: string; readonly policy: Policy; readonly updateActive: boolean },
+  policyDigestForArtifact: string,
+  refUpdate?: {
+    readonly ref: string;
+    readonly policy: Policy;
+    readonly policyDigest: string;
+    readonly updateActive: boolean;
+  },
 ): void {
   const row = sql
     .exec<{
       active_policy_json: string;
+      active_policy_digest: string;
       policy_by_ref_json: string;
+      policy_digest_by_ref_json: string;
       policy_at_artifact_json: string;
+      policy_digest_at_artifact_json: string;
     }>(
-      "SELECT active_policy_json, policy_by_ref_json, policy_at_artifact_json FROM policy_state WHERE id = 1",
+      `SELECT active_policy_json, active_policy_digest,
+              policy_by_ref_json, policy_digest_by_ref_json,
+              policy_at_artifact_json, policy_digest_at_artifact_json
+       FROM policy_state WHERE id = 1`,
     )
     .toArray()[0];
   if (!row) return;
@@ -399,22 +421,41 @@ function updatePolicyStateMapSync(
   >;
   policyAtArtifact[digest] = policyForArtifact;
 
+  const policyDigestAtArtifact = JSON.parse(
+    row.policy_digest_at_artifact_json,
+  ) as Record<string, string>;
+  policyDigestAtArtifact[digest] = policyDigestForArtifact;
+
   const policyByRef = JSON.parse(row.policy_by_ref_json) as Record<string, Policy>;
+  const policyDigestByRef = JSON.parse(
+    row.policy_digest_by_ref_json,
+  ) as Record<string, string>;
   let activePolicyJson = row.active_policy_json;
+  let activePolicyDigest = row.active_policy_digest;
   if (refUpdate) {
     policyByRef[refUpdate.ref] = refUpdate.policy;
+    policyDigestByRef[refUpdate.ref] = refUpdate.policyDigest;
     if (refUpdate.updateActive) {
       activePolicyJson = JSON.stringify(refUpdate.policy);
+      activePolicyDigest = refUpdate.policyDigest;
     }
   }
 
   sql.exec(
     `UPDATE policy_state
-     SET active_policy_json = ?, policy_by_ref_json = ?, policy_at_artifact_json = ?
+     SET active_policy_json = ?,
+         active_policy_digest = ?,
+         policy_by_ref_json = ?,
+         policy_digest_by_ref_json = ?,
+         policy_at_artifact_json = ?,
+         policy_digest_at_artifact_json = ?
      WHERE id = 1`,
     activePolicyJson,
+    activePolicyDigest,
     JSON.stringify(policyByRef),
+    JSON.stringify(policyDigestByRef),
     JSON.stringify(policyAtArtifact),
+    JSON.stringify(policyDigestAtArtifact),
   );
 }
 
@@ -452,14 +493,15 @@ export function applyVerifiedArtifactSync(
         artifact.ref,
         digest,
         treeDigest,
-        artifact.created_at,
+        artifact.signed_at,
       );
       if (!existingRef) {
         replaceRefFilesAndFtsSync(sql, artifact.ref, parentTree, blobs);
       }
-      updatePolicyStateMapSync(sql, digest, artifact.policy, {
+      updatePolicyStateMapSync(sql, digest, artifact.policy, digest, {
         ref: artifact.ref,
         policy: artifact.policy,
+        policyDigest: digest,
         updateActive: artifact.ref === "main" || artifact.ref === "policy",
       });
       return;
@@ -467,6 +509,7 @@ export function applyVerifiedArtifactSync(
 
     case "commit": {
       const effectivePolicy = nextState.policyAtArtifact[digest]!;
+      const effectivePolicyDigest = nextState.policyDigestAtArtifact[digest]!;
       sql.exec(
         `INSERT INTO refs (ref, head_digest, tree_digest, updated_at)
          VALUES (?, ?, ?, ?)
@@ -477,12 +520,13 @@ export function applyVerifiedArtifactSync(
         artifact.ref,
         digest,
         artifact.tree_digest,
-        artifact.created_at,
+        artifact.signed_at,
       );
       replaceRefFilesAndFtsSync(sql, artifact.ref, artifact.tree, blobs);
-      updatePolicyStateMapSync(sql, digest, effectivePolicy, {
+      updatePolicyStateMapSync(sql, digest, effectivePolicy, effectivePolicyDigest, {
         ref: artifact.ref,
         policy: effectivePolicy,
+        policyDigest: effectivePolicyDigest,
         updateActive: false,
       });
       return;
@@ -492,21 +536,22 @@ export function applyVerifiedArtifactSync(
       const effectivePolicy = nextState.policyAtArtifact[digest]!;
       sql.exec(
         `INSERT INTO stages (
-          digest, stage_id, base_commit, tree_json, tree_digest, summary,
+          digest, stage_id, base_commit, policy_ref, tree_json, tree_digest, summary,
           author_ids_json, created_at, ttl_ms, target_ref, status, promoted_by_digest
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL)`,
         digest,
         artifact.stage_id,
         artifact.base_commit,
+        artifact.policy_ref,
         JSON.stringify(artifact.tree),
         artifact.tree_digest,
         artifact.summary,
         JSON.stringify(verifiedSigners),
-        artifact.created_at,
+        artifact.signed_at,
         artifact.ttl_ms ?? null,
         artifact.target_ref ?? null,
       );
-      updatePolicyStateMapSync(sql, digest, effectivePolicy);
+      updatePolicyStateMapSync(sql, digest, effectivePolicy, artifact.policy_ref);
       insertFtsRowSync(sql, {
         entity_kind: "stage",
         entity_id: digest,
@@ -519,6 +564,7 @@ export function applyVerifiedArtifactSync(
 
     case "promote": {
       const effectivePolicy = nextState.policyAtArtifact[digest]!;
+      const effectivePolicyDigest = nextState.policyDigestAtArtifact[digest]!;
       const resultingTree = nextState.trees[artifact.ref] ?? {};
       const parentDigest = artifact.parents[0]!;
       sql.exec(
@@ -531,7 +577,7 @@ export function applyVerifiedArtifactSync(
         artifact.ref,
         digest,
         artifact.tree_digest,
-        artifact.created_at,
+        artifact.signed_at,
       );
       replaceRefFilesAndFtsSync(sql, artifact.ref, resultingTree, blobs);
       sql.exec(
@@ -550,9 +596,10 @@ export function applyVerifiedArtifactSync(
         parentDigest,
         artifact.ref,
       );
-      updatePolicyStateMapSync(sql, digest, effectivePolicy, {
+      updatePolicyStateMapSync(sql, digest, effectivePolicy, effectivePolicyDigest, {
         ref: artifact.ref,
         policy: effectivePolicy,
+        policyDigest: effectivePolicyDigest,
         updateActive: false,
       });
       return;
@@ -600,7 +647,7 @@ export function applyVerifiedArtifactSync(
           digest,
           authorIds: [...verifiedSigners],
           body: artifact.comment,
-          createdAt: artifact.created_at,
+          signedAt: artifact.signed_at,
         });
       }
       const deltas: string[] = existingRow
@@ -616,8 +663,8 @@ export function applyVerifiedArtifactSync(
         linkedDigests: Array.from(linkedSet),
         comments,
         deltas,
-        createdAt: existingRow?.created_at ?? artifact.created_at,
-        updatedAt: artifact.created_at,
+        createdAt: existingRow?.created_at ?? artifact.signed_at,
+        updatedAt: artifact.signed_at,
       };
 
       sql.exec(
@@ -643,7 +690,7 @@ export function applyVerifiedArtifactSync(
         ticket.createdAt,
         ticket.updatedAt,
       );
-      updatePolicyStateMapSync(sql, digest, effectivePolicy);
+      updatePolicyStateMapSync(sql, digest, effectivePolicy, artifact.policy_ref);
       sql.exec(
         "DELETE FROM search_fts WHERE entity_kind = 'ticket' AND entity_id = ?",
         ticket.ticketId,
@@ -662,26 +709,28 @@ export function applyVerifiedArtifactSync(
       const effectivePolicy = nextState.policyAtArtifact[digest]!;
       const note: NoteProjection = {
         digest,
+        policyRef: artifact.policy_ref,
         ...(artifact.title !== undefined ? { title: artifact.title } : {}),
         body: artifact.body,
         targetDigests: [...(artifact.target_digests ?? [])],
         tags: [...(artifact.tags ?? [])],
         authorIds: [...verifiedSigners],
-        createdAt: artifact.created_at,
+        signedAt: artifact.signed_at,
       };
       sql.exec(
         `INSERT INTO notes (
-          digest, title, body, target_digests_json, tags_json, author_ids_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          digest, policy_ref, title, body, target_digests_json, tags_json, author_ids_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         note.digest,
+        note.policyRef,
         note.title ?? null,
         note.body,
         JSON.stringify(note.targetDigests),
         JSON.stringify(note.tags),
         JSON.stringify(note.authorIds),
-        note.createdAt,
+        note.signedAt,
       );
-      updatePolicyStateMapSync(sql, digest, effectivePolicy);
+      updatePolicyStateMapSync(sql, digest, effectivePolicy, artifact.policy_ref);
       insertFtsRowSync(sql, {
         entity_kind: "note",
         entity_id: note.digest,
@@ -696,6 +745,7 @@ export function applyVerifiedArtifactSync(
       const effectivePolicy = nextState.policyAtArtifact[digest]!;
       const alert: AlertProjection = {
         digest,
+        policyRef: artifact.policy_ref,
         severity: artifact.severity,
         code: artifact.code,
         message: artifact.message,
@@ -708,15 +758,16 @@ export function applyVerifiedArtifactSync(
           : {}),
         resolved: false,
         authorIds: [...verifiedSigners],
-        createdAt: artifact.created_at,
+        signedAt: artifact.signed_at,
       };
       sql.exec(
         `INSERT INTO alerts (
-          digest, severity, code, message, target_digests_json,
+          digest, policy_ref, severity, code, message, target_digests_json,
           evidence_ref, resolves_alert, resolved, resolved_by_digest,
           author_ids_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`,
         alert.digest,
+        alert.policyRef,
         alert.severity,
         alert.code,
         alert.message,
@@ -724,7 +775,7 @@ export function applyVerifiedArtifactSync(
         alert.evidenceRef ?? null,
         alert.resolvesAlert ?? null,
         JSON.stringify(alert.authorIds),
-        alert.createdAt,
+        alert.signedAt,
       );
       if (artifact.resolves_alert !== undefined) {
         sql.exec(
@@ -733,7 +784,7 @@ export function applyVerifiedArtifactSync(
           artifact.resolves_alert,
         );
       }
-      updatePolicyStateMapSync(sql, digest, effectivePolicy);
+      updatePolicyStateMapSync(sql, digest, effectivePolicy, artifact.policy_ref);
       insertFtsRowSync(sql, {
         entity_kind: "alert",
         entity_id: alert.digest,
@@ -748,17 +799,18 @@ export function applyVerifiedArtifactSync(
       const effectivePolicy = nextState.policyAtArtifact[digest]!;
       sql.exec(
         `INSERT INTO approvals (
-          digest, target_digest, decision, scope, comment, approver_ids_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          digest, policy_ref, target_digest, decision, scope, comment, approver_ids_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         digest,
+        artifact.policy_ref,
         artifact.target_digest,
         artifact.decision,
         artifact.scope ?? null,
         artifact.comment ?? null,
         JSON.stringify(verifiedSigners),
-        artifact.created_at,
+        artifact.signed_at,
       );
-      updatePolicyStateMapSync(sql, digest, effectivePolicy);
+      updatePolicyStateMapSync(sql, digest, effectivePolicy, artifact.policy_ref);
       return;
     }
   }
@@ -784,13 +836,19 @@ export function readDerivedProjectionSync(
     .exec<{
       bedstone_id: string;
       rp_id: string;
+      allowed_origins_json: string;
       inception_digest: string;
       active_policy_json: string;
+      active_policy_digest: string;
       policy_by_ref_json: string;
+      policy_digest_by_ref_json: string;
       policy_at_artifact_json: string;
+      policy_digest_at_artifact_json: string;
     }>(
-      `SELECT bedstone_id, rp_id, inception_digest,
-              active_policy_json, policy_by_ref_json, policy_at_artifact_json
+      `SELECT bedstone_id, rp_id, allowed_origins_json, inception_digest,
+              active_policy_json, active_policy_digest,
+              policy_by_ref_json, policy_digest_by_ref_json,
+              policy_at_artifact_json, policy_digest_at_artifact_json
        FROM policy_state WHERE id = 1`,
     )
     .toArray()[0];
@@ -801,7 +859,15 @@ export function readDerivedProjectionSync(
   if (policyRow) {
     projection["bedstoneId"] = policyRow.bedstone_id;
     projection["rpId"] = policyRow.rp_id;
+    projection["activePolicyDigest"] = policyRow.active_policy_digest;
     inceptionDigest = policyRow.inception_digest;
+    try {
+      projection["allowedOrigins"] = JSON.parse(
+        policyRow.allowed_origins_json,
+      ) as string[];
+    } catch {
+      corruptFields.push("allowedOrigins");
+    }
     try {
       projection["activePolicy"] = JSON.parse(policyRow.active_policy_json) as Policy;
     } catch {
@@ -816,11 +882,25 @@ export function readDerivedProjectionSync(
       corruptFields.push("policyByRef");
     }
     try {
+      projection["policyDigestByRef"] = JSON.parse(
+        policyRow.policy_digest_by_ref_json,
+      ) as Record<string, string>;
+    } catch {
+      corruptFields.push("policyDigestByRef");
+    }
+    try {
       projection["policyAtArtifact"] = JSON.parse(
         policyRow.policy_at_artifact_json,
       ) as Record<string, Policy>;
     } catch {
       corruptFields.push("policyAtArtifact");
+    }
+    try {
+      projection["policyDigestAtArtifact"] = JSON.parse(
+        policyRow.policy_digest_at_artifact_json,
+      ) as Record<string, string>;
+    } catch {
+      corruptFields.push("policyDigestAtArtifact");
     }
   } else {
     corruptFields.push("policy_state");
@@ -858,6 +938,7 @@ export function readDerivedProjectionSync(
         digest: string;
         stage_id: string;
         base_commit: string;
+        policy_ref: string;
         tree_json: string;
         tree_digest: string;
         summary: string;
@@ -873,11 +954,12 @@ export function readDerivedProjectionSync(
         digest: s.digest,
         stageId: s.stage_id,
         baseCommit: s.base_commit,
+        policyRef: s.policy_ref,
         tree: JSON.parse(s.tree_json) as FileTree,
         treeDigest: s.tree_digest,
         summary: s.summary,
         authorIds: JSON.parse(s.author_ids_json) as string[],
-        createdAt: s.created_at,
+        signedAt: s.created_at,
         ...(s.ttl_ms !== null ? { ttlMs: s.ttl_ms } : {}),
         ...(s.target_ref !== null ? { targetRef: s.target_ref } : {}),
         status: s.status as StageProjection["status"],
@@ -928,6 +1010,7 @@ export function readDerivedProjectionSync(
     for (const n of sql
       .exec<{
         digest: string;
+        policy_ref: string;
         title: string | null;
         body: string;
         target_digests_json: string;
@@ -938,12 +1021,13 @@ export function readDerivedProjectionSync(
       .toArray()) {
       notes.push({
         digest: n.digest,
+        policyRef: n.policy_ref,
         ...(n.title !== null ? { title: n.title } : {}),
         body: n.body,
         targetDigests: JSON.parse(n.target_digests_json) as string[],
         tags: JSON.parse(n.tags_json) as string[],
         authorIds: JSON.parse(n.author_ids_json) as string[],
-        createdAt: n.created_at,
+        signedAt: n.created_at,
       });
     }
     projection["notes"] = notes;
@@ -956,6 +1040,7 @@ export function readDerivedProjectionSync(
     for (const a of sql
       .exec<{
         digest: string;
+        policy_ref: string;
         severity: string;
         code: string;
         message: string;
@@ -970,6 +1055,7 @@ export function readDerivedProjectionSync(
       .toArray()) {
       alerts[a.digest] = {
         digest: a.digest,
+        policyRef: a.policy_ref,
         severity: a.severity as AlertSeverity,
         code: a.code,
         message: a.message,
@@ -981,7 +1067,7 @@ export function readDerivedProjectionSync(
           ? { resolvedByDigest: a.resolved_by_digest }
           : {}),
         authorIds: JSON.parse(a.author_ids_json) as string[],
-        createdAt: a.created_at,
+        signedAt: a.created_at,
       };
     }
     projection["alerts"] = alerts;
@@ -994,6 +1080,7 @@ export function readDerivedProjectionSync(
     for (const ap of sql
       .exec<{
         digest: string;
+        policy_ref: string;
         target_digest: string;
         decision: string;
         scope: string | null;
@@ -1004,12 +1091,13 @@ export function readDerivedProjectionSync(
       .toArray()) {
       approvals.push({
         digest: ap.digest,
+        policyRef: ap.policy_ref,
         targetDigest: ap.target_digest,
         decision: ap.decision as ApprovalDecision,
         ...(ap.scope !== null ? { scope: ap.scope } : {}),
         ...(ap.comment !== null ? { comment: ap.comment } : {}),
         approverIds: JSON.parse(ap.approver_ids_json) as string[],
-        createdAt: ap.created_at,
+        signedAt: ap.created_at,
       });
     }
     projection["approvals"] = approvals;
@@ -1027,11 +1115,15 @@ export function readDerivedProjectionSync(
 const CHECKED_PROJECTION_FIELDS: readonly (keyof RepoProjection)[] = [
   "bedstoneId",
   "rpId",
+  "allowedOrigins",
   "refs",
   "trees",
   "activePolicy",
+  "activePolicyDigest",
   "policyByRef",
+  "policyDigestByRef",
   "policyAtArtifact",
+  "policyDigestAtArtifact",
   "stages",
   "tickets",
   "notes",
@@ -1107,7 +1199,9 @@ export function readRepoStateResponseSync(
     !snapshot.inceptionDigest ||
     !snapshot.projection.bedstoneId ||
     !snapshot.projection.rpId ||
-    !snapshot.projection.activePolicy
+    !snapshot.projection.allowedOrigins ||
+    !snapshot.projection.activePolicy ||
+    !snapshot.projection.activePolicyDigest
   ) {
     const count =
       sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM artifacts").toArray()[0]
@@ -1138,10 +1232,12 @@ export function readRepoStateResponseSync(
   return ok({
     bedstoneId: snapshot.projection.bedstoneId,
     rpId: snapshot.projection.rpId,
+    allowedOrigins: snapshot.projection.allowedOrigins,
     inceptionDigest: snapshot.inceptionDigest,
     refs: snapshot.projection.refs ?? {},
     trees: snapshot.projection.trees ?? {},
     activePolicy: snapshot.projection.activePolicy,
+    activePolicyDigest: snapshot.projection.activePolicyDigest,
     policyByRef: snapshot.projection.policyByRef ?? {},
     stages: snapshot.projection.stages ?? {},
     tickets: snapshot.projection.tickets ?? {},

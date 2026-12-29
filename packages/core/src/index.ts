@@ -42,6 +42,8 @@ export {
   type ArtifactSignature,
   type CommitArtifact,
   type CommitManifestUnsigned,
+  type EcdsaP256PublicKeyJwk,
+  type Ed25519PublicKeyJwk,
   type Ed25519Signature,
   type FileEntry,
   type FileTree,
@@ -62,6 +64,7 @@ export {
   type Role,
   type SignedArtifact,
   type SignerEntry,
+  type SignerPublicKey,
   type StageArtifact,
   type StageManifestUnsigned,
   type StageProjection,
@@ -113,9 +116,13 @@ export {
 export {
   buildWebAuthnChallenge,
   derToP1363Signature,
+  exportEcdsaP256PublicKeyJwk,
   exportEd25519PublicKeyBase64Url,
+  exportEd25519PublicKeyJwk,
   generateEd25519KeyPair,
+  importEcdsaP256PublicKey,
   importEcdsaP256PublicKeyBase64Url,
+  importEd25519PublicKey,
   importEd25519PublicKeyBase64Url,
   p1363ToDerSignature,
   signArtifactEd25519,
@@ -129,12 +136,15 @@ export {
 } from "./crypto.js";
 
 export {
+  isValidOriginForRpId,
+  isValidRpId,
   isValidSha256Hex,
   parseStrictCanonicalJson,
   validateFileTree,
   validatePolicy,
   validateSignature,
   validateSignedArtifact,
+  validateSignerPublicKey,
   validateUnsignedArtifact,
 } from "./validators.js";
 
@@ -155,6 +165,7 @@ export {
   verifyArtifact,
   verifyRepository,
   type RepositoryArtifactRecord,
+  type VerificationMode,
   type VerifyArtifactInput,
   type VerifyArtifactResult,
   type VerifyOptions,

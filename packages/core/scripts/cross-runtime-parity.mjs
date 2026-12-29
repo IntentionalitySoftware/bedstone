@@ -8,6 +8,8 @@ import {
   createMemoryBlobStore,
   digestManifest,
   encodeBundle,
+  exportEcdsaP256PublicKeyJwk,
+  exportEd25519PublicKeyJwk,
   p1363ToDerSignature,
   sha256Hex,
   signArtifactEd25519,
@@ -23,16 +25,12 @@ async function buildSharedWebAuthnBundle() {
     true,
     ["sign", "verify"],
   );
-  const ecPubRaw = new Uint8Array(
-    await crypto.subtle.exportKey("raw", ecPair.publicKey),
-  );
+  const ecPubJwk = await exportEcdsaP256PublicKeyJwk(ecPair.publicKey);
   const edPair = await crypto.subtle.generateKey("Ed25519", true, [
     "sign",
     "verify",
   ]);
-  const edPubRaw = new Uint8Array(
-    await crypto.subtle.exportKey("raw", edPair.publicKey),
-  );
+  const edPubJwk = await exportEd25519PublicKeyJwk(edPair.publicKey);
 
   const signWebAuthn = async (manifest, format = "der") => {
     const dRes = await digestManifest(manifest);
@@ -93,24 +91,24 @@ async function buildSharedWebAuthnBundle() {
   const incU = {
     format: 1,
     kind: "inception",
-    parents: [],
-    created_at: 1767000000000,
+    signed_at: 1767000000000,
     rp_id: "bedstone.dev",
+    allowed_origins: ["https://bedstone.dev"],
     policy: {
       signers: {
         "founder-passkey": {
           id: "founder-passkey",
           algorithm: "webauthn-es256",
-          public_key: bytesToBase64Url(ecPubRaw),
+          public_key: ecPubJwk,
           roles: ["promoter", "steward", "contributor"],
         },
         "agent-1": {
           id: "agent-1",
           algorithm: "ed25519",
-          public_key: bytesToBase64Url(edPubRaw),
+          public_key: edPubJwk,
           roles: ["stage", "contributor"],
           notBefore: 1767000000000,
-          notAfter: 1767086400000,
+          notAfter: 1767003600000,
         },
       },
       promotionQuorum: { k: 1, distinctFromAuthor: true },
@@ -127,10 +125,11 @@ async function buildSharedWebAuthnBundle() {
     format: 1,
     kind: "stage",
     bedstone_id: bedstoneId,
+    policy_ref: incDigest,
     stage_id: "parity-stage-1",
     base_commit: incDigest,
     parents: [incDigest],
-    created_at: 1767000001000,
+    signed_at: 1767000001000,
     tree: tree1,
     tree_digest: td1,
     summary: "Parity SeedSpec update",
@@ -147,12 +146,13 @@ async function buildSharedWebAuthnBundle() {
     bedstone_id: bedstoneId,
     ref: "main",
     parents: [incDigest],
-    created_at: 1767000002000,
+    policy_ref: incDigest,
+    signed_at: 1767000002000,
     stage_digest: stageDigest,
     tree_digest: td1,
     message: "Promote parity stage",
   };
-  const promo = { ...promoU, signatures: [await signWebAuthn(promoU, "p1363")] };
+  const promo = { ...promoU, signatures: [await signWebAuthn(promoU, "der")] };
 
   const store = createMemoryBlobStore({ [sha0]: b0, [sha1]: b1 });
   const encoded = await encodeBundle({

@@ -7,8 +7,10 @@ import {
   createMemoryBlobStore,
   decodeBundle,
   diffTrees,
+  createFixedClock,
   digestManifest,
   encodeBundle,
+  exportEcdsaP256PublicKeyJwk,
   generateEd25519KeyPair,
   p1363ToDerSignature,
   sha256Hex,
@@ -52,14 +54,12 @@ describe("@bedstone/core Bun runtime parity & verification suite", () => {
       true,
       ["sign", "verify"],
     )) as CryptoKeyPair;
-    const ecPubRaw = bytesToBase64Url(
-      new Uint8Array(await crypto.subtle.exportKey("raw", ecPair.publicKey)),
-    );
+    const ecPubJwk = await exportEcdsaP256PublicKeyJwk(ecPair.publicKey);
     const agent = await generateEd25519KeyPair();
 
     const signWa = async (
       digest: string,
-      opts?: { uv?: boolean; be?: boolean; fmt?: "der" | "p1363" },
+      opts?: { uv?: boolean; be?: boolean; origin?: string; fmt?: "der" | "p1363" },
     ) => {
       const ch = buildWebAuthnChallenge(digest);
       if (!ch.ok) throw new Error(ch.error.message);
@@ -74,7 +74,7 @@ describe("@bedstone/core Bun runtime parity & verification suite", () => {
         JSON.stringify({
           type: "webauthn.get",
           challenge: ch.value.base64url,
-          origin: "https://bedstone.dev",
+          origin: opts?.origin ?? "https://bedstone.dev",
         }),
       );
       const cHash = new Uint8Array(await crypto.subtle.digest("SHA-256", clientData));
@@ -121,22 +121,24 @@ describe("@bedstone/core Bun runtime parity & verification suite", () => {
     const incU: InceptionManifestUnsigned = {
       format: 1,
       kind: "inception",
-      parents: [],
-      created_at: T0,
+      signed_at: T0,
       rp_id: "bedstone.dev",
+      allowed_origins: ["https://bedstone.dev"],
       policy: {
         signers: {
           founder: {
             id: "founder",
             algorithm: "webauthn-es256",
-            public_key: ecPubRaw,
+            public_key: ecPubJwk,
             roles: ["promoter"],
           },
           agent: {
             id: "agent",
             algorithm: "ed25519",
-            public_key: agent.publicKeyBase64Url,
+            public_key: agent.publicKeyJwk,
             roles: ["stage"],
+            notBefore: T0,
+            notAfter: T0 + 3_600_000,
           },
         },
         promotionQuorum: { k: 1, distinctFromAuthor: true },
@@ -148,12 +150,13 @@ describe("@bedstone/core Bun runtime parity & verification suite", () => {
     const incDigestRes = await digestManifest(incU as unknown as Record<string, unknown>);
     if (!incDigestRes.ok) throw new Error(incDigestRes.error.message);
 
-    // Check UV=0 and BE=1 directly
+    // Check UV=0, BE=1, wrong origin, and malformed non-DER directly
     const uv0 = await signWa(incDigestRes.value, { uv: false });
     const uv0Res = await verifyWebAuthnAssertion({
       artifactDigest: incDigestRes.value,
       rpId: "bedstone.dev",
-      publicKey: ecPubRaw,
+      allowedOrigins: ["https://bedstone.dev"],
+      publicKey: ecPubJwk,
       authenticatorData: uv0.authenticator_data,
       clientDataJSON: uv0.client_data_json,
       signature: uv0.signature,
@@ -165,7 +168,8 @@ describe("@bedstone/core Bun runtime parity & verification suite", () => {
     const be1Res = await verifyWebAuthnAssertion({
       artifactDigest: incDigestRes.value,
       rpId: "bedstone.dev",
-      publicKey: ecPubRaw,
+      allowedOrigins: ["https://bedstone.dev"],
+      publicKey: ecPubJwk,
       authenticatorData: be1.authenticator_data,
       clientDataJSON: be1.client_data_json,
       signature: be1.signature,
@@ -174,7 +178,33 @@ describe("@bedstone/core Bun runtime parity & verification suite", () => {
     expect(be1Res.ok).toBe(false);
     if (!be1Res.ok) expect(be1Res.error.code).toBe("DeviceBoundKeyRequired");
 
-    // Valid DER inception + Ed25519 stage + P1363 promote
+    const badOrigin = await signWa(incDigestRes.value, { origin: "https://evil.example" });
+    const badOriginRes = await verifyWebAuthnAssertion({
+      artifactDigest: incDigestRes.value,
+      rpId: "bedstone.dev",
+      allowedOrigins: ["https://bedstone.dev"],
+      publicKey: ecPubJwk,
+      authenticatorData: badOrigin.authenticator_data,
+      clientDataJSON: badOrigin.client_data_json,
+      signature: badOrigin.signature,
+    });
+    expect(badOriginRes.ok).toBe(false);
+    if (!badOriginRes.ok) expect(badOriginRes.error.code).toBe("BindingMismatch");
+
+    const rawNonDer = await signWa(incDigestRes.value, { fmt: "p1363" });
+    const rawNonDerRes = await verifyWebAuthnAssertion({
+      artifactDigest: incDigestRes.value,
+      rpId: "bedstone.dev",
+      allowedOrigins: ["https://bedstone.dev"],
+      publicKey: ecPubJwk,
+      authenticatorData: rawNonDer.authenticator_data,
+      clientDataJSON: rawNonDer.client_data_json,
+      signature: rawNonDer.signature,
+    });
+    expect(rawNonDerRes.ok).toBe(false);
+    if (!rawNonDerRes.ok) expect(rawNonDerRes.error.code).toBe("InvalidManifest");
+
+    // Valid DER inception + Ed25519 JWK stage + DER promote
     const inc: SignedArtifact = {
       ...incU,
       signatures: [await signWa(incDigestRes.value, { fmt: "der" })],
@@ -185,10 +215,11 @@ describe("@bedstone/core Bun runtime parity & verification suite", () => {
       format: 1,
       kind: "stage",
       bedstone_id: bedstoneId,
+      policy_ref: incDigestRes.value,
       stage_id: "s1",
       base_commit: incDigestRes.value,
       parents: [incDigestRes.value],
-      created_at: T0 + 1000,
+      signed_at: T0 + 1000,
       tree: tree1,
       tree_digest: td1.value,
       summary: "bun stage",
@@ -205,7 +236,8 @@ describe("@bedstone/core Bun runtime parity & verification suite", () => {
       bedstone_id: bedstoneId,
       ref: "main",
       parents: [incDigestRes.value],
-      created_at: T0 + 2000,
+      policy_ref: incDigestRes.value,
+      signed_at: T0 + 2000,
       stage_digest: stageDigest.value,
       tree_digest: td1.value,
     };
@@ -213,7 +245,7 @@ describe("@bedstone/core Bun runtime parity & verification suite", () => {
     if (!promoDigest.ok) throw new Error(promoDigest.error.message);
     const promo: SignedArtifact = {
       ...promoU,
-      signatures: [await signWa(promoDigest.value, { fmt: "p1363" })],
+      signatures: [await signWa(promoDigest.value, { fmt: "der" })],
     };
 
     const encoded = await encodeBundle({
@@ -235,7 +267,14 @@ describe("@bedstone/core Bun runtime parity & verification suite", () => {
           expectedDigest: r.digest,
         })),
       },
-      { ports: { blobs: decoded.value.blobStore }, verifyBlobs: true },
+      {
+        mode: "offline",
+        ports: {
+          blobs: decoded.value.blobStore,
+          clock: createFixedClock(T0 + 3_600_000 + 10 * 86_400_000),
+        },
+        verifyBlobs: true,
+      },
     );
     expect(verified.ok).toBe(true);
     if (!verified.ok) return;
@@ -247,7 +286,8 @@ describe("@bedstone/core Bun runtime parity & verification suite", () => {
       bedstone_id: bedstoneId,
       ref: "main",
       parents: [verified.value.refs["main"]!],
-      created_at: T0 + 3000,
+      policy_ref: verified.value.activePolicyDigest,
+      signed_at: T0 + 3000,
       policy: {
         ...verified.value.activePolicy,
         signers: {

@@ -58,7 +58,7 @@ export async function runAlertsCommand(
     const { state } = loaded.value;
 
     let alerts = Object.values(state.alerts).sort(
-      (a, b) => a.createdAt - b.createdAt || a.digest.localeCompare(b.digest),
+      (a, b) => a.signedAt - b.signedAt || a.digest.localeCompare(b.digest),
     );
     if (sevFilter !== undefined) {
       alerts = alerts.filter((a) => a.severity === sevFilter);
@@ -141,7 +141,8 @@ export async function runAlertsCommand(
     key: { type: "string", multiple: true },
     "signature-file": { type: "string", multiple: true },
     parent: { type: "string" },
-    "created-at": { type: "string" },
+    "policy-ref": { type: "string" },
+    "signed-at": { type: "string" },
   });
   if (!parsed.ok) return parsed;
   const { values } = parsed.value;
@@ -167,8 +168,8 @@ export async function runAlertsCommand(
     });
   }
 
-  const createdAtRes = parseIntFlag(values["created-at"], "created-at", 0);
-  if (!createdAtRes.ok) return createdAtRes;
+  const signedAtRes = parseIntFlag(values["signed-at"], "signed-at", 0);
+  if (!signedAtRes.ok) return signedAtRes;
 
   const repoRes = await loadRepoForWrite(globals, io);
   if (!repoRes.ok) return repoRes;
@@ -207,12 +208,23 @@ export async function runAlertsCommand(
       ? values["evidence-ref"]
       : undefined;
 
+  let policyRef = state.activePolicyDigest;
+  if (typeof values["policy-ref"] === "string") {
+    const resolvedPolicy = resolveArtifactDigestPrefix(
+      state,
+      values["policy-ref"],
+    );
+    if (!resolvedPolicy.ok) return err(resolvedPolicy.error);
+    policyRef = resolvedPolicy.digest;
+  }
+
   const unsigned: AlertManifestUnsigned = {
     format: FORMAT_VERSION,
     kind: "alert",
     bedstone_id: state.bedstoneId,
+    policy_ref: policyRef,
     parents: [parentDigest],
-    created_at: createdAtRes.value ?? io.now(),
+    signed_at: signedAtRes.value ?? io.now(),
     severity,
     code,
     message,

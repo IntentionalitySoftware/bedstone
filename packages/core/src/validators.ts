@@ -13,6 +13,8 @@ import {
   type ApprovalDecision,
   type ArtifactKind,
   type ArtifactSignature,
+  type EcdsaP256PublicKeyJwk,
+  type Ed25519PublicKeyJwk,
   type FileEntry,
   type FileTree,
   type KeyAlgorithm,
@@ -22,6 +24,7 @@ import {
   type Role,
   type SignedArtifact,
   type SignerEntry,
+  type SignerPublicKey,
   type TicketFieldValue,
   type TicketStatus,
   type UnsignedArtifact,
@@ -30,6 +33,8 @@ import {
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const FILE_MODE_RE = /^[0-7]{6}$/;
 const REF_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$/;
+const RP_ID_RE = /^[a-zA-Z0-9.-]{1,253}$/;
+const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 const ROLE_SET = new Set<string>(ROLES);
 const KIND_SET = new Set<string>(ARTIFACT_KINDS);
 const ALG_SET = new Set<string>(KEY_ALGORITHMS);
@@ -104,6 +109,57 @@ function requirePosInt(
 
 export function isValidSha256Hex(val: unknown): val is string {
   return typeof val === "string" && SHA256_HEX_RE.test(val);
+}
+
+export function isValidRpId(val: unknown): val is string {
+  if (typeof val !== "string" || !RP_ID_RE.test(val)) {
+    return false;
+  }
+  if (val.startsWith(".") || val.endsWith(".") || val.includes("..")) {
+    return false;
+  }
+  return true;
+}
+
+export function isValidOriginForRpId(
+  origin: unknown,
+  rpId: string,
+): origin is string {
+  if (
+    typeof origin !== "string" ||
+    origin.length === 0 ||
+    /\s/.test(origin) ||
+    !isValidRpId(rpId)
+  ) {
+    return false;
+  }
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (url.origin !== origin) {
+    return false;
+  }
+  const host = url.hostname.toLowerCase();
+  const rp = rpId.toLowerCase();
+  if (url.protocol === "https:") {
+    // secure origin
+  } else if (url.protocol === "http:") {
+    if (host !== "localhost" && host !== "127.0.0.1" && host !== "[::1]") {
+      return false;
+    }
+  } else {
+    return false;
+  }
+  if (host === rp) {
+    return true;
+  }
+  if (IPV4_RE.test(host) || host.startsWith("[")) {
+    return false;
+  }
+  return host.endsWith("." + rp);
 }
 
 function requireSha256Hex(
@@ -256,6 +312,102 @@ export function validateFileTree(
   return ok(out);
 }
 
+const ED25519_JWK_KEYS = new Set(["kty", "crv", "x"]);
+const ECDSA_P256_JWK_KEYS = new Set(["kty", "crv", "x", "y"]);
+
+export function validateSignerPublicKey(
+  algorithm: KeyAlgorithm,
+  val: unknown,
+  path: string,
+): Result<SignerPublicKey, BedstoneError> {
+  if (typeof val === "string") {
+    if (val.length === 0) {
+      return invalid("public_key must be a non-empty string or JWK object", path);
+    }
+    const pubKeyBytesRes = base64UrlToBytes(val);
+    if (!pubKeyBytesRes.ok) {
+      return invalid("Invalid base64url public_key", path);
+    }
+    if (algorithm === "ed25519") {
+      if (
+        pubKeyBytesRes.value.byteLength !== 32 &&
+        pubKeyBytesRes.value.byteLength !== 44
+      ) {
+        return invalid(
+          "Ed25519 public_key must be 32-byte raw, 44-byte SPKI, or JWK { kty: \"OKP\", crv: \"Ed25519\", x }",
+          path,
+        );
+      }
+      return ok(val);
+    }
+    const len = pubKeyBytesRes.value.byteLength;
+    const isRawP256 = len === 65 && pubKeyBytesRes.value[0] === 0x04;
+    const isSpkiP256 = len >= 80 && len <= 120 && pubKeyBytesRes.value[0] === 0x30;
+    if (!isRawP256 && !isSpkiP256) {
+      return invalid(
+        "ECDSA P-256 public_key must be JWK { kty: \"EC\", crv: \"P-256\", x, y }, 65-byte uncompressed raw (0x04...), or SPKI DER",
+        path,
+      );
+    }
+    return ok(val);
+  }
+
+  if (isPlainObject(val)) {
+    if (algorithm === "ed25519") {
+      const kc = checkAllowedKeys(val, ED25519_JWK_KEYS, path);
+      if (!kc.ok) return kc;
+      if (val["kty"] !== "OKP") {
+        return invalid('Ed25519 JWK kty must be "OKP"', `${path}.kty`);
+      }
+      if (val["crv"] !== "Ed25519") {
+        return invalid('Ed25519 JWK crv must be "Ed25519"', `${path}.crv`);
+      }
+      const xRes = requireNonEmptyString(val["x"], `${path}.x`);
+      if (!xRes.ok) return xRes;
+      const xBytes = base64UrlToBytes(xRes.value);
+      if (!xBytes.ok || xBytes.value.byteLength !== 32) {
+        return invalid("Ed25519 JWK x must decode to exactly 32 bytes", `${path}.x`);
+      }
+      const jwk: Ed25519PublicKeyJwk = {
+        kty: "OKP",
+        crv: "Ed25519",
+        x: xRes.value,
+      };
+      return ok(jwk);
+    }
+
+    const kc = checkAllowedKeys(val, ECDSA_P256_JWK_KEYS, path);
+    if (!kc.ok) return kc;
+    if (val["kty"] !== "EC") {
+      return invalid('ECDSA P-256 JWK kty must be "EC"', `${path}.kty`);
+    }
+    if (val["crv"] !== "P-256") {
+      return invalid('ECDSA P-256 JWK crv must be "P-256"', `${path}.crv`);
+    }
+    const xRes = requireNonEmptyString(val["x"], `${path}.x`);
+    if (!xRes.ok) return xRes;
+    const xBytes = base64UrlToBytes(xRes.value);
+    if (!xBytes.ok || xBytes.value.byteLength !== 32) {
+      return invalid("ECDSA P-256 JWK x must decode to exactly 32 bytes", `${path}.x`);
+    }
+    const yRes = requireNonEmptyString(val["y"], `${path}.y`);
+    if (!yRes.ok) return yRes;
+    const yBytes = base64UrlToBytes(yRes.value);
+    if (!yBytes.ok || yBytes.value.byteLength !== 32) {
+      return invalid("ECDSA P-256 JWK y must decode to exactly 32 bytes", `${path}.y`);
+    }
+    const jwk: EcdsaP256PublicKeyJwk = {
+      kty: "EC",
+      crv: "P-256",
+      x: xRes.value,
+      y: yRes.value,
+    };
+    return ok(jwk);
+  }
+
+  return invalid("public_key must be a base64url string or JWK object", path);
+}
+
 const SIGNER_KEYS = new Set([
   "id",
   "algorithm",
@@ -290,27 +442,12 @@ function validateSignerEntry(
   }
   const algorithm = val["algorithm"] as KeyAlgorithm;
 
-  const pubKeyStrRes = requireNonEmptyString(val["public_key"], `${path}.public_key`);
-  if (!pubKeyStrRes.ok) return pubKeyStrRes;
-  const pubKeyBytesRes = base64UrlToBytes(pubKeyStrRes.value);
-  if (!pubKeyBytesRes.ok) {
-    return invalid("Invalid base64url public_key", `${path}.public_key`);
-  }
-  if (algorithm === "ed25519") {
-    if (pubKeyBytesRes.value.byteLength !== 32 && pubKeyBytesRes.value.byteLength !== 44) {
-      return invalid("Ed25519 public_key must be 32-byte raw or 44-byte SPKI", `${path}.public_key`);
-    }
-  } else {
-    const len = pubKeyBytesRes.value.byteLength;
-    const isRawP256 = len === 65 && pubKeyBytesRes.value[0] === 0x04;
-    const isSpkiP256 = len >= 80 && len <= 120 && pubKeyBytesRes.value[0] === 0x30;
-    if (!isRawP256 && !isSpkiP256) {
-      return invalid(
-        "ECDSA P-256 public_key must be 65-byte uncompressed raw (0x04...) or SPKI DER",
-        `${path}.public_key`,
-      );
-    }
-  }
+  const pubKeyRes = validateSignerPublicKey(
+    algorithm,
+    val["public_key"],
+    `${path}.public_key`,
+  );
+  if (!pubKeyRes.ok) return pubKeyRes;
 
   let credentialId: string | undefined;
   if (val["credential_id"] !== undefined) {
@@ -358,7 +495,7 @@ function validateSignerEntry(
   return ok({
     id: idRes.value,
     algorithm,
-    public_key: pubKeyStrRes.value,
+    public_key: pubKeyRes.value,
     ...(credentialId !== undefined ? { credential_id: credentialId } : {}),
     roles: rolesRes.value,
     ...(notBefore !== undefined ? { notBefore } : {}),
@@ -687,9 +824,9 @@ function validateTicketFields(
 const INCEPTION_KEYS = new Set([
   "format",
   "kind",
-  "parents",
-  "created_at",
+  "signed_at",
   "rp_id",
+  "allowed_origins",
   "policy",
   "initial_tree",
   "tree_digest",
@@ -703,7 +840,8 @@ const POLICY_ARTIFACT_KEYS = new Set([
   "bedstone_id",
   "ref",
   "parents",
-  "created_at",
+  "policy_ref",
+  "signed_at",
   "policy",
   "reason",
   "signatures",
@@ -715,7 +853,8 @@ const COMMIT_KEYS = new Set([
   "bedstone_id",
   "ref",
   "parents",
-  "created_at",
+  "policy_ref",
+  "signed_at",
   "tree",
   "tree_digest",
   "message",
@@ -727,10 +866,11 @@ const STAGE_KEYS = new Set([
   "format",
   "kind",
   "bedstone_id",
+  "policy_ref",
   "stage_id",
   "base_commit",
   "parents",
-  "created_at",
+  "signed_at",
   "tree",
   "tree_digest",
   "summary",
@@ -745,7 +885,8 @@ const PROMOTE_KEYS = new Set([
   "bedstone_id",
   "ref",
   "parents",
-  "created_at",
+  "policy_ref",
+  "signed_at",
   "stage_digest",
   "tree",
   "tree_digest",
@@ -757,8 +898,9 @@ const TICKET_DELTA_KEYS = new Set([
   "format",
   "kind",
   "bedstone_id",
+  "policy_ref",
   "parents",
-  "created_at",
+  "signed_at",
   "ticket_id",
   "title",
   "status",
@@ -772,8 +914,9 @@ const NOTE_KEYS = new Set([
   "format",
   "kind",
   "bedstone_id",
+  "policy_ref",
   "parents",
-  "created_at",
+  "signed_at",
   "title",
   "body",
   "target_digests",
@@ -785,8 +928,9 @@ const ALERT_KEYS = new Set([
   "format",
   "kind",
   "bedstone_id",
+  "policy_ref",
   "parents",
-  "created_at",
+  "signed_at",
   "severity",
   "code",
   "message",
@@ -800,8 +944,9 @@ const APPROVAL_KEYS = new Set([
   "format",
   "kind",
   "bedstone_id",
+  "policy_ref",
   "parents",
-  "created_at",
+  "signed_at",
   "target_digest",
   "decision",
   "scope",
@@ -827,8 +972,8 @@ function validateManifestBody(
   }
   const kind = kindVal as ArtifactKind;
 
-  const createdAtRes = requireNonNegInt(val["created_at"], "$.created_at");
-  if (!createdAtRes.ok) return createdAtRes;
+  const signedAtRes = requireNonNegInt(val["signed_at"], "$.signed_at");
+  if (!signedAtRes.ok) return signedAtRes;
 
   let signatures: readonly ArtifactSignature[] | undefined;
   if (requireSignatures || val["signatures"] !== undefined) {
@@ -846,12 +991,51 @@ function validateManifestBody(
 
   switch (kind) {
     case "inception": {
+      if ("bedstone_id" in val) {
+        return invalid(
+          "inception manifest must omit bedstone_id (its own digest defines bedstone_id)",
+          "$.bedstone_id",
+        );
+      }
+      if ("parents" in val) {
+        return invalid(
+          "inception manifest must omit parents",
+          "$.parents",
+        );
+      }
       const kc = checkAllowedKeys(val, INCEPTION_KEYS, "$");
       if (!kc.ok) return kc;
-      const parentsRes = requireDigestArray(val["parents"], "$.parents", 0, 0);
-      if (!parentsRes.ok) return parentsRes;
       const rpIdRes = requireNonEmptyString(val["rp_id"], "$.rp_id");
       if (!rpIdRes.ok) return rpIdRes;
+      if (!isValidRpId(rpIdRes.value)) {
+        return invalid("rp_id must be a valid WebAuthn effective domain", "$.rp_id");
+      }
+      const rawOrigins = val["allowed_origins"];
+      if (!Array.isArray(rawOrigins) || rawOrigins.length === 0) {
+        return invalid(
+          "allowed_origins must be a non-empty array of valid origin strings",
+          "$.allowed_origins",
+        );
+      }
+      const seenOrigins = new Set<string>();
+      const allowedOrigins: string[] = [];
+      for (let i = 0; i < rawOrigins.length; i++) {
+        const originVal = rawOrigins[i];
+        if (!isValidOriginForRpId(originVal, rpIdRes.value)) {
+          return invalid(
+            `Invalid allowed origin "${String(originVal)}" for rp_id "${rpIdRes.value}"`,
+            `$.allowed_origins[${i}]`,
+          );
+        }
+        if (seenOrigins.has(originVal)) {
+          return invalid(
+            `Duplicate allowed origin "${originVal}"`,
+            `$.allowed_origins[${i}]`,
+          );
+        }
+        seenOrigins.add(originVal);
+        allowedOrigins.push(originVal);
+      }
       const policyRes = validatePolicy(val["policy"], "$.policy");
       if (!policyRes.ok) return policyRes;
 
@@ -878,9 +1062,9 @@ function validateManifestBody(
         unsigned: {
           format: FORMAT_VERSION,
           kind: "inception",
-          parents: [],
-          created_at: createdAtRes.value,
+          signed_at: signedAtRes.value,
           rp_id: rpIdRes.value,
+          allowed_origins: allowedOrigins,
           policy: policyRes.value,
           ...(initialTree !== undefined ? { initial_tree: initialTree } : {}),
           ...(treeDigest !== undefined ? { tree_digest: treeDigest } : {}),
@@ -899,6 +1083,12 @@ function validateManifestBody(
       if (!refRes.ok) return refRes;
       const parentsRes = requireDigestArray(val["parents"], "$.parents", 1);
       if (!parentsRes.ok) return parentsRes;
+      let policyRef: string | undefined;
+      if (val["policy_ref"] !== undefined) {
+        const prRes = requireSha256Hex(val["policy_ref"], "$.policy_ref");
+        if (!prRes.ok) return prRes;
+        policyRef = prRes.value;
+      }
       const policyRes = validatePolicy(val["policy"], "$.policy");
       if (!policyRes.ok) return policyRes;
       let reason: string | undefined;
@@ -914,7 +1104,8 @@ function validateManifestBody(
           bedstone_id: bedstoneId.value,
           ref: refRes.value,
           parents: parentsRes.value,
-          created_at: createdAtRes.value,
+          ...(policyRef !== undefined ? { policy_ref: policyRef } : {}),
+          signed_at: signedAtRes.value,
           policy: policyRes.value,
           ...(reason !== undefined ? { reason } : {}),
         },
@@ -931,6 +1122,12 @@ function validateManifestBody(
       if (!refRes.ok) return refRes;
       const parentsRes = requireDigestArray(val["parents"], "$.parents", 1);
       if (!parentsRes.ok) return parentsRes;
+      let policyRef: string | undefined;
+      if (val["policy_ref"] !== undefined) {
+        const prRes = requireSha256Hex(val["policy_ref"], "$.policy_ref");
+        if (!prRes.ok) return prRes;
+        policyRef = prRes.value;
+      }
       const treeRes = validateFileTree(val["tree"], "$.tree");
       if (!treeRes.ok) return treeRes;
       const tdRes = requireSha256Hex(val["tree_digest"], "$.tree_digest");
@@ -950,7 +1147,8 @@ function validateManifestBody(
           bedstone_id: bedstoneId.value,
           ref: refRes.value,
           parents: parentsRes.value,
-          created_at: createdAtRes.value,
+          ...(policyRef !== undefined ? { policy_ref: policyRef } : {}),
+          signed_at: signedAtRes.value,
           tree: treeRes.value,
           tree_digest: tdRes.value,
           message: msgRes.value,
@@ -965,6 +1163,8 @@ function validateManifestBody(
       if (!kc.ok) return kc;
       const bedstoneId = requireBedstoneId(val["bedstone_id"], "$.bedstone_id");
       if (!bedstoneId.ok) return bedstoneId;
+      const policyRefRes = requireSha256Hex(val["policy_ref"], "$.policy_ref");
+      if (!policyRefRes.ok) return policyRefRes;
       const stageIdRes = requireNonEmptyString(val["stage_id"], "$.stage_id");
       if (!stageIdRes.ok) return stageIdRes;
       const baseCommitRes = requireSha256Hex(val["base_commit"], "$.base_commit");
@@ -994,10 +1194,11 @@ function validateManifestBody(
           format: FORMAT_VERSION,
           kind: "stage",
           bedstone_id: bedstoneId.value,
+          policy_ref: policyRefRes.value,
           stage_id: stageIdRes.value,
           base_commit: baseCommitRes.value,
           parents: parentsRes.value,
-          created_at: createdAtRes.value,
+          signed_at: signedAtRes.value,
           tree: treeRes.value,
           tree_digest: tdRes.value,
           summary: summaryRes.value,
@@ -1017,6 +1218,12 @@ function validateManifestBody(
       if (!refRes.ok) return refRes;
       const parentsRes = requireDigestArray(val["parents"], "$.parents", 1);
       if (!parentsRes.ok) return parentsRes;
+      let policyRef: string | undefined;
+      if (val["policy_ref"] !== undefined) {
+        const prRes = requireSha256Hex(val["policy_ref"], "$.policy_ref");
+        if (!prRes.ok) return prRes;
+        policyRef = prRes.value;
+      }
       const stageDigestRes = requireSha256Hex(val["stage_digest"], "$.stage_digest");
       if (!stageDigestRes.ok) return stageDigestRes;
       let tree: FileTree | undefined;
@@ -1040,7 +1247,8 @@ function validateManifestBody(
           bedstone_id: bedstoneId.value,
           ref: refRes.value,
           parents: parentsRes.value,
-          created_at: createdAtRes.value,
+          ...(policyRef !== undefined ? { policy_ref: policyRef } : {}),
+          signed_at: signedAtRes.value,
           stage_digest: stageDigestRes.value,
           ...(tree !== undefined ? { tree } : {}),
           tree_digest: tdRes.value,
@@ -1055,6 +1263,8 @@ function validateManifestBody(
       if (!kc.ok) return kc;
       const bedstoneId = requireBedstoneId(val["bedstone_id"], "$.bedstone_id");
       if (!bedstoneId.ok) return bedstoneId;
+      const policyRefRes = requireSha256Hex(val["policy_ref"], "$.policy_ref");
+      if (!policyRefRes.ok) return policyRefRes;
       const parentsRes = requireDigestArray(val["parents"], "$.parents", 1);
       if (!parentsRes.ok) return parentsRes;
       const ticketIdRes = requireNonEmptyString(val["ticket_id"], "$.ticket_id");
@@ -1109,8 +1319,9 @@ function validateManifestBody(
           format: FORMAT_VERSION,
           kind: "ticket_delta",
           bedstone_id: bedstoneId.value,
+          policy_ref: policyRefRes.value,
           parents: parentsRes.value,
-          created_at: createdAtRes.value,
+          signed_at: signedAtRes.value,
           ticket_id: ticketIdRes.value,
           ...(title !== undefined ? { title } : {}),
           ...(status !== undefined ? { status } : {}),
@@ -1127,6 +1338,8 @@ function validateManifestBody(
       if (!kc.ok) return kc;
       const bedstoneId = requireBedstoneId(val["bedstone_id"], "$.bedstone_id");
       if (!bedstoneId.ok) return bedstoneId;
+      const policyRefRes = requireSha256Hex(val["policy_ref"], "$.policy_ref");
+      if (!policyRefRes.ok) return policyRefRes;
       const parentsRes = requireDigestArray(val["parents"], "$.parents", 1);
       if (!parentsRes.ok) return parentsRes;
       let title: string | undefined;
@@ -1161,8 +1374,9 @@ function validateManifestBody(
           format: FORMAT_VERSION,
           kind: "note",
           bedstone_id: bedstoneId.value,
+          policy_ref: policyRefRes.value,
           parents: parentsRes.value,
-          created_at: createdAtRes.value,
+          signed_at: signedAtRes.value,
           ...(title !== undefined ? { title } : {}),
           body: bodyRes.value,
           ...(targetDigests !== undefined ? { target_digests: targetDigests } : {}),
@@ -1177,6 +1391,8 @@ function validateManifestBody(
       if (!kc.ok) return kc;
       const bedstoneId = requireBedstoneId(val["bedstone_id"], "$.bedstone_id");
       if (!bedstoneId.ok) return bedstoneId;
+      const policyRefRes = requireSha256Hex(val["policy_ref"], "$.policy_ref");
+      if (!policyRefRes.ok) return policyRefRes;
       const parentsRes = requireDigestArray(val["parents"], "$.parents", 1);
       if (!parentsRes.ok) return parentsRes;
       if (typeof val["severity"] !== "string" || !ALERT_SEVERITY_SET.has(val["severity"])) {
@@ -1205,8 +1421,9 @@ function validateManifestBody(
           format: FORMAT_VERSION,
           kind: "alert",
           bedstone_id: bedstoneId.value,
+          policy_ref: policyRefRes.value,
           parents: parentsRes.value,
-          created_at: createdAtRes.value,
+          signed_at: signedAtRes.value,
           severity: val["severity"] as AlertSeverity,
           code: codeRes.value,
           message: msgRes.value,
@@ -1223,6 +1440,8 @@ function validateManifestBody(
       if (!kc.ok) return kc;
       const bedstoneId = requireBedstoneId(val["bedstone_id"], "$.bedstone_id");
       if (!bedstoneId.ok) return bedstoneId;
+      const policyRefRes = requireSha256Hex(val["policy_ref"], "$.policy_ref");
+      if (!policyRefRes.ok) return policyRefRes;
       const parentsRes = requireDigestArray(val["parents"], "$.parents", 1);
       if (!parentsRes.ok) return parentsRes;
       const targetRes = requireSha256Hex(val["target_digest"], "$.target_digest");
@@ -1250,8 +1469,9 @@ function validateManifestBody(
           format: FORMAT_VERSION,
           kind: "approval",
           bedstone_id: bedstoneId.value,
+          policy_ref: policyRefRes.value,
           parents: parentsRes.value,
-          created_at: createdAtRes.value,
+          signed_at: signedAtRes.value,
           target_digest: targetRes.value,
           decision: val["decision"] as ApprovalDecision,
           ...(scope !== undefined ? { scope } : {}),

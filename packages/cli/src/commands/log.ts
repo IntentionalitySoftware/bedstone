@@ -92,7 +92,7 @@ export async function runLogCommand(
         if (refAncestors.has(cur)) continue;
         refAncestors.add(cur);
         const item = state.artifactByDigest[cur];
-        if (item) {
+        if (item && item.artifact.kind !== "inception") {
           for (const p of item.artifact.parents) {
             stack.push(p);
           }
@@ -128,8 +128,11 @@ export async function runLogCommand(
       seq: e.seq,
       digest: e.digest,
       kind: a.kind,
-      createdAt: a.created_at,
-      parents: [...a.parents],
+      signedAt: a.signed_at,
+      parents: a.kind === "inception" ? [] : [...a.parents],
+      ...("policy_ref" in a && a.policy_ref !== undefined
+        ? { policyRef: a.policy_ref }
+        : {}),
       ...(ref !== undefined ? { ref } : {}),
       ...(a.kind === "stage" ? { stageId: a.stage_id, baseCommit: a.base_commit } : {}),
       ...(a.kind === "promote" ? { stageDigest: a.stage_digest } : {}),

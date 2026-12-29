@@ -9,6 +9,7 @@ import {
   type AlertManifestUnsigned,
   type InceptionManifestUnsigned,
   type NoteManifestUnsigned,
+  type PolicyManifestUnsigned,
   type PromoteManifestUnsigned,
   type StageManifestUnsigned,
 } from "@bedstone/core";
@@ -124,15 +125,15 @@ describe("Capability Tokens, Live V4 Clock, R2 Tamper, FTS5, and HTTP Worker Rou
     const incU: InceptionManifestUnsigned = {
       format: 1,
       kind: "inception",
-      parents: [],
-      created_at: t0,
+      signed_at: t0,
       rp_id: "bedstone.dev",
+      allowed_origins: ["https://bedstone.dev"],
       policy: {
         signers: {
           founder: {
             id: "founder",
             algorithm: "webauthn-es256",
-            public_key: founder.publicKeyRawBase64Url,
+            public_key: founder.publicKeyJwk,
             roles: ["promoter", "steward"],
           },
           "stage-agent": {
@@ -195,7 +196,8 @@ describe("Capability Tokens, Live V4 Clock, R2 Tamper, FTS5, and HTTP Worker Rou
       stage_id: "s-1",
       base_commit: incDigest.value,
       parents: [incDigest.value],
-      created_at: t0 + 100,
+      policy_ref: incDigest.value,
+      signed_at: t0 + 100,
       tree: nextTree.tree,
       tree_digest: nextTree.treeDigest,
       summary: "Update root",
@@ -232,7 +234,7 @@ describe("Capability Tokens, Live V4 Clock, R2 Tamper, FTS5, and HTTP Worker Rou
       bedstone_id: bedstoneId,
       ref: "main",
       parents: [incDigest.value],
-      created_at: t0 + 200,
+      signed_at: t0 + 200,
       stage_digest: stageRes.value.digest,
       tree_digest: nextTree.treeDigest,
     };
@@ -250,7 +252,7 @@ describe("Capability Tokens, Live V4 Clock, R2 Tamper, FTS5, and HTTP Worker Rou
     }
 
     // LIVE HOST CLOCK V4 WINDOW CHECK:
-    // Even if rogue agent backdates artifact.created_at inside [notBefore, notAfter],
+    // Even if rogue agent backdates artifact.signed_at inside [notBefore, notAfter],
     // live ingestion checks host clock (t0 + 20_000 > notAfter t0 + 10_000) and rejects with KeyExpired!
     const backdatedStageU: StageManifestUnsigned = {
       format: 1,
@@ -259,7 +261,8 @@ describe("Capability Tokens, Live V4 Clock, R2 Tamper, FTS5, and HTTP Worker Rou
       stage_id: "s-backdated",
       base_commit: incDigest.value,
       parents: [incDigest.value],
-      created_at: t0 + 500, // backdated within [t0, t0+10_000]
+      policy_ref: incDigest.value,
+      signed_at: t0 + 500, // backdated within [t0, t0+10_000]
       tree: nextTree.tree,
       tree_digest: nextTree.treeDigest,
       summary: "Backdated after key expiry",
@@ -292,9 +295,9 @@ describe("Capability Tokens, Live V4 Clock, R2 Tamper, FTS5, and HTTP Worker Rou
     const incU: InceptionManifestUnsigned = {
       format: 1,
       kind: "inception",
-      parents: [],
-      created_at: t0,
+      signed_at: t0,
       rp_id: "bedstone.dev",
+      allowed_origins: ["https://bedstone.dev"],
       policy: {
         signers: {
           founder: {
@@ -375,9 +378,9 @@ describe("Capability Tokens, Live V4 Clock, R2 Tamper, FTS5, and HTTP Worker Rou
     const incU: InceptionManifestUnsigned = {
       format: 1,
       kind: "inception",
-      parents: [],
-      created_at: t0,
+      signed_at: t0,
       rp_id: "bedstone.dev",
+      allowed_origins: ["https://bedstone.dev"],
       policy: {
         signers: {
           founder: {
@@ -443,7 +446,8 @@ describe("Capability Tokens, Live V4 Clock, R2 Tamper, FTS5, and HTTP Worker Rou
       kind: "note",
       bedstone_id: bedstoneId,
       parents: [incDigest.value],
-      created_at: t0 + 10,
+      policy_ref: incDigest.value,
+      signed_at: t0 + 10,
       title: "Quorum rationale",
       body: "Fossil-inspired immutable artifacts enable zero-trust offline audits.",
       tags: ["fossil", "audit"],
@@ -472,7 +476,8 @@ describe("Capability Tokens, Live V4 Clock, R2 Tamper, FTS5, and HTTP Worker Rou
       kind: "alert",
       bedstone_id: bedstoneId,
       parents: [incDigest.value],
-      created_at: t0 + 20,
+      policy_ref: incDigest.value,
+      signed_at: t0 + 20,
       severity: "high",
       code: "KEY_ROTATION_DUE",
       message: "Rotate ephemeral observer Ed25519 signing key before window expiry.",
@@ -546,5 +551,190 @@ describe("Capability Tokens, Live V4 Clock, R2 Tamper, FTS5, and HTTP Worker Rou
     );
     expect(unauth.status).toBe(403);
     expect(((await unauth.json()) as { ok: boolean }).ok).toBe(false);
+  });
+
+  it("enforces live policy_ref === currentActivePolicyHead (V1/V3) and allowed_origins WebAuthn binding (V5) on BedstoneDO", async () => {
+    const founder = await generateP256KeyPair();
+    const agent = await generateEd25519KeyPair();
+    const t0 = Date.now();
+
+    const base = await makeTreeWithBlobs({ "canon/v1.md": "v1" });
+    const incU: InceptionManifestUnsigned = {
+      format: 1,
+      kind: "inception",
+      signed_at: t0,
+      rp_id: "bedstone.dev",
+      allowed_origins: ["https://app.bedstone.dev"],
+      policy: {
+        signers: {
+          founder: {
+            id: "founder",
+            algorithm: "webauthn-es256",
+            public_key: founder.publicKeyJwk,
+            roles: ["promoter", "steward", "contributor"],
+          },
+          agent: {
+            id: "agent",
+            algorithm: "ed25519",
+            public_key: agent.publicKeyJwk,
+            roles: ["stage", "contributor"],
+          },
+        },
+        promotionQuorum: { k: 1 },
+      },
+      initial_tree: base.tree,
+      tree_digest: base.treeDigest,
+    };
+
+    // Disallowed WebAuthn origin on inception must fail with BindingMismatch
+    const badOriginInc = {
+      ...incU,
+      signatures: [
+        await signArtifactWebAuthn(founder.privateKey, incU, {
+          rpId: "bedstone.dev",
+          origin: "https://evil.bedstone.dev",
+          signerId: "founder",
+        }),
+      ],
+    };
+    const badIncDigest = await digestManifest(
+      badOriginInc as unknown as Record<string, unknown>,
+    );
+    if (!badIncDigest.ok) throw new Error(badIncDigest.error.message);
+    const badRepoId = formatBedstoneId(badIncDigest.value);
+    const badStub = env.BEDSTONE_DO.get(env.BEDSTONE_DO.idFromName("bad-origin-repo"));
+    const badToken = await mintTestToken(badRepoId, ["read", "promote"], { nowMs: t0 });
+    const badOriginRes = await badStub.inception({
+      artifact: badOriginInc,
+      blobs: base.blobs,
+      token: badToken,
+      nowMs: t0,
+    });
+    expect(badOriginRes.ok).toBe(false);
+    if (!badOriginRes.ok) {
+      expect(badOriginRes.error.code).toBe("BindingMismatch");
+    }
+
+    // Valid allowed origin succeeds
+    const inc = {
+      ...incU,
+      signatures: [
+        await signArtifactWebAuthn(founder.privateKey, incU, {
+          rpId: "bedstone.dev",
+          origin: "https://app.bedstone.dev",
+          signerId: "founder",
+        }),
+      ],
+    };
+    const incDigestRes = await digestManifest(inc as unknown as Record<string, unknown>);
+    if (!incDigestRes.ok) throw new Error(incDigestRes.error.message);
+    const incDigest = incDigestRes.value;
+    const bedstoneId = formatBedstoneId(incDigest);
+
+    const stub = env.BEDSTONE_DO.get(env.BEDSTONE_DO.idFromName("live-policy-ref-repo"));
+    const token = await mintTestToken(bedstoneId, ["read", "stage", "append", "promote"], {
+      nowMs: t0,
+      ttlMs: 60_000,
+    });
+    expect((await stub.inception({ artifact: inc, blobs: base.blobs, token, nowMs: t0 })).ok).toBe(true);
+
+    // Rotate active policy on main
+    const policy2U: PolicyManifestUnsigned = {
+      format: 1,
+      kind: "policy",
+      bedstone_id: bedstoneId,
+      ref: "main",
+      parents: [incDigest],
+      signed_at: t0 + 100,
+      reason: "Rotate active policy head",
+      policy: {
+        signers: {
+          founder: {
+            id: "founder",
+            algorithm: "webauthn-es256",
+            public_key: founder.publicKeyJwk,
+            roles: ["promoter", "steward", "contributor"],
+          },
+          agent: {
+            id: "agent",
+            algorithm: "ed25519",
+            public_key: agent.publicKeyJwk,
+            roles: ["stage", "contributor"],
+          },
+        },
+        promotionQuorum: { k: 1 },
+      },
+    };
+    const policy2Res = await stub.submitArtifact({
+      artifact: {
+        ...policy2U,
+        signatures: [
+          await signArtifactWebAuthn(founder.privateKey, policy2U, {
+            rpId: "bedstone.dev",
+            origin: "https://app.bedstone.dev",
+            signerId: "founder",
+            signCount: 2,
+          }),
+        ],
+      },
+      token,
+      nowMs: t0 + 100,
+    });
+    expect(policy2Res.ok).toBe(true);
+    if (!policy2Res.ok) return;
+    const activePolicyDigest = policy2Res.value.digest;
+
+    // Live ingestion MUST REJECT a non-branch note anchored to the superseded policy_ref (incDigest)!
+    const staleNoteU: NoteManifestUnsigned = {
+      format: 1,
+      kind: "note",
+      bedstone_id: bedstoneId,
+      parents: [incDigest],
+      policy_ref: incDigest,
+      signed_at: t0 + 200,
+      title: "Stale policy_ref note",
+      body: "Must be rejected under live ingestion because policy_ref !== activePolicyDigest",
+    };
+    const staleNoteRes = await stub.submitArtifact({
+      artifact: {
+        ...staleNoteU,
+        signatures: [await mustSignEd25519(agent, "agent", staleNoteU)],
+      },
+      token,
+      nowMs: t0 + 200,
+    });
+    expect(staleNoteRes.ok).toBe(false);
+    if (!staleNoteRes.ok) {
+      expect(staleNoteRes.error.code).toBe("BindingMismatch");
+    }
+
+    // Live ingestion ACCEPTS the same note anchored to currentActivePolicyHead (activePolicyDigest)
+    const freshNoteU: NoteManifestUnsigned = {
+      format: 1,
+      kind: "note",
+      bedstone_id: bedstoneId,
+      parents: [incDigest],
+      policy_ref: activePolicyDigest,
+      signed_at: t0 + 210,
+      title: "Current policy_ref note",
+      body: "Anchored to active policy head",
+    };
+    const freshNoteRes = await stub.submitArtifact({
+      artifact: {
+        ...freshNoteU,
+        signatures: [await mustSignEd25519(agent, "agent", freshNoteU)],
+      },
+      token,
+      nowMs: t0 + 210,
+    });
+    expect(freshNoteRes.ok).toBe(true);
+
+    // verifyAndRebuild() (offline replay mode) passes cleanly
+    const rebuildRes = await stub.verifyAndRebuild({ token, nowMs: t0 + 220 });
+    expect(rebuildRes.ok).toBe(true);
+    if (rebuildRes.ok) {
+      expect(rebuildRes.value.state.activePolicyDigest).toBe(activePolicyDigest);
+      expect(rebuildRes.value.state.allowedOrigins).toEqual(["https://app.bedstone.dev"]);
+    }
   });
 });

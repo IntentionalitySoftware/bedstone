@@ -33,9 +33,9 @@ async function buildSampleBundleRepo() {
   const inceptionUnsigned: InceptionManifestUnsigned = {
     format: 1,
     kind: "inception",
-    parents: [],
-    created_at: T0,
+    signed_at: T0,
     rp_id: "bedstone.dev",
+    allowed_origins: ["https://bedstone.dev"],
     policy: {
       signers: {
         founder: {
@@ -68,10 +68,11 @@ async function buildSampleBundleRepo() {
     format: 1,
     kind: "stage",
     bedstone_id: r0.value.bedstoneId,
+    policy_ref: r0.value.activePolicyDigest,
     stage_id: "s1",
     base_commit: r0.value.inceptionDigest,
     parents: [r0.value.inceptionDigest],
-    created_at: T0 + 1000,
+    signed_at: T0 + 1000,
     tree: t1.tree,
     tree_digest: t1.treeDigest,
     summary: "update alpha",

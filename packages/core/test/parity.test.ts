@@ -50,9 +50,9 @@ describe("Deterministic Parity Fixture (Node 24)", () => {
     const inceptionUnsigned: InceptionManifestUnsigned = {
       format: 1,
       kind: "inception",
-      parents: [],
-      created_at: 1767000000000,
+      signed_at: 1767000000000,
       rp_id: "bedstone.dev",
+      allowed_origins: ["https://bedstone.dev"],
       policy: {
         signers: {
           founder: {

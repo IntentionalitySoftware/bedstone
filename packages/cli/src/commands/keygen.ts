@@ -61,6 +61,7 @@ export async function runKeygenCommand(
     keyId: created.value.key.id,
     algorithm: "ed25519",
     publicKey: created.value.key.publicKeyBase64Url,
+    publicKeyJwk: created.value.key.publicKeyJwk,
     keyPath: saved.value,
   };
 

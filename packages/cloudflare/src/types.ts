@@ -89,8 +89,12 @@ export interface SubmitArtifactRequest extends AuthContext {
   readonly rawJson?: string;
   /** Optional blobs keyed by sha256 to persist prior to SQLite commit. */
   readonly blobs?: Readonly<Record<string, Uint8Array>>;
-  /** Enforce signer [notBefore, notAfter] against live clock in addition to artifact.created_at. */
+  /** Enforce signer [notBefore, notAfter] against live host clock in addition to artifact.signed_at (default: true). */
   readonly enforceClockWindow?: boolean;
+  /** Enforce non-branch policy_ref === currentActivePolicyHead at live ingestion (default: true). */
+  readonly requireActivePolicyHead?: boolean;
+  /** Optional explicit expected policy_ref digest for live ingestion. */
+  readonly expectedPolicyRef?: string;
 }
 
 export interface SubmitArtifactResponse {
@@ -172,10 +176,12 @@ export interface SearchResponse {
 export interface RepoStateResponse {
   readonly bedstoneId: string;
   readonly rpId: string;
+  readonly allowedOrigins: readonly string[];
   readonly inceptionDigest: string;
   readonly refs: Readonly<Record<string, string>>;
   readonly trees: Readonly<Record<string, FileTree>>;
   readonly activePolicy: Policy;
+  readonly activePolicyDigest: string;
   readonly policyByRef: Readonly<Record<string, Policy>>;
   readonly stages: Readonly<Record<string, StageProjection>>;
   readonly tickets: Readonly<Record<string, TicketProjection>>;

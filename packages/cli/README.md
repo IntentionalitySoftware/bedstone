@@ -9,7 +9,7 @@ Offline-first Unix CLI for [Bedstone](https://bedstone.dev) cryptographic artifa
 
 ## Commands
 
-- `bedstone init [--rp-id <id>] [--key-id <id>] [--dir <path>] [--initial-dir <dir>] [--json]`
+- `bedstone init [--rp-id <id>] [--allowed-origin <origin>] [--key-id <id>] [--jwk] [--signed-at <ms>] [--dir <path>] [--initial-dir <dir>] [--json]`
 - `bedstone verify [bundle|-|dir] [--expected-id <bedstone:...>] [--json]`
 - `bedstone inspect [target] [--ref <ref>] [--json]`
 - `bedstone log [--kind <k,...>] [--ref <ref>] [--limit <n>] [--reverse] [--json]`
@@ -17,7 +17,7 @@ Offline-first Unix CLI for [Bedstone](https://bedstone.dev) cryptographic artifa
 - `bedstone tickets [list|show <id>|add|update] [--json]`
 - `bedstone notes [list|show <digest>|add] [--json]`
 - `bedstone alerts [list|show <digest>|add --resolves <digest>] [--json]`
-- `bedstone stage [--from <dir>|--file <path>|--remove <path>] [--base <ref|digest>] [--stage-id <id>] [--ttl-ms <ms>] [--key <key>] [--json]`
+- `bedstone stage [--from <dir>|--file <path>|--remove <path>] [--base <ref|digest>] [--policy-ref <digest>] [--stage-id <id>] [--ttl-ms <ms>] [--signed-at <ms>] [--key <key>] [--json]`
 - `bedstone promote <stage_digest> [--ref <ref>] [--key <key> ...] [--signature-file <path> ...] [--prepare-unsigned] [--json]`
 - `bedstone export [--out <path>|-] [--json]`
 - `bedstone keygen --key-id <id> [--out <path>] [--json]`

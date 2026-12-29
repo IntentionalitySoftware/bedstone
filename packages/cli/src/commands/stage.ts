@@ -39,9 +39,10 @@ export async function runStageCommand(
     "stage-id": { type: "string" },
     summary: { type: "string", short: "m" },
     "ttl-ms": { type: "string" },
+    "policy-ref": { type: "string" },
     key: { type: "string", multiple: true },
     "signature-file": { type: "string", multiple: true },
-    "created-at": { type: "string" },
+    "signed-at": { type: "string" },
   });
   if (!parsed.ok) return parsed;
 
@@ -51,9 +52,9 @@ export async function runStageCommand(
   const ttlMsRes = parseIntFlag(values["ttl-ms"], "ttl-ms", 1);
   if (!ttlMsRes.ok) return ttlMsRes;
 
-  const createdAtRes = parseIntFlag(values["created-at"], "created-at", 0);
-  if (!createdAtRes.ok) return createdAtRes;
-  const createdAt = createdAtRes.value ?? io.now();
+  const signedAtRes = parseIntFlag(values["signed-at"], "signed-at", 0);
+  if (!signedAtRes.ok) return signedAtRes;
+  const signedAt = signedAtRes.value ?? io.now();
 
   const repoRes = await loadRepoForWrite(globals, io);
   if (!repoRes.ok) return repoRes;
@@ -98,10 +99,20 @@ export async function runStageCommand(
   const treeDigestRes = await computeTreeDigest(proposedTree);
   if (!treeDigestRes.ok) return treeDigestRes;
 
+  let policyRef = state.activePolicyDigest;
+  if (typeof values["policy-ref"] === "string") {
+    const resolvedPolicy = resolveArtifactDigestPrefix(
+      state,
+      values["policy-ref"],
+    );
+    if (!resolvedPolicy.ok) return err(resolvedPolicy.error);
+    policyRef = resolvedPolicy.digest;
+  }
+
   const stageId =
     typeof values["stage-id"] === "string" && values["stage-id"].length > 0
       ? values["stage-id"]
-      : `stage-${createdAt}`;
+      : `stage-${signedAt}`;
   const summary =
     typeof values["summary"] === "string" && values["summary"].length > 0
       ? values["summary"]
@@ -113,10 +124,11 @@ export async function runStageCommand(
     format: FORMAT_VERSION,
     kind: "stage",
     bedstone_id: state.bedstoneId,
+    policy_ref: policyRef,
     stage_id: stageId,
     base_commit: baseCommit,
     parents: [baseCommit],
-    created_at: createdAt,
+    signed_at: signedAt,
     tree: proposedTree,
     tree_digest: treeDigestRes.value,
     summary,
@@ -141,6 +153,7 @@ export async function runStageCommand(
     stageDigest: committed.value.digest,
     stageId,
     baseCommit,
+    policyRef,
     treeDigest: treeDigestRes.value,
     ...(ttlMsRes.value !== undefined ? { ttlMs: ttlMsRes.value } : {}),
     ...(targetRef !== undefined ? { targetRef } : {}),

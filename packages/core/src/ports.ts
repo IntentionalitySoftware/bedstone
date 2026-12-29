@@ -1,4 +1,8 @@
-import type { ArtifactKind } from "./types.js";
+import type {
+  ArtifactKind,
+  EcdsaP256PublicKeyJwk,
+  Ed25519PublicKeyJwk,
+} from "./types.js";
 
 export interface ClockPort {
   now(): number;
@@ -23,8 +27,12 @@ export interface CryptoPort {
     signatureP1363: Uint8Array,
     data: Uint8Array,
   ): Promise<boolean>;
-  importEd25519PublicKey(rawBytes: Uint8Array): Promise<CryptoKey>;
-  importEcdsaP256PublicKey(keyBytes: Uint8Array): Promise<CryptoKey>;
+  importEd25519PublicKey(
+    key: Uint8Array | Ed25519PublicKeyJwk,
+  ): Promise<CryptoKey>;
+  importEcdsaP256PublicKey(
+    key: Uint8Array | EcdsaP256PublicKeyJwk,
+  ): Promise<CryptoKey>;
 }
 
 export interface BedstoneEvent {
@@ -140,26 +148,48 @@ export function createWebCryptoPort(): CryptoPort {
         toArrayBuffer(data),
       );
     },
-    async importEd25519PublicKey(rawBytes: Uint8Array): Promise<CryptoKey> {
-      if (rawBytes.byteLength === 32) {
-        return subtle.importKey("raw", toArrayBuffer(rawBytes), "Ed25519", true, [
+    async importEd25519PublicKey(
+      key: Uint8Array | Ed25519PublicKeyJwk,
+    ): Promise<CryptoKey> {
+      if (key instanceof Uint8Array) {
+        if (key.byteLength === 32) {
+          return subtle.importKey("raw", toArrayBuffer(key), "Ed25519", true, [
+            "verify",
+          ]);
+        }
+        return subtle.importKey("spki", toArrayBuffer(key), "Ed25519", true, [
           "verify",
         ]);
       }
-      return subtle.importKey("spki", toArrayBuffer(rawBytes), "Ed25519", true, [
-        "verify",
-      ]);
+      return subtle.importKey(
+        "jwk",
+        { kty: key.kty, crv: key.crv, x: key.x },
+        "Ed25519",
+        true,
+        ["verify"],
+      );
     },
-    async importEcdsaP256PublicKey(keyBytes: Uint8Array): Promise<CryptoKey> {
+    async importEcdsaP256PublicKey(
+      key: Uint8Array | EcdsaP256PublicKeyJwk,
+    ): Promise<CryptoKey> {
       const algo = { name: "ECDSA", namedCurve: "P-256" } as const;
-      if (keyBytes.byteLength === 65 && keyBytes[0] === 0x04) {
-        return subtle.importKey("raw", toArrayBuffer(keyBytes), algo, true, [
+      if (key instanceof Uint8Array) {
+        if (key.byteLength === 65 && key[0] === 0x04) {
+          return subtle.importKey("raw", toArrayBuffer(key), algo, true, [
+            "verify",
+          ]);
+        }
+        return subtle.importKey("spki", toArrayBuffer(key), algo, true, [
           "verify",
         ]);
       }
-      return subtle.importKey("spki", toArrayBuffer(keyBytes), algo, true, [
-        "verify",
-      ]);
+      return subtle.importKey(
+        "jwk",
+        { kty: key.kty, crv: key.crv, x: key.x, y: key.y },
+        algo,
+        true,
+        ["verify"],
+      );
     },
   };
 }

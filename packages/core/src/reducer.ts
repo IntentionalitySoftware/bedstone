@@ -18,11 +18,15 @@ import {
 interface MutableProjection {
   bedstoneId: string;
   rpId: string;
+  allowedOrigins: readonly string[];
   refs: Record<string, string>;
   trees: Record<string, FileTree>;
   activePolicy: Policy;
+  activePolicyDigest: string;
   policyByRef: Record<string, Policy>;
+  policyDigestByRef: Record<string, string>;
   policyAtArtifact: Record<string, Policy>;
+  policyDigestAtArtifact: Record<string, string>;
   treeAtArtifact: Record<string, FileTree>;
   stages: Record<string, StageProjection>;
   tickets: Record<string, TicketProjection>;
@@ -35,11 +39,15 @@ function freezeProjection(state: MutableProjection): RepoProjection {
   return {
     bedstoneId: state.bedstoneId,
     rpId: state.rpId,
+    allowedOrigins: [...state.allowedOrigins],
     refs: { ...state.refs },
     trees: { ...state.trees },
     activePolicy: state.activePolicy,
+    activePolicyDigest: state.activePolicyDigest,
     policyByRef: { ...state.policyByRef },
+    policyDigestByRef: { ...state.policyDigestByRef },
     policyAtArtifact: { ...state.policyAtArtifact },
+    policyDigestAtArtifact: { ...state.policyDigestAtArtifact },
     stages: { ...state.stages },
     tickets: { ...state.tickets },
     notes: [...state.notes],
@@ -69,9 +77,12 @@ function applyEntryMutable(
       state.trees[artifact.ref] = parentTree;
       state.treeAtArtifact[digest] = parentTree;
       state.policyAtArtifact[digest] = artifact.policy;
+      state.policyDigestAtArtifact[digest] = digest;
       state.policyByRef[artifact.ref] = artifact.policy;
+      state.policyDigestByRef[artifact.ref] = digest;
       if (artifact.ref === "main" || artifact.ref === "policy") {
         state.activePolicy = artifact.policy;
+        state.activePolicyDigest = digest;
       }
       return ok(undefined);
     }
@@ -79,7 +90,8 @@ function applyEntryMutable(
     case "commit": {
       const parentDigest = artifact.parents[0]!;
       const parentPolicy = state.policyAtArtifact[parentDigest];
-      if (!parentPolicy) {
+      const parentPolicyDigest = state.policyDigestAtArtifact[parentDigest];
+      if (!parentPolicy || !parentPolicyDigest) {
         return err({
           code: "CorruptProjection",
           message: `Missing parent policy for commit parent "${parentDigest}"`,
@@ -90,31 +102,34 @@ function applyEntryMutable(
       state.trees[artifact.ref] = artifact.tree;
       state.treeAtArtifact[digest] = artifact.tree;
       state.policyAtArtifact[digest] = parentPolicy;
+      state.policyDigestAtArtifact[digest] = parentPolicyDigest;
       state.policyByRef[artifact.ref] = parentPolicy;
+      state.policyDigestByRef[artifact.ref] = parentPolicyDigest;
       return ok(undefined);
     }
 
     case "stage": {
-      const parentDigest = artifact.parents[0]!;
-      const parentPolicy = state.policyAtArtifact[parentDigest];
-      if (!parentPolicy) {
+      const pinnedPolicy = state.policyAtArtifact[artifact.policy_ref];
+      if (!pinnedPolicy) {
         return err({
           code: "CorruptProjection",
-          message: `Missing parent policy for stage parent "${parentDigest}"`,
+          message: `Missing pinned policy for stage policy_ref "${artifact.policy_ref}"`,
           field: "policyAtArtifact",
         });
       }
-      state.policyAtArtifact[digest] = parentPolicy;
+      state.policyAtArtifact[digest] = pinnedPolicy;
+      state.policyDigestAtArtifact[digest] = artifact.policy_ref;
       state.treeAtArtifact[digest] = artifact.tree;
       state.stages[digest] = {
         digest,
         stageId: artifact.stage_id,
         baseCommit: artifact.base_commit,
+        policyRef: artifact.policy_ref,
         tree: artifact.tree,
         treeDigest: artifact.tree_digest,
         summary: artifact.summary,
         authorIds: [...verifiedSigners],
-        createdAt: artifact.created_at,
+        signedAt: artifact.signed_at,
         ...(artifact.ttl_ms !== undefined ? { ttlMs: artifact.ttl_ms } : {}),
         ...(artifact.target_ref !== undefined ? { targetRef: artifact.target_ref } : {}),
         status: "open",
@@ -125,7 +140,8 @@ function applyEntryMutable(
     case "promote": {
       const parentDigest = artifact.parents[0]!;
       const parentPolicy = state.policyAtArtifact[parentDigest];
-      if (!parentPolicy) {
+      const parentPolicyDigest = state.policyDigestAtArtifact[parentDigest];
+      if (!parentPolicy || !parentPolicyDigest) {
         return err({
           code: "CorruptProjection",
           message: `Missing parent policy for promote parent "${parentDigest}"`,
@@ -145,7 +161,9 @@ function applyEntryMutable(
       state.trees[artifact.ref] = resultingTree;
       state.treeAtArtifact[digest] = resultingTree;
       state.policyAtArtifact[digest] = parentPolicy;
+      state.policyDigestAtArtifact[digest] = parentPolicyDigest;
       state.policyByRef[artifact.ref] = parentPolicy;
+      state.policyDigestByRef[artifact.ref] = parentPolicyDigest;
 
       state.stages[artifact.stage_digest] = {
         ...promotedStage,
@@ -169,16 +187,16 @@ function applyEntryMutable(
     }
 
     case "ticket_delta": {
-      const parentDigest = artifact.parents[0]!;
-      const parentPolicy = state.policyAtArtifact[parentDigest];
-      if (!parentPolicy) {
+      const pinnedPolicy = state.policyAtArtifact[artifact.policy_ref];
+      if (!pinnedPolicy) {
         return err({
           code: "CorruptProjection",
-          message: `Missing parent policy for ticket_delta parent "${parentDigest}"`,
+          message: `Missing pinned policy for ticket_delta policy_ref "${artifact.policy_ref}"`,
           field: "policyAtArtifact",
         });
       }
-      state.policyAtArtifact[digest] = parentPolicy;
+      state.policyAtArtifact[digest] = pinnedPolicy;
+      state.policyDigestAtArtifact[digest] = artifact.policy_ref;
       const existing = state.tickets[artifact.ticket_id];
       const mergedFields: Record<string, TicketFieldValue> = existing
         ? { ...existing.fields }
@@ -200,7 +218,7 @@ function applyEntryMutable(
           digest,
           authorIds: [...verifiedSigners],
           body: artifact.comment,
-          createdAt: artifact.created_at,
+          signedAt: artifact.signed_at,
         });
       }
       state.tickets[artifact.ticket_id] = {
@@ -211,48 +229,50 @@ function applyEntryMutable(
         linkedDigests: Array.from(linkedSet),
         comments,
         deltas: [...(existing?.deltas ?? []), digest],
-        createdAt: existing?.createdAt ?? artifact.created_at,
-        updatedAt: artifact.created_at,
+        createdAt: existing?.createdAt ?? artifact.signed_at,
+        updatedAt: artifact.signed_at,
       };
       return ok(undefined);
     }
 
     case "note": {
-      const parentDigest = artifact.parents[0]!;
-      const parentPolicy = state.policyAtArtifact[parentDigest];
-      if (!parentPolicy) {
+      const pinnedPolicy = state.policyAtArtifact[artifact.policy_ref];
+      if (!pinnedPolicy) {
         return err({
           code: "CorruptProjection",
-          message: `Missing parent policy for note parent "${parentDigest}"`,
+          message: `Missing pinned policy for note policy_ref "${artifact.policy_ref}"`,
           field: "policyAtArtifact",
         });
       }
-      state.policyAtArtifact[digest] = parentPolicy;
+      state.policyAtArtifact[digest] = pinnedPolicy;
+      state.policyDigestAtArtifact[digest] = artifact.policy_ref;
       state.notes.push({
         digest,
+        policyRef: artifact.policy_ref,
         ...(artifact.title !== undefined ? { title: artifact.title } : {}),
         body: artifact.body,
         targetDigests: [...(artifact.target_digests ?? [])],
         tags: [...(artifact.tags ?? [])],
         authorIds: [...verifiedSigners],
-        createdAt: artifact.created_at,
+        signedAt: artifact.signed_at,
       });
       return ok(undefined);
     }
 
     case "alert": {
-      const parentDigest = artifact.parents[0]!;
-      const parentPolicy = state.policyAtArtifact[parentDigest];
-      if (!parentPolicy) {
+      const pinnedPolicy = state.policyAtArtifact[artifact.policy_ref];
+      if (!pinnedPolicy) {
         return err({
           code: "CorruptProjection",
-          message: `Missing parent policy for alert parent "${parentDigest}"`,
+          message: `Missing pinned policy for alert policy_ref "${artifact.policy_ref}"`,
           field: "policyAtArtifact",
         });
       }
-      state.policyAtArtifact[digest] = parentPolicy;
+      state.policyAtArtifact[digest] = pinnedPolicy;
+      state.policyDigestAtArtifact[digest] = artifact.policy_ref;
       state.alerts[digest] = {
         digest,
+        policyRef: artifact.policy_ref,
         severity: artifact.severity,
         code: artifact.code,
         message: artifact.message,
@@ -265,7 +285,7 @@ function applyEntryMutable(
           : {}),
         resolved: false,
         authorIds: [...verifiedSigners],
-        createdAt: artifact.created_at,
+        signedAt: artifact.signed_at,
       };
       if (artifact.resolves_alert !== undefined) {
         const targetAlert = state.alerts[artifact.resolves_alert];
@@ -281,24 +301,25 @@ function applyEntryMutable(
     }
 
     case "approval": {
-      const parentDigest = artifact.parents[0]!;
-      const parentPolicy = state.policyAtArtifact[parentDigest];
-      if (!parentPolicy) {
+      const pinnedPolicy = state.policyAtArtifact[artifact.policy_ref];
+      if (!pinnedPolicy) {
         return err({
           code: "CorruptProjection",
-          message: `Missing parent policy for approval parent "${parentDigest}"`,
+          message: `Missing pinned policy for approval policy_ref "${artifact.policy_ref}"`,
           field: "policyAtArtifact",
         });
       }
-      state.policyAtArtifact[digest] = parentPolicy;
+      state.policyAtArtifact[digest] = pinnedPolicy;
+      state.policyDigestAtArtifact[digest] = artifact.policy_ref;
       state.approvals.push({
         digest,
+        policyRef: artifact.policy_ref,
         targetDigest: artifact.target_digest,
         decision: artifact.decision,
         ...(artifact.scope !== undefined ? { scope: artifact.scope } : {}),
         ...(artifact.comment !== undefined ? { comment: artifact.comment } : {}),
         approverIds: [...verifiedSigners],
-        createdAt: artifact.created_at,
+        signedAt: artifact.signed_at,
       });
       return ok(undefined);
     }
@@ -329,11 +350,15 @@ export function reduceProjections(
   const state: MutableProjection = {
     bedstoneId: formatBedstoneId(first.digest),
     rpId: first.artifact.rp_id,
+    allowedOrigins: [...first.artifact.allowed_origins],
     refs: { main: first.digest },
     trees: { main: initialTree },
     activePolicy: first.artifact.policy,
+    activePolicyDigest: first.digest,
     policyByRef: { main: first.artifact.policy },
+    policyDigestByRef: { main: first.digest },
     policyAtArtifact: { [first.digest]: first.artifact.policy },
+    policyDigestAtArtifact: { [first.digest]: first.digest },
     treeAtArtifact: { [first.digest]: initialTree },
     stages: {},
     tickets: {},
@@ -355,11 +380,15 @@ export function reduceProjections(
 const PROJECTION_FIELDS: readonly (keyof RepoProjection)[] = [
   "bedstoneId",
   "rpId",
+  "allowedOrigins",
   "refs",
   "trees",
   "activePolicy",
+  "activePolicyDigest",
   "policyByRef",
+  "policyDigestByRef",
   "policyAtArtifact",
+  "policyDigestAtArtifact",
   "stages",
   "tickets",
   "notes",

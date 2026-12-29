@@ -46,7 +46,7 @@ try {
     "founder",
     "--initial-dir",
     seedDir,
-    "--created-at",
+    "--signed-at",
     "1767000000000",
     "--json",
   ]);
@@ -62,7 +62,7 @@ try {
     "--generate",
     "--key",
     "founder",
-    "--created-at",
+    "--signed-at",
     "1767000001000",
     "--json",
   ]);
@@ -76,7 +76,7 @@ try {
     "parity-1",
     "--key",
     "agent-1",
-    "--created-at",
+    "--signed-at",
     "1767000002000",
     "--json",
   ]);
@@ -87,7 +87,7 @@ try {
     repoDir,
     "--key",
     "founder",
-    "--created-at",
+    "--signed-at",
     "1767000003000",
     "--json",
   ]);

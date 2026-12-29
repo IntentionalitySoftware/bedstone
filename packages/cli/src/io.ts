@@ -3,6 +3,7 @@ import type {
   Policy,
   RepoProjection,
   Role,
+  SignerPublicKey,
   VerifiedRepoState,
 } from "@bedstone/core";
 import { canonicalizeJcs, sha256Hex, utf8Encode } from "@bedstone/core";
@@ -27,7 +28,7 @@ export interface CliRunResult {
 export interface PolicySignerSummary {
   readonly id: string;
   readonly algorithm: string;
-  readonly publicKey: string;
+  readonly publicKey: SignerPublicKey;
   readonly roles: readonly Role[];
   readonly revoked: boolean;
   readonly notBefore?: number;
@@ -118,11 +119,15 @@ export async function computeProjectionDigest(
   const canonicalPayload: RepoProjection = {
     bedstoneId: state.bedstoneId,
     rpId: state.rpId,
+    allowedOrigins: state.allowedOrigins,
     refs: state.refs,
     trees: state.trees,
     activePolicy: state.activePolicy,
+    activePolicyDigest: state.activePolicyDigest,
     policyByRef: state.policyByRef,
+    policyDigestByRef: state.policyDigestByRef,
     policyAtArtifact: state.policyAtArtifact,
+    policyDigestAtArtifact: state.policyDigestAtArtifact,
     stages: state.stages,
     tickets: state.tickets,
     notes: state.notes,

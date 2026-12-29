@@ -7,6 +7,8 @@ import { err, ok, type BedstoneError, type Result } from "./result.js";
 import {
   formatBedstoneId,
   type ArtifactKind,
+  type EcdsaP256PublicKeyJwk,
+  type Ed25519PublicKeyJwk,
   type FileTree,
   type Policy,
   type PolicyArtifact,
@@ -102,9 +104,28 @@ function checkPolicySelfAuthorization(
   artifact: PolicyArtifact,
   artifactDigest: string,
   parentPolicy: Policy,
+  clockNow?: number,
 ): Result<void, BedstoneError> {
   const quorum = parentPolicy.policyQuorum ?? parentPolicy.promotionQuorum;
   const requiredRoles = quorum.roles ?? ["promoter"];
+
+  const isActive = (signer: SignerEntry | undefined): boolean => {
+    if (!signer) return false;
+    if (
+      isRevokedInPolicy(signer, artifact.signed_at) ||
+      !isWithinValidityWindow(signer, artifact.signed_at)
+    ) {
+      return false;
+    }
+    if (
+      clockNow !== undefined &&
+      (isRevokedInPolicy(signer, clockNow) ||
+        !isWithinValidityWindow(signer, clockNow))
+    ) {
+      return false;
+    }
+    return true;
+  };
 
   for (const sig of artifact.signatures) {
     const prev = parentPolicy.signers[sig.signer_id];
@@ -112,17 +133,11 @@ function checkPolicySelfAuthorization(
 
     const prevHasRole =
       prev !== undefined && hasAnyRole(prev.roles, requiredRoles);
-    const prevActive =
-      prev !== undefined &&
-      !isRevokedInPolicy(prev, artifact.created_at) &&
-      isWithinValidityWindow(prev, artifact.created_at);
+    const prevActive = isActive(prev);
 
     const nextHasRole =
       next !== undefined && hasAnyRole(next.roles, requiredRoles);
-    const nextActive =
-      next !== undefined &&
-      !isRevokedInPolicy(next, artifact.created_at) &&
-      isWithinValidityWindow(next, artifact.created_at);
+    const nextActive = isActive(next);
 
     // Signer was not authorized under parentPolicy, yet proposed policy grants/restores authority
     if ((!prevHasRole || !prevActive) && nextHasRole && nextActive) {
@@ -133,7 +148,6 @@ function checkPolicySelfAuthorization(
         signerId: sig.signer_id,
       });
     }
-
   }
 
   return ok(undefined);
@@ -180,6 +194,8 @@ async function verifyTreeBlobs(
   return ok(undefined);
 }
 
+export type VerificationMode = "offline" | "live";
+
 export interface VerifyArtifactInput {
   readonly artifact?: unknown;
   /** Optional raw canonical JCS JSON string; if supplied, strict JCS canonicalization is verified (V-JCS / DigestMismatch). */
@@ -190,6 +206,8 @@ export interface VerifyArtifactInput {
   readonly state?: VerifiedRepoState | null;
   /** Optional expected bedstone:<sha256> repo ID (enforced on inception and non-inception). */
   readonly expectedBedstoneId?: string;
+  /** Optional expected policy_ref digest (V1/V3). */
+  readonly expectedPolicyRef?: string;
   /** Optional expected ref binding (V3). */
   readonly expectedRef?: string;
   /** Optional expected parents binding (V3). */
@@ -200,11 +218,17 @@ export interface VerifyArtifactInput {
 
 export interface VerifyOptions {
   readonly ports?: Partial<BedstonePorts>;
+  /** Verification mode: "offline" (default) evaluates V4 against artifact.signed_at (never Date.now()); "live" evaluates V4 against ports.clock.now() and enforces active policy head for non-branch artifacts. */
+  readonly mode?: VerificationMode;
   /** When true, every blob referenced in a tree MUST exist in ports.blobs and match its sha256/size. */
   readonly verifyBlobs?: boolean;
-  /** When true, also enforce signer [notBefore, notAfter] against ports.clock.now() in addition to artifact.created_at. */
+  /** When true (or when mode === "live"), also enforce signer [notBefore, notAfter] and revocation against ports.clock.now(). */
   readonly enforceClockWindow?: boolean;
-  /** Optional expected WebAuthn clientDataJSON.origin for live host verification. */
+  /** When true (defaults to true when mode === "live"), requires non-branch artifacts' policy_ref to equal the current active policy head digest. */
+  readonly requireActivePolicyHead?: boolean;
+  /** Optional explicit expected policy_ref digest for live ingestion (V1/V3). */
+  readonly expectedPolicyRef?: string;
+  /** Optional expected WebAuthn clientDataJSON.origin for live host verification (further narrows repository allowed_origins). */
   readonly expectedOrigin?: string;
 }
 
@@ -264,10 +288,14 @@ export async function verifyArtifact(
   }
 
   const prevState = input.state ?? null;
+  const isLiveMode = options?.mode === "live";
+  const useLiveClock = isLiveMode || options?.enforceClockWindow === true;
+  const clockNow = useLiveClock ? ports.clock.now() : undefined;
 
-  // 4. V0 — Inception root of trust vs non-inception parent-policy checks
+  // 4. V0 — Inception root of trust vs non-inception parent/pinned policy checks
   let effectivePolicy: Policy;
   let rpId: string;
+  let allowedOrigins: readonly string[];
   let requiredRoles: readonly Role[];
   let requiredQuorumK = 1;
   let distinctFromAuthor = false;
@@ -322,6 +350,7 @@ export async function verifyArtifact(
 
     effectivePolicy = artifact.policy;
     rpId = artifact.rp_id;
+    allowedOrigins = artifact.allowed_origins;
     const quorum = effectivePolicy.policyQuorum ?? effectivePolicy.promotionQuorum;
     requiredRoles = quorum.roles ?? ["promoter"];
     requiredQuorumK = quorum.k;
@@ -401,9 +430,10 @@ export async function verifyArtifact(
       });
     }
 
-    // V3 — All referenced parents must exist in this repository
+    // V3 — All referenced parents must exist in this repository & V4 causal monotonicity
     for (const parentDigest of artifact.parents) {
-      if (!prevState.artifactByDigest[parentDigest]) {
+      const parentEntry = prevState.artifactByDigest[parentDigest];
+      if (!parentEntry) {
         return err({
           code: "BindingMismatch",
           message: `Parent artifact "${parentDigest}" does not exist in repository "${prevState.bedstoneId}"`,
@@ -412,20 +442,148 @@ export async function verifyArtifact(
           actual: parentDigest,
         });
       }
+      if (artifact.signed_at < parentEntry.artifact.signed_at) {
+        return err({
+          code: "BindingMismatch",
+          message: `Causal monotonicity violated: artifact signed_at (${artifact.signed_at}) < parent "${parentDigest}" signed_at (${parentEntry.artifact.signed_at})`,
+          artifactDigest,
+          field: "signed_at",
+          expected: `>=${parentEntry.artifact.signed_at}`,
+          actual: String(artifact.signed_at),
+        });
+      }
     }
 
-    // V1 — Resolve policy active at first parent
+    // V1 — Resolve governing policy:
+    // Committed branch artifacts (policy, commit, promote) verify against the policy active at parents[0]
+    // (and if policy_ref is explicitly present, it must match that exact committed policy/inception digest).
+    // Non-branch artifacts (stage, ticket_delta, note, alert, approval) verify against their mandatory pinned policy_ref.
     const firstParent = artifact.parents[0]!;
-    const parentPolicy = prevState.policyAtArtifact[firstParent];
-    if (!parentPolicy) {
+    const isBranchArtifact =
+      artifact.kind === "policy" ||
+      artifact.kind === "commit" ||
+      artifact.kind === "promote";
+
+    let resolvedPolicyRef: string;
+    if (isBranchArtifact) {
+      const parentPolicy = prevState.policyAtArtifact[firstParent];
+      const parentPolicyDigest = prevState.policyDigestAtArtifact[firstParent];
+      if (!parentPolicy || !parentPolicyDigest) {
+        return err({
+          code: "CorruptProjection",
+          message: `No active policy recorded for parent "${firstParent}"`,
+          field: "policyAtArtifact",
+        });
+      }
+      if (artifact.policy_ref !== undefined) {
+        const refEntry = prevState.artifactByDigest[artifact.policy_ref];
+        if (
+          !refEntry ||
+          (refEntry.artifact.kind !== "inception" &&
+            refEntry.artifact.kind !== "policy")
+        ) {
+          return err({
+            code: "BindingMismatch",
+            message: `policy_ref "${artifact.policy_ref}" must reference an existing committed inception or policy artifact`,
+            artifactDigest,
+            field: "policy_ref",
+            actual: artifact.policy_ref,
+          });
+        }
+        if (artifact.policy_ref !== parentPolicyDigest) {
+          return err({
+            code: "BindingMismatch",
+            message: `Committed artifact policy_ref "${artifact.policy_ref}" does not match policy active at first parent ("${parentPolicyDigest}")`,
+            artifactDigest,
+            field: "policy_ref",
+            expected: parentPolicyDigest,
+            actual: artifact.policy_ref,
+          });
+        }
+      }
+      resolvedPolicyRef = parentPolicyDigest;
+      effectivePolicy = parentPolicy;
+    } else {
+      const refEntry = prevState.artifactByDigest[artifact.policy_ref];
+      if (!refEntry) {
+        return err({
+          code: "BindingMismatch",
+          message: `policy_ref "${artifact.policy_ref}" does not exist in repository "${prevState.bedstoneId}"`,
+          artifactDigest,
+          field: "policy_ref",
+          actual: artifact.policy_ref,
+        });
+      }
+      if (
+        refEntry.artifact.kind !== "inception" &&
+        refEntry.artifact.kind !== "policy"
+      ) {
+        return err({
+          code: "BindingMismatch",
+          message: `policy_ref "${artifact.policy_ref}" references a "${refEntry.artifact.kind}" artifact, expected "inception" or "policy"`,
+          artifactDigest,
+          field: "policy_ref",
+          expected: "inception|policy",
+          actual: refEntry.artifact.kind,
+        });
+      }
+      if (artifact.signed_at < refEntry.artifact.signed_at) {
+        return err({
+          code: "BindingMismatch",
+          message: `Causal monotonicity violated: artifact signed_at (${artifact.signed_at}) < policy_ref "${artifact.policy_ref}" signed_at (${refEntry.artifact.signed_at})`,
+          artifactDigest,
+          field: "signed_at",
+          expected: `>=${refEntry.artifact.signed_at}`,
+          actual: String(artifact.signed_at),
+        });
+      }
+      const pinnedPolicy = prevState.policyAtArtifact[artifact.policy_ref];
+      if (!pinnedPolicy) {
+        return err({
+          code: "CorruptProjection",
+          message: `No policy recorded for policy_ref "${artifact.policy_ref}"`,
+          field: "policyAtArtifact",
+        });
+      }
+      resolvedPolicyRef = artifact.policy_ref;
+      effectivePolicy = pinnedPolicy;
+    }
+
+    // Live ingestion policy head enforcement (V1 / V3)
+    const expectedPolicyRef =
+      input.expectedPolicyRef ?? options?.expectedPolicyRef;
+    if (
+      expectedPolicyRef !== undefined &&
+      resolvedPolicyRef !== expectedPolicyRef
+    ) {
       return err({
-        code: "CorruptProjection",
-        message: `No active policy recorded for parent "${firstParent}"`,
-        field: "policyAtArtifact",
+        code: "BindingMismatch",
+        message: `Artifact policy_ref "${resolvedPolicyRef}" does not match expected policy_ref "${expectedPolicyRef}"`,
+        artifactDigest,
+        field: "policy_ref",
+        expected: expectedPolicyRef,
+        actual: resolvedPolicyRef,
       });
     }
-    effectivePolicy = parentPolicy;
+    const enforceActivePolicyHead =
+      options?.requireActivePolicyHead ?? isLiveMode;
+    if (
+      enforceActivePolicyHead &&
+      !isBranchArtifact &&
+      resolvedPolicyRef !== prevState.activePolicyDigest
+    ) {
+      return err({
+        code: "BindingMismatch",
+        message: `Live ingestion requires policy_ref to equal current active policy head "${prevState.activePolicyDigest}", got "${resolvedPolicyRef}"`,
+        artifactDigest,
+        field: "policy_ref",
+        expected: prevState.activePolicyDigest,
+        actual: resolvedPolicyRef,
+      });
+    }
+
     rpId = prevState.rpId;
+    allowedOrigins = prevState.allowedOrigins;
 
     // Kind-specific cryptographic binding, CAS, and blob checks
     switch (artifact.kind) {
@@ -445,12 +603,13 @@ export async function verifyArtifact(
         const selfAuthRes = checkPolicySelfAuthorization(
           artifact,
           artifactDigest,
-          parentPolicy,
+          effectivePolicy,
+          clockNow,
         );
         if (!selfAuthRes.ok) {
           return selfAuthRes;
         }
-        const quorum = parentPolicy.policyQuorum ?? parentPolicy.promotionQuorum;
+        const quorum = effectivePolicy.policyQuorum ?? effectivePolicy.promotionQuorum;
         requiredRoles = quorum.roles ?? ["promoter"];
         requiredQuorumK = quorum.k;
         break;
@@ -487,7 +646,7 @@ export async function verifyArtifact(
         changedPathsForCommit = diffTrees(parentTree, artifact.tree).entries.map(
           (e) => e.path,
         );
-        requiredRoles = defaultRolesForKind("commit", parentPolicy, artifact.ref);
+        requiredRoles = defaultRolesForKind("commit", effectivePolicy, artifact.ref);
         requiredQuorumK = 1;
         break;
       }
@@ -518,7 +677,7 @@ export async function verifyArtifact(
         const blobCheck = await verifyTreeBlobs(artifact.tree, ports, requireBlobs);
         if (!blobCheck.ok) return blobCheck;
 
-        requiredRoles = defaultRolesForKind("stage", parentPolicy);
+        requiredRoles = defaultRolesForKind("stage", effectivePolicy);
         requiredQuorumK = 1;
         break;
       }
@@ -532,6 +691,17 @@ export async function verifyArtifact(
             artifactDigest,
             field: "stage_digest",
             actual: artifact.stage_digest,
+          });
+        }
+        // V4 — Causal monotonicity: stage.signed_at <= promote.signed_at
+        if (artifact.signed_at < stage.signedAt) {
+          return err({
+            code: "BindingMismatch",
+            message: `Causal monotonicity violated: promote signed_at (${artifact.signed_at}) < stage "${artifact.stage_digest}" signed_at (${stage.signedAt})`,
+            artifactDigest,
+            field: "signed_at",
+            expected: `>=${stage.signedAt}`,
+            actual: String(artifact.signed_at),
           });
         }
         if (stage.targetRef !== undefined && stage.targetRef !== artifact.ref) {
@@ -595,7 +765,7 @@ export async function verifyArtifact(
           });
         }
 
-        const quorum = parentPolicy.promotionQuorum;
+        const quorum = effectivePolicy.promotionQuorum;
         requiredRoles = quorum.roles ?? ["promoter"];
         requiredQuorumK = quorum.k;
         distinctFromAuthor = quorum.distinctFromAuthor === true;
@@ -607,7 +777,7 @@ export async function verifyArtifact(
       case "note":
       case "alert":
       case "approval": {
-        requiredRoles = defaultRolesForKind(artifact.kind, parentPolicy);
+        requiredRoles = defaultRolesForKind(artifact.kind, effectivePolicy);
         requiredQuorumK = 1;
         break;
       }
@@ -616,7 +786,6 @@ export async function verifyArtifact(
 
   // 5. Verify signatures (V4 key windows & revocation, Role checks, V5 WebAuthn, Ed25519)
   const verifiedSigners = new Set<string>();
-  const clockNow = options?.enforceClockWindow ? ports.clock.now() : undefined;
 
   for (const sig of artifact.signatures) {
     const signer = effectivePolicy.signers[sig.signer_id];
@@ -632,8 +801,11 @@ export async function verifyArtifact(
       });
     }
 
-    // V4 — Revocation check
-    if (isRevokedInPolicy(signer, artifact.created_at)) {
+    // V4 — Revocation check (offline: at signed_at; live: at signed_at AND host clock)
+    if (
+      isRevokedInPolicy(signer, artifact.signed_at) ||
+      (clockNow !== undefined && isRevokedInPolicy(signer, clockNow))
+    ) {
       return err({
         code: "KeyRevoked",
         message: `Signer key "${sig.signer_id}" is revoked in governing policy`,
@@ -644,13 +816,15 @@ export async function verifyArtifact(
     }
 
     // V4 — Validity window check [notBefore, notAfter]
-    if (!isWithinValidityWindow(signer, artifact.created_at)) {
+    // Offline mode evaluates against artifact.signed_at (never Date.now()).
+    // Live ingestion mode evaluates against both artifact.signed_at and injected host clock.
+    if (!isWithinValidityWindow(signer, artifact.signed_at)) {
       return err({
         code: "KeyExpired",
-        message: `Signer key "${sig.signer_id}" is outside its validity window at timestamp ${artifact.created_at}`,
+        message: `Signer key "${sig.signer_id}" is outside its validity window at signed_at ${artifact.signed_at}`,
         artifactDigest,
         signerId: sig.signer_id,
-        timestamp: artifact.created_at,
+        timestamp: artifact.signed_at,
         ...(signer.notBefore !== undefined ? { notBefore: signer.notBefore } : {}),
         ...(signer.notAfter !== undefined ? { notAfter: signer.notAfter } : {}),
       });
@@ -658,7 +832,7 @@ export async function verifyArtifact(
     if (clockNow !== undefined && !isWithinValidityWindow(signer, clockNow)) {
       return err({
         code: "KeyExpired",
-        message: `Signer key "${sig.signer_id}" is outside its validity window at current clock ${clockNow}`,
+        message: `Signer key "${sig.signer_id}" is outside its validity window at live host clock ${clockNow}`,
         artifactDigest,
         signerId: sig.signer_id,
         timestamp: clockNow,
@@ -724,7 +898,7 @@ export async function verifyArtifact(
 
     if (sig.algorithm === "ed25519") {
       const edRes = await verifyEd25519(
-        signer.public_key,
+        signer.public_key as string | Ed25519PublicKeyJwk,
         artifactDigest,
         sig.signature,
         ports.crypto,
@@ -760,7 +934,8 @@ export async function verifyArtifact(
         {
           artifactDigest,
           rpId,
-          publicKey: signer.public_key,
+          allowedOrigins,
+          publicKey: signer.public_key as string | EcdsaP256PublicKeyJwk,
           authenticatorData: sig.authenticator_data,
           clientDataJSON: sig.client_data_json,
           signature: sig.signature,

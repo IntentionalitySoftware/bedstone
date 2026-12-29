@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  base64UrlToBytes,
+  bytesToBase64Url,
   canonicalizeJcs,
   createFixedClock,
   createMemoryBlobStore,
@@ -30,6 +32,7 @@ import {
 } from "./helpers.js";
 
 const RP_ID = "bedstone.dev";
+const ALLOWED_ORIGINS = ["https://bedstone.dev"] as const;
 const T0 = 1_767_000_000_000;
 
 async function bootstrapWebAuthnRepo(opts?: {
@@ -41,6 +44,7 @@ async function bootstrapWebAuthnRepo(opts?: {
   agentNotBefore?: number;
   agentNotAfter?: number;
   agentExtraRoles?: ("contributor" | "promoter")[];
+  allowedOrigins?: readonly string[];
 }) {
   const founder1 = await generateP256KeyPair();
   const founder2 = await generateP256KeyPair();
@@ -50,7 +54,7 @@ async function bootstrapWebAuthnRepo(opts?: {
     "founder-1": {
       id: "founder-1",
       algorithm: "webauthn-es256",
-      public_key: founder1.publicKeyRawBase64Url,
+      public_key: founder1.publicKeyJwk,
       credential_id: "cred-founder-1",
       roles: ["promoter", "steward", "contributor"],
     },
@@ -60,7 +64,7 @@ async function bootstrapWebAuthnRepo(opts?: {
     signers["founder-2"] = {
       id: "founder-2",
       algorithm: "webauthn-es256",
-      public_key: founder2.publicKeyRawBase64Url,
+      public_key: founder2.publicKeyJwk,
       credential_id: "cred-founder-2",
       roles: ["promoter", "steward"],
     };
@@ -70,7 +74,7 @@ async function bootstrapWebAuthnRepo(opts?: {
     signers["agent-1"] = {
       id: "agent-1",
       algorithm: "ed25519",
-      public_key: agent.publicKeyBase64Url,
+      public_key: agent.publicKeyJwk,
       roles: ["stage", ...(opts?.agentExtraRoles ?? [])],
       ...(opts?.agentNotBefore !== undefined ? { notBefore: opts.agentNotBefore } : {}),
       ...(opts?.agentNotAfter !== undefined ? { notAfter: opts.agentNotAfter } : {}),
@@ -102,9 +106,9 @@ async function bootstrapWebAuthnRepo(opts?: {
   const inceptionUnsigned: InceptionManifestUnsigned = {
     format: 1,
     kind: "inception",
-    parents: [],
-    created_at: T0,
+    signed_at: T0,
     rp_id: RP_ID,
+    allowed_origins: opts?.allowedOrigins ?? [...ALLOWED_ORIGINS],
     policy: initialPolicy,
     initial_tree: initialTree.tree,
     tree_digest: initialTree.treeDigest,
@@ -177,7 +181,7 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       bedstone_id: repo.bedstoneId,
       ref: "main",
       parents: [repo.inceptionDigest],
-      created_at: T0 + 1000,
+      signed_at: T0 + 1000,
       policy: escalatedPolicy,
       reason: "rogue self-elevation",
     };
@@ -204,7 +208,7 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       bedstone_id: repo.bedstoneId,
       ref: "main",
       parents: [repo.inceptionDigest],
-      created_at: T0 + 2000,
+      signed_at: T0 + 2000,
       policy: {
         ...repo.initialPolicy,
         signers: {
@@ -243,10 +247,11 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       format: 1,
       kind: "stage",
       bedstone_id: repo.bedstoneId,
+      policy_ref: repo.inceptionDigest,
       stage_id: "attempt-1",
       base_commit: repo.inceptionDigest,
       parents: [repo.inceptionDigest],
-      created_at: T0 + 1000,
+      signed_at: T0 + 1000,
       tree: proposed.tree,
       tree_digest: proposed.treeDigest,
       summary: "Agent proposal",
@@ -268,7 +273,7 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       bedstone_id: repo.bedstoneId,
       ref: "main",
       parents: [repo.inceptionDigest],
-      created_at: T0 + 2000,
+      signed_at: T0 + 2000,
       stage_digest: stageRes.value.entry.digest,
       tree_digest: proposed.treeDigest,
     };
@@ -292,7 +297,7 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       bedstone_id: repo.bedstoneId,
       ref: "main",
       parents: [repo.inceptionDigest],
-      created_at: T0 + 3000,
+      signed_at: T0 + 3000,
       tree: proposed.tree,
       tree_digest: proposed.treeDigest,
       message: "rogue direct commit",
@@ -320,8 +325,9 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       format: 1 as const,
       kind: "approval" as const,
       bedstone_id: repoA.bedstoneId,
+      policy_ref: repoA.inceptionDigest,
       parents: [repoA.inceptionDigest],
-      created_at: T0 + 1000,
+      signed_at: T0 + 1000,
       target_digest: repoA.inceptionDigest,
       decision: "approved" as const,
       scope: "release",
@@ -353,10 +359,11 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       format: 1,
       kind: "stage",
       bedstone_id: repoA.bedstoneId,
+      policy_ref: repoA.inceptionDigest,
       stage_id: "s-main-only",
       base_commit: repoA.inceptionDigest,
       parents: [repoA.inceptionDigest],
-      created_at: T0 + 1500,
+      signed_at: T0 + 1500,
       tree: proposed.tree,
       tree_digest: proposed.treeDigest,
       summary: "main only",
@@ -375,7 +382,7 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       bedstone_id: repoA.bedstoneId,
       ref: "release",
       parents: [repoA.inceptionDigest],
-      created_at: T0 + 2000,
+      signed_at: T0 + 2000,
       stage_digest: sRes.value.entry.digest,
       tree_digest: proposed.treeDigest,
     };
@@ -409,8 +416,9 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       format: 1 as const,
       kind: "note" as const,
       bedstone_id: repoA.bedstoneId,
+      policy_ref: repoA.inceptionDigest,
       parents: [repoB.inceptionDigest], // exists in Repo B, NOT Repo A
-      created_at: T0 + 2500,
+      signed_at: T0 + 2500,
       body: "wrong parent",
     };
     const unknownParentNote = {
@@ -439,10 +447,11 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       format: 1,
       kind: "stage",
       bedstone_id: repo.bedstoneId,
+      policy_ref: repo.inceptionDigest,
       stage_id: "s-uv",
       base_commit: repo.inceptionDigest,
       parents: [repo.inceptionDigest],
-      created_at: T0 + 1000,
+      signed_at: T0 + 1000,
       tree: proposed.tree,
       tree_digest: proposed.treeDigest,
       summary: "UV test",
@@ -460,7 +469,7 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       bedstone_id: repo.bedstoneId,
       ref: "main",
       parents: [repo.inceptionDigest],
-      created_at: T0 + 2000,
+      signed_at: T0 + 2000,
       stage_digest: sRes.value.entry.digest,
       tree_digest: proposed.treeDigest,
     };
@@ -494,10 +503,11 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       format: 1,
       kind: "stage",
       bedstone_id: repo.bedstoneId,
+      policy_ref: repo.inceptionDigest,
       stage_id: "s-be",
       base_commit: repo.inceptionDigest,
       parents: [repo.inceptionDigest],
-      created_at: T0 + 1000,
+      signed_at: T0 + 1000,
       tree: proposed.tree,
       tree_digest: proposed.treeDigest,
       summary: "BE test",
@@ -515,7 +525,7 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       bedstone_id: repo.bedstoneId,
       ref: "main",
       parents: [repo.inceptionDigest],
-      created_at: T0 + 2000,
+      signed_at: T0 + 2000,
       stage_digest: sRes.value.entry.digest,
       tree_digest: proposed.treeDigest,
     };
@@ -571,10 +581,11 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       format: 1,
       kind: "stage",
       bedstone_id: repo.bedstoneId,
+      policy_ref: repo.inceptionDigest,
       stage_id: "early",
       base_commit: repo.inceptionDigest,
       parents: [repo.inceptionDigest],
-      created_at: notBefore - 1,
+      signed_at: notBefore - 1,
       tree: t1.tree,
       tree_digest: t1.treeDigest,
       summary: "too early",
@@ -591,7 +602,7 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
     const expiredUnsigned: StageManifestUnsigned = {
       ...tooEarlyUnsigned,
       stage_id: "expired",
-      created_at: notAfter + 1,
+      signed_at: notAfter + 1,
     };
     const expired: StageArtifact = {
       ...expiredUnsigned,
@@ -605,7 +616,7 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
     const validStageUnsigned: StageManifestUnsigned = {
       ...tooEarlyUnsigned,
       stage_id: "before-revoke",
-      created_at: notBefore + 1000,
+      signed_at: notBefore + 1000,
     };
     const validStage: StageArtifact = {
       ...validStageUnsigned,
@@ -631,7 +642,7 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       bedstone_id: repo.bedstoneId,
       ref: "main",
       parents: [repo.inceptionDigest],
-      created_at: notBefore + 5000,
+      signed_at: notBefore + 5000,
       policy: {
         ...repo.initialPolicy,
         signers: {
@@ -670,10 +681,11 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       format: 1,
       kind: "stage",
       bedstone_id: repo.bedstoneId,
+      policy_ref: revokeDigest,
       stage_id: "after-revoke",
       base_commit: revokeDigest,
       parents: [revokeDigest],
-      created_at: notBefore + 6000, // still inside notAfter, but revoked!
+      signed_at: notBefore + 6000, // still inside notAfter, but revoked!
       tree: t1.tree,
       tree_digest: t1.treeDigest,
       summary: "after revocation",
@@ -701,10 +713,11 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       format: 1,
       kind: "stage",
       bedstone_id: repo2.bedstoneId,
+      policy_ref: repo2.inceptionDigest,
       stage_id: "s-q2",
       base_commit: repo2.inceptionDigest,
       parents: [repo2.inceptionDigest],
-      created_at: T0 + 1000,
+      signed_at: T0 + 1000,
       tree: t.tree,
       tree_digest: t.treeDigest,
       summary: "quorum test",
@@ -722,7 +735,7 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       bedstone_id: repo2.bedstoneId,
       ref: "main",
       parents: [repo2.inceptionDigest],
-      created_at: T0 + 2000,
+      signed_at: T0 + 2000,
       stage_digest: sRes.value.entry.digest,
       tree_digest: t.treeDigest,
     };
@@ -774,16 +787,10 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       includeSecondPromoter: true,
       agentExtraRoles: ["promoter"], // agent-1 holds BOTH stage and promoter roles
     });
-    const stageD: StageArtifact = {
-      ...stageUnsigned,
-      bedstone_id: repoDistinct.bedstoneId,
-      base_commit: repoDistinct.inceptionDigest,
-      parents: [repoDistinct.inceptionDigest],
-      signatures: [],
-    };
     const stageDUnsigned: StageManifestUnsigned = {
       ...stageUnsigned,
       bedstone_id: repoDistinct.bedstoneId,
+      policy_ref: repoDistinct.inceptionDigest,
       base_commit: repoDistinct.inceptionDigest,
       parents: [repoDistinct.inceptionDigest],
     };
@@ -791,7 +798,7 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       ...stageDUnsigned,
       signatures: [await mustSignEd25519(repoDistinct.agent, "agent-1", stageDUnsigned)],
     };
-    void stageD;
+
     const sdRes = await verifyArtifact({
       artifact: signedStageD,
       state: repoDistinct.state,
@@ -804,7 +811,7 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       bedstone_id: repoDistinct.bedstoneId,
       ref: "main",
       parents: [repoDistinct.inceptionDigest],
-      created_at: T0 + 2000,
+      signed_at: T0 + 2000,
       stage_digest: sdRes.value.entry.digest,
       tree_digest: t.treeDigest,
     };
@@ -884,10 +891,11 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       format: 1,
       kind: "stage",
       bedstone_id: repo.bedstoneId,
+      policy_ref: repo.inceptionDigest,
       stage_id: "attempt-1",
       base_commit: repo.inceptionDigest,
       parents: [repo.inceptionDigest],
-      created_at: T0 + 1000,
+      signed_at: T0 + 1000,
       tree: tree1.tree,
       tree_digest: tree1.treeDigest,
       summary: "Attempt 1",
@@ -896,10 +904,11 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       format: 1,
       kind: "stage",
       bedstone_id: repo.bedstoneId,
+      policy_ref: repo.inceptionDigest,
       stage_id: "attempt-2",
       base_commit: repo.inceptionDigest,
       parents: [repo.inceptionDigest],
-      created_at: T0 + 1100,
+      signed_at: T0 + 1100,
       tree: tree2.tree,
       tree_digest: tree2.treeDigest,
       summary: "Attempt 2",
@@ -924,7 +933,7 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       bedstone_id: repo.bedstoneId,
       ref: "main",
       parents: [repo.inceptionDigest],
-      created_at: T0 + 2000,
+      signed_at: T0 + 2000,
       stage_digest: d1.value,
       tree_digest: tree1.treeDigest,
     };
@@ -944,7 +953,7 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       bedstone_id: repo.bedstoneId,
       ref: "main",
       parents: [repo.inceptionDigest], // stale head!
-      created_at: T0 + 2100,
+      signed_at: T0 + 2100,
       stage_digest: d2.value,
       tree_digest: tree2.treeDigest,
     };
@@ -990,7 +999,7 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       bedstone_id: repo.bedstoneId,
       ref: "main",
       parents: [state.refs["main"]!],
-      created_at: T0 + 1000,
+      signed_at: T0 + 1000,
       policy: {
         ...state.activePolicy,
         signers: {
@@ -1029,7 +1038,7 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       bedstone_id: repo.bedstoneId,
       ref: "main",
       parents: [state.refs["main"]!],
-      created_at: T0 + 2000,
+      signed_at: T0 + 2000,
       tree: tCommit.tree,
       tree_digest: tCommit.treeDigest,
       message: "add rules",
@@ -1058,10 +1067,11 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       format: 1,
       kind: "stage",
       bedstone_id: repo.bedstoneId,
+      policy_ref: state.activePolicyDigest,
       stage_id: "seedspec-v2",
       base_commit: state.refs["main"]!,
       parents: [state.refs["main"]!],
-      created_at: T0 + 3000,
+      signed_at: T0 + 3000,
       tree: tStage.tree,
       tree_digest: tStage.treeDigest,
       summary: "SeedSpec v2 update",
@@ -1084,7 +1094,7 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       bedstone_id: repo.bedstoneId,
       ref: "main",
       parents: [state.refs["main"]!],
-      created_at: T0 + 4000,
+      signed_at: T0 + 4000,
       stage_digest: rStage.value.entry.digest,
       tree_digest: tStage.treeDigest,
       message: "Promote SeedSpec v2",
@@ -1109,8 +1119,9 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       format: 1 as const,
       kind: "ticket_delta" as const,
       bedstone_id: repo.bedstoneId,
+      policy_ref: state.activePolicyDigest,
       parents: [state.refs["main"]!],
-      created_at: T0 + 5000,
+      signed_at: T0 + 5000,
       ticket_id: "REV-1",
       title: "Review SeedSpec v2",
       status: "open" as const,
@@ -1132,8 +1143,9 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       format: 1 as const,
       kind: "note" as const,
       bedstone_id: repo.bedstoneId,
+      policy_ref: state.activePolicyDigest,
       parents: [state.refs["main"]!],
-      created_at: T0 + 6000,
+      signed_at: T0 + 6000,
       title: "Migration note",
       body: "Zero downtime migration verified.",
       target_digests: [rPromo.value.entry.digest],
@@ -1154,8 +1166,9 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       format: 1 as const,
       kind: "alert" as const,
       bedstone_id: repo.bedstoneId,
+      policy_ref: state.activePolicyDigest,
       parents: [state.refs["main"]!],
-      created_at: T0 + 7000,
+      signed_at: T0 + 7000,
       severity: "medium" as const,
       code: "SCHEMA_CHANGE",
       message: "Schema version bumped",
@@ -1183,8 +1196,9 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       format: 1 as const,
       kind: "approval" as const,
       bedstone_id: repo.bedstoneId,
+      policy_ref: state.activePolicyDigest,
       parents: [state.refs["main"]!],
-      created_at: T0 + 8000,
+      signed_at: T0 + 8000,
       target_digest: externalCutDigest,
       decision: "approved" as const,
       scope: "cut",
@@ -1216,5 +1230,540 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
     expect(full.value.notes).toHaveLength(1);
     expect(Object.keys(full.value.alerts)).toHaveLength(1);
     expect(full.value.approvals[0]?.targetDigest).toBe(externalCutDigest);
+  });
+
+  it("9. V5 WebAuthn origin allowlist & strict DER: wrong origin -> BindingMismatch, malformed DER -> InvalidManifest, UV=0 -> UserVerificationRequired", async () => {
+    const repo = await bootstrapWebAuthnRepo({
+      allowedOrigins: ["https://bedstone.dev", "https://app.bedstone.dev"],
+    });
+    const proposed = await makeTreeWithBlobs({ "canon/spec.md": "# v5 check\n" });
+
+    const stageUnsigned: StageManifestUnsigned = {
+      format: 1,
+      kind: "stage",
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.inceptionDigest,
+      stage_id: "s-v5",
+      base_commit: repo.inceptionDigest,
+      parents: [repo.inceptionDigest],
+      signed_at: T0 + 1000,
+      tree: proposed.tree,
+      tree_digest: proposed.treeDigest,
+      summary: "V5 test",
+    };
+    const stage: StageArtifact = {
+      ...stageUnsigned,
+      signatures: [await mustSignEd25519(repo.agent, "agent-1", stageUnsigned)],
+    };
+    const sRes = await verifyArtifact({ artifact: stage, state: repo.state });
+    expect(sRes.ok).toBe(true);
+    if (!sRes.ok) return;
+
+    const promoUnsigned: PromoteManifestUnsigned = {
+      format: 1,
+      kind: "promote",
+      bedstone_id: repo.bedstoneId,
+      ref: "main",
+      parents: [repo.inceptionDigest],
+      policy_ref: repo.inceptionDigest,
+      signed_at: T0 + 2000,
+      stage_digest: sRes.value.entry.digest,
+      tree_digest: proposed.treeDigest,
+    };
+
+    // 9a. Wrong origin (not in allowed_origins) -> BindingMismatch
+    const wrongOriginSig = await signArtifactWebAuthn(
+      repo.founder1.privateKey,
+      promoUnsigned,
+      { rpId: RP_ID, origin: "https://evil.example", signerId: "founder-1" },
+    );
+    const rWrongOrigin = await verifyArtifact({
+      artifact: { ...promoUnsigned, signatures: [wrongOriginSig] },
+      state: sRes.value.state,
+    });
+    expect(rWrongOrigin.ok).toBe(false);
+    if (!rWrongOrigin.ok) {
+      expect(rWrongOrigin.error.code).toBe("BindingMismatch");
+      expect(rWrongOrigin.error.field).toBe("clientDataJSON.origin");
+    }
+
+    // 9b. Unlisted subdomain (consistent with rp_id, but not in allowed_origins) -> BindingMismatch
+    const unlistedOriginSig = await signArtifactWebAuthn(
+      repo.founder1.privateKey,
+      promoUnsigned,
+      { rpId: RP_ID, origin: "https://other.bedstone.dev", signerId: "founder-1" },
+    );
+    const rUnlisted = await verifyArtifact({
+      artifact: { ...promoUnsigned, signatures: [unlistedOriginSig] },
+      state: sRes.value.state,
+    });
+    expect(rUnlisted.ok).toBe(false);
+    if (!rUnlisted.ok) expect(rUnlisted.error.code).toBe("BindingMismatch");
+
+    // 9c. Malformed DER signature (trailing garbage byte) -> InvalidManifest
+    const validSig = await signArtifactWebAuthn(
+      repo.founder1.privateKey,
+      promoUnsigned,
+      { rpId: RP_ID, origin: "https://app.bedstone.dev", signerId: "founder-1" },
+    );
+    const derBytes = base64UrlToBytes(validSig.signature);
+    if (!derBytes.ok) throw new Error("unexpected");
+    const trailingDer = new Uint8Array(derBytes.value.length + 1);
+    trailingDer.set(derBytes.value);
+    trailingDer[trailingDer.length - 1] = 0x42;
+
+    const rMalformedDer = await verifyArtifact({
+      artifact: {
+        ...promoUnsigned,
+        signatures: [{ ...validSig, signature: bytesToBase64Url(trailingDer) }],
+      },
+      state: sRes.value.state,
+    });
+    expect(rMalformedDer.ok).toBe(false);
+    if (!rMalformedDer.ok) expect(rMalformedDer.error.code).toBe("InvalidManifest");
+
+    // 9d. Raw P1363 non-DER signature -> InvalidManifest
+    const p1363Sig = await signArtifactWebAuthn(
+      repo.founder1.privateKey,
+      promoUnsigned,
+      {
+        rpId: RP_ID,
+        origin: "https://app.bedstone.dev",
+        signerId: "founder-1",
+        signatureFormat: "p1363",
+      },
+    );
+    const rNonDer = await verifyArtifact({
+      artifact: { ...promoUnsigned, signatures: [p1363Sig] },
+      state: sRes.value.state,
+    });
+    expect(rNonDer.ok).toBe(false);
+    if (!rNonDer.ok) expect(rNonDer.error.code).toBe("InvalidManifest");
+
+    // 9e. Allowed secondary origin with valid DER + UV=1 passes!
+    const rAllowed = await verifyArtifact({
+      artifact: { ...promoUnsigned, signatures: [validSig] },
+      state: sRes.value.state,
+    });
+    expect(rAllowed.ok).toBe(true);
+  });
+
+  it("10. V4 Offline vs Live Key Windows & Causal Monotonicity: short-lived key verifies offline 10 days after expiry while new/backdated artifacts fail", async () => {
+    const ONE_HOUR = 3_600_000;
+    const TEN_DAYS = 10 * 86_400_000;
+    const notBefore = T0;
+    const notAfter = T0 + ONE_HOUR;
+    const repo = await bootstrapWebAuthnRepo({
+      agentNotBefore: notBefore,
+      agentNotAfter: notAfter,
+    });
+
+    const t1 = await makeTreeWithBlobs({ "canon/spec.md": "# short-lived agent commit\n" });
+    const stageUnsigned: StageManifestUnsigned = {
+      format: 1,
+      kind: "stage",
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.inceptionDigest,
+      stage_id: "short-lived-stage",
+      base_commit: repo.inceptionDigest,
+      parents: [repo.inceptionDigest],
+      signed_at: T0 + 300_000, // +5m inside 1h window
+      tree: t1.tree,
+      tree_digest: t1.treeDigest,
+      summary: "Signed by 1-hour agent key",
+    };
+    const stage: StageArtifact = {
+      ...stageUnsigned,
+      signatures: [await mustSignEd25519(repo.agent, "agent-1", stageUnsigned)],
+    };
+    const stageRes = await verifyArtifact({ artifact: stage, state: repo.state });
+    expect(stageRes.ok).toBe(true);
+    if (!stageRes.ok) return;
+
+    // Causal monotonicity: promote.signed_at < stage.signed_at -> BindingMismatch
+    const backdatedPromoUnsigned: PromoteManifestUnsigned = {
+      format: 1,
+      kind: "promote",
+      bedstone_id: repo.bedstoneId,
+      ref: "main",
+      parents: [repo.inceptionDigest],
+      policy_ref: repo.inceptionDigest,
+      signed_at: T0 + 200_000, // < stage.signed_at (T0 + 300_000)!
+      stage_digest: stageRes.value.entry.digest,
+      tree_digest: t1.treeDigest,
+    };
+    const backdatedPromo: PromoteArtifact = {
+      ...backdatedPromoUnsigned,
+      signatures: [
+        await signArtifactWebAuthn(
+          repo.founder1.privateKey,
+          backdatedPromoUnsigned,
+          { rpId: RP_ID, signerId: "founder-1" },
+        ),
+      ],
+    };
+    const rBackPromo = await verifyArtifact({
+      artifact: backdatedPromo,
+      state: stageRes.value.state,
+    });
+    expect(rBackPromo.ok).toBe(false);
+    if (!rBackPromo.ok) {
+      expect(rBackPromo.error.code).toBe("BindingMismatch");
+      expect(rBackPromo.error.field).toBe("signed_at");
+    }
+
+    // Valid promote at T0 + 600_000 (>= stage.signed_at)
+    const validPromoUnsigned: PromoteManifestUnsigned = {
+      ...backdatedPromoUnsigned,
+      signed_at: T0 + 600_000,
+    };
+    const validPromo: PromoteArtifact = {
+      ...validPromoUnsigned,
+      signatures: [
+        await signArtifactWebAuthn(
+          repo.founder1.privateKey,
+          validPromoUnsigned,
+          { rpId: RP_ID, signerId: "founder-1" },
+        ),
+      ],
+    };
+
+    // Offline verifyRepository at now = notAfter + 10 days MUST STILL PASS!
+    const farFutureClock = createFixedClock(notAfter + TEN_DAYS);
+    const offlineVerify = await verifyRepository(
+      {
+        expectedBedstoneId: repo.bedstoneId,
+        artifacts: [repo.inception, stage, validPromo],
+      },
+      {
+        mode: "offline",
+        ports: { clock: farFutureClock },
+      },
+    );
+    expect(offlineVerify.ok).toBe(true);
+    if (!offlineVerify.ok) return;
+    const mainHead = offlineVerify.value.refs["main"]!;
+
+    // Causal monotonicity on committed chain: commit.signed_at < parent.signed_at -> BindingMismatch
+    const backdatedCommitUnsigned = {
+      format: 1 as const,
+      kind: "commit" as const,
+      bedstone_id: repo.bedstoneId,
+      ref: "main",
+      parents: [mainHead],
+      signed_at: T0 + 599_999, // < promote.signed_at (T0 + 600_000)
+      tree: t1.tree,
+      tree_digest: t1.treeDigest,
+      message: "time-travel commit",
+    };
+    const backdatedCommit: CommitArtifact = {
+      ...backdatedCommitUnsigned,
+      signatures: [
+        await signArtifactWebAuthn(
+          repo.founder1.privateKey,
+          backdatedCommitUnsigned,
+          { rpId: RP_ID, signerId: "founder-1" },
+        ),
+      ],
+    };
+    const rBackCommit = await verifyArtifact({
+      artifact: backdatedCommit,
+      state: offlineVerify.value,
+    });
+    expect(rBackCommit.ok).toBe(false);
+    if (!rBackCommit.ok) {
+      expect(rBackCommit.error.code).toBe("BindingMismatch");
+      expect(rBackCommit.error.field).toBe("signed_at");
+    }
+
+    // New artifact signed AFTER notAfter fails with KeyExpired (even offline!)
+    const expiredStageUnsigned: StageManifestUnsigned = {
+      format: 1,
+      kind: "stage",
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.inceptionDigest,
+      stage_id: "after-expiry",
+      base_commit: mainHead,
+      parents: [mainHead],
+      signed_at: notAfter + 1000,
+      tree: t1.tree,
+      tree_digest: t1.treeDigest,
+      summary: "Signed after expiry",
+    };
+    const expiredStage: StageArtifact = {
+      ...expiredStageUnsigned,
+      signatures: [
+        await mustSignEd25519(repo.agent, "agent-1", expiredStageUnsigned),
+      ],
+    };
+    const rExpiredOffline = await verifyArtifact({
+      artifact: expiredStage,
+      state: offlineVerify.value,
+    });
+    expect(rExpiredOffline.ok).toBe(false);
+    if (!rExpiredOffline.ok) expect(rExpiredOffline.error.code).toBe("KeyExpired");
+
+    // Backdated artifact (claiming signed_at inside old window) rejected IMMEDIATELY in live mode!
+    const backdatedStageUnsigned: StageManifestUnsigned = {
+      ...expiredStageUnsigned,
+      stage_id: "backdated-attempt",
+      signed_at: T0 + 700_000, // inside [notBefore, notAfter] and >= mainHead.signed_at
+    };
+    const backdatedStage: StageArtifact = {
+      ...backdatedStageUnsigned,
+      signatures: [
+        await mustSignEd25519(repo.agent, "agent-1", backdatedStageUnsigned),
+      ],
+    };
+    const rLiveBackdated = await verifyArtifact(
+      { artifact: backdatedStage, state: offlineVerify.value },
+      { mode: "live", ports: { clock: farFutureClock } },
+    );
+    expect(rLiveBackdated.ok).toBe(false);
+    if (!rLiveBackdated.ok) expect(rLiveBackdated.error.code).toBe("KeyExpired");
+  });
+
+  it("11. V0/V3 inception digest circularity: rejects inception with bedstone_id or parents (InvalidManifest) and non-inception bedstone_id mismatch (BindingMismatch)", async () => {
+    const repo = await bootstrapWebAuthnRepo();
+
+    const incWithId = {
+      ...repo.inception,
+      bedstone_id: repo.bedstoneId,
+    };
+    const rId = await verifyArtifact({ artifact: incWithId });
+    expect(rId.ok).toBe(false);
+    if (!rId.ok) expect(rId.error.code).toBe("InvalidManifest");
+
+    const incWithParents = {
+      ...repo.inception,
+      parents: [],
+    };
+    const rParents = await verifyArtifact({ artifact: incWithParents });
+    expect(rParents.ok).toBe(false);
+    if (!rParents.ok) expect(rParents.error.code).toBe("InvalidManifest");
+
+    const wrongIdNoteUnsigned = {
+      format: 1 as const,
+      kind: "note" as const,
+      bedstone_id: `bedstone:${"b".repeat(64)}`,
+      policy_ref: repo.inceptionDigest,
+      parents: [repo.inceptionDigest],
+      signed_at: T0 + 1000,
+      body: "wrong repo",
+    };
+    const wrongIdNote = {
+      ...wrongIdNoteUnsigned,
+      signatures: [
+        await signArtifactWebAuthn(
+          repo.founder1.privateKey,
+          wrongIdNoteUnsigned,
+          { rpId: RP_ID, signerId: "founder-1" },
+        ),
+      ],
+    };
+    const rWrongId = await verifyArtifact({
+      artifact: wrongIdNote,
+      state: repo.state,
+    });
+    expect(rWrongId.ok).toBe(false);
+    if (!rWrongId.ok) {
+      expect(rWrongId.error.code).toBe("BindingMismatch");
+      expect(rWrongId.error.field).toBe("bedstone_id");
+    }
+  });
+
+  it("12. V1/V3 mandatory policy_ref anchor: unknown/non-policy/mismatched/stale policy_ref -> BindingMismatch; offline replay verifies pinned policy_ref", async () => {
+    const repo = await bootstrapWebAuthnRepo({
+      agentExtraRoles: ["contributor"],
+    });
+    const t1 = await makeTreeWithBlobs({ "canon/spec.md": "# policy_ref test\n" });
+
+    // Create a non-policy commit on main
+    const commitUnsigned = {
+      format: 1 as const,
+      kind: "commit" as const,
+      bedstone_id: repo.bedstoneId,
+      ref: "main",
+      parents: [repo.inceptionDigest],
+      policy_ref: repo.inceptionDigest,
+      signed_at: T0 + 1000,
+      tree: t1.tree,
+      tree_digest: t1.treeDigest,
+      message: "regular commit",
+    };
+    const commitArt: CommitArtifact = {
+      ...commitUnsigned,
+      signatures: [
+        await signArtifactWebAuthn(repo.founder1.privateKey, commitUnsigned, {
+          rpId: RP_ID,
+          signerId: "founder-1",
+        }),
+      ],
+    };
+    const cRes = await verifyArtifact({ artifact: commitArt, state: repo.state });
+    expect(cRes.ok).toBe(true);
+    if (!cRes.ok) return;
+    const commitDigest = cRes.value.entry.digest;
+
+    // 12a. Unknown policy_ref digest -> BindingMismatch
+    const unknownPrNoteU = {
+      format: 1 as const,
+      kind: "note" as const,
+      bedstone_id: repo.bedstoneId,
+      policy_ref: "9".repeat(64),
+      parents: [commitDigest],
+      signed_at: T0 + 2000,
+      body: "unknown policy_ref",
+    };
+    const rUnknown = await verifyArtifact({
+      artifact: {
+        ...unknownPrNoteU,
+        signatures: [await mustSignEd25519(repo.agent, "agent-1", unknownPrNoteU)],
+      },
+      state: cRes.value.state,
+    });
+    expect(rUnknown.ok).toBe(false);
+    if (!rUnknown.ok) {
+      expect(rUnknown.error.code).toBe("BindingMismatch");
+      expect(rUnknown.error.field).toBe("policy_ref");
+    }
+
+    // 12b. policy_ref pointing to a non-policy artifact (commit) -> BindingMismatch
+    const nonPolicyPrNoteU = {
+      ...unknownPrNoteU,
+      policy_ref: commitDigest,
+    };
+    const rNonPolicy = await verifyArtifact({
+      artifact: {
+        ...nonPolicyPrNoteU,
+        signatures: [await mustSignEd25519(repo.agent, "agent-1", nonPolicyPrNoteU)],
+      },
+      state: cRes.value.state,
+    });
+    expect(rNonPolicy.ok).toBe(false);
+    if (!rNonPolicy.ok) {
+      expect(rNonPolicy.error.code).toBe("BindingMismatch");
+      expect(rNonPolicy.error.field).toBe("policy_ref");
+    }
+
+    // 12c. Update policy on separate "policy" ref revoking agent-1
+    const revokePolicyU: PolicyManifestUnsigned = {
+      format: 1,
+      kind: "policy",
+      bedstone_id: repo.bedstoneId,
+      ref: "policy",
+      parents: [repo.inceptionDigest],
+      policy_ref: repo.inceptionDigest,
+      signed_at: T0 + 3000,
+      policy: {
+        ...repo.initialPolicy,
+        signers: {
+          ...repo.initialPolicy.signers,
+          "agent-1": {
+            ...repo.initialPolicy.signers["agent-1"]!,
+            revoked: true,
+            revokedAt: T0 + 3000,
+          },
+        },
+      },
+      reason: "Revoke agent-1 on policy ref",
+    };
+    const revokePolicy: PolicyArtifact = {
+      ...revokePolicyU,
+      signatures: [
+        await signArtifactWebAuthn(repo.founder1.privateKey, revokePolicyU, {
+          rpId: RP_ID,
+          signerId: "founder-1",
+        }),
+      ],
+    };
+    const pRes = await verifyArtifact({
+      artifact: revokePolicy,
+      state: cRes.value.state,
+    });
+    expect(pRes.ok).toBe(true);
+    if (!pRes.ok) return;
+    const newPolicyDigest = pRes.value.entry.digest;
+    expect(pRes.value.state.activePolicyDigest).toBe(newPolicyDigest);
+
+    // 12d. Live ingestion (mode: "live" / requireActivePolicyHead) rejects stale policy_ref -> BindingMismatch
+    const stalePrStageU: StageManifestUnsigned = {
+      format: 1,
+      kind: "stage",
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.inceptionDigest, // stale! activePolicyDigest is newPolicyDigest
+      stage_id: "stale-policy-ref",
+      base_commit: commitDigest,
+      parents: [commitDigest],
+      signed_at: T0 + 4000,
+      tree: t1.tree,
+      tree_digest: t1.treeDigest,
+      summary: "Attempt with stale policy_ref",
+    };
+    const stalePrStage: StageArtifact = {
+      ...stalePrStageU,
+      signatures: [await mustSignEd25519(repo.agent, "agent-1", stalePrStageU)],
+    };
+    const rLiveStale = await verifyArtifact(
+      { artifact: stalePrStage, state: pRes.value.state },
+      { mode: "live", ports: { clock: createFixedClock(T0 + 4000) } },
+    );
+    expect(rLiveStale.ok).toBe(false);
+    if (!rLiveStale.ok) {
+      expect(rLiveStale.error.code).toBe("BindingMismatch");
+      expect(rLiveStale.error.field).toBe("policy_ref");
+    }
+
+    // 12e. Committed branch artifact with policy_ref not matching parents[0] active policy -> BindingMismatch
+    const badBranchPrCommitU = {
+      format: 1 as const,
+      kind: "commit" as const,
+      bedstone_id: repo.bedstoneId,
+      ref: "main",
+      parents: [commitDigest], // main parent's active policy is inceptionDigest, NOT newPolicyDigest
+      policy_ref: newPolicyDigest,
+      signed_at: T0 + 4500,
+      tree: t1.tree,
+      tree_digest: t1.treeDigest,
+      message: "mismatched branch policy_ref",
+    };
+    const rBadBranchPr = await verifyArtifact({
+      artifact: {
+        ...badBranchPrCommitU,
+        signatures: [
+          await signArtifactWebAuthn(
+            repo.founder1.privateKey,
+            badBranchPrCommitU,
+            { rpId: RP_ID, signerId: "founder-1" },
+          ),
+        ],
+      },
+      state: pRes.value.state,
+    });
+    expect(rBadBranchPr.ok).toBe(false);
+    if (!rBadBranchPr.ok) {
+      expect(rBadBranchPr.error.code).toBe("BindingMismatch");
+      expect(rBadBranchPr.error.field).toBe("policy_ref");
+    }
+
+    // 12f. Offline verification of historical note pinned to inceptionDigest before revocation passes cleanly!
+    const historicalNoteU = {
+      format: 1 as const,
+      kind: "note" as const,
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.inceptionDigest,
+      parents: [commitDigest],
+      signed_at: T0 + 2500,
+      body: "Historical note before revocation",
+    };
+    const historicalNote: SignedArtifact = {
+      ...historicalNoteU,
+      signatures: [await mustSignEd25519(repo.agent, "agent-1", historicalNoteU)],
+    };
+    const offlineReplay = await verifyRepository({
+      expectedBedstoneId: repo.bedstoneId,
+      artifacts: [repo.inception, commitArt, historicalNote, revokePolicy],
+    });
+    expect(offlineReplay.ok).toBe(true);
   });
 });

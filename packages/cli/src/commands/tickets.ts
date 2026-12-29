@@ -174,7 +174,8 @@ export async function runTicketsCommand(
     key: { type: "string", multiple: true },
     "signature-file": { type: "string", multiple: true },
     parent: { type: "string" },
-    "created-at": { type: "string" },
+    "policy-ref": { type: "string" },
+    "signed-at": { type: "string" },
   });
   if (!parsed.ok) return parsed;
   const { values, positionals } = parsed.value;
@@ -209,8 +210,8 @@ export async function runTicketsCommand(
   const fields =
     Object.keys(fieldsRes.value).length > 0 ? fieldsRes.value : undefined;
 
-  const createdAtRes = parseIntFlag(values["created-at"], "created-at", 0);
-  if (!createdAtRes.ok) return createdAtRes;
+  const signedAtRes = parseIntFlag(values["signed-at"], "signed-at", 0);
+  if (!signedAtRes.ok) return signedAtRes;
 
   const repoRes = await loadRepoForWrite(globals, io);
   if (!repoRes.ok) return repoRes;
@@ -246,12 +247,23 @@ export async function runTicketsCommand(
     });
   }
 
+  let policyRef = state.activePolicyDigest;
+  if (typeof values["policy-ref"] === "string") {
+    const resolvedPolicy = resolveArtifactDigestPrefix(
+      state,
+      values["policy-ref"],
+    );
+    if (!resolvedPolicy.ok) return err(resolvedPolicy.error);
+    policyRef = resolvedPolicy.digest;
+  }
+
   const unsigned: TicketDeltaManifestUnsigned = {
     format: FORMAT_VERSION,
     kind: "ticket_delta",
     bedstone_id: state.bedstoneId,
+    policy_ref: policyRef,
     parents: [parentDigest],
-    created_at: createdAtRes.value ?? io.now(),
+    signed_at: signedAtRes.value ?? io.now(),
     ticket_id: ticketId,
     ...(title !== undefined ? { title } : {}),
     ...(status !== undefined ? { status } : {}),

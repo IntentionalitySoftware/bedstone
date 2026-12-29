@@ -10,7 +10,17 @@ import {
 } from "./jcs.js";
 import { createWebCryptoPort, type CryptoPort } from "./ports.js";
 import { err, ok, type BedstoneError, type Result } from "./result.js";
-import type { Ed25519Signature, UnsignedArtifact } from "./types.js";
+import type {
+  EcdsaP256PublicKeyJwk,
+  Ed25519PublicKeyJwk,
+  Ed25519Signature,
+  UnsignedArtifact,
+} from "./types.js";
+import {
+  isValidOriginForRpId,
+  isValidRpId,
+  validateSignerPublicKey,
+} from "./validators.js";
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
@@ -18,6 +28,7 @@ export interface GeneratedEd25519KeyPair {
   readonly publicKey: CryptoKey;
   readonly privateKey: CryptoKey;
   readonly publicKeyBase64Url: string;
+  readonly publicKeyJwk: Ed25519PublicKeyJwk;
 }
 
 export async function generateEd25519KeyPair(): Promise<GeneratedEd25519KeyPair> {
@@ -28,10 +39,16 @@ export async function generateEd25519KeyPair(): Promise<GeneratedEd25519KeyPair>
   const rawPub = new Uint8Array(
     await globalThis.crypto.subtle.exportKey("raw", pair.publicKey),
   );
+  const publicKeyBase64Url = bytesToBase64Url(rawPub);
   return {
     publicKey: pair.publicKey,
     privateKey: pair.privateKey,
-    publicKeyBase64Url: bytesToBase64Url(rawPub),
+    publicKeyBase64Url,
+    publicKeyJwk: {
+      kty: "OKP",
+      crv: "Ed25519",
+      x: publicKeyBase64Url,
+    },
   };
 }
 
@@ -42,6 +59,33 @@ export async function exportEd25519PublicKeyBase64Url(
     await globalThis.crypto.subtle.exportKey("raw", publicKey),
   );
   return bytesToBase64Url(raw);
+}
+
+export async function exportEd25519PublicKeyJwk(
+  publicKey: CryptoKey,
+): Promise<Ed25519PublicKeyJwk> {
+  const x = await exportEd25519PublicKeyBase64Url(publicKey);
+  return { kty: "OKP", crv: "Ed25519", x };
+}
+
+export async function exportEcdsaP256PublicKeyJwk(
+  publicKey: CryptoKey,
+): Promise<EcdsaP256PublicKeyJwk> {
+  const jwk = await globalThis.crypto.subtle.exportKey("jwk", publicKey);
+  if (
+    jwk.kty !== "EC" ||
+    jwk.crv !== "P-256" ||
+    typeof jwk.x !== "string" ||
+    typeof jwk.y !== "string"
+  ) {
+    throw new Error("Key is not an exportable ECDSA P-256 public key");
+  }
+  return {
+    kty: "EC",
+    crv: "P-256",
+    x: jwk.x,
+    y: jwk.y,
+  };
 }
 
 export async function importEd25519PublicKeyBase64Url(
@@ -64,6 +108,31 @@ export async function importEd25519PublicKeyBase64Url(
   }
 }
 
+export async function importEd25519PublicKey(
+  publicKey: string | Ed25519PublicKeyJwk,
+  cryptoPort?: CryptoPort,
+): Promise<Result<CryptoKey, BedstoneError>> {
+  if (typeof publicKey === "string") {
+    return importEd25519PublicKeyBase64Url(publicKey, cryptoPort);
+  }
+  const validRes = validateSignerPublicKey("ed25519", publicKey, "public_key");
+  if (!validRes.ok) {
+    return validRes;
+  }
+  const port = cryptoPort ?? createWebCryptoPort();
+  try {
+    const key = await port.importEd25519PublicKey(
+      validRes.value as Ed25519PublicKeyJwk,
+    );
+    return ok(key);
+  } catch {
+    return err({
+      code: "InvalidManifest",
+      message: "Invalid Ed25519 JWK public key",
+    });
+  }
+}
+
 export async function importEcdsaP256PublicKeyBase64Url(
   publicKeyBase64Url: string,
   cryptoPort?: CryptoPort,
@@ -80,6 +149,35 @@ export async function importEcdsaP256PublicKeyBase64Url(
     return err({
       code: "InvalidManifest",
       message: "Invalid ECDSA P-256 public key bytes",
+    });
+  }
+}
+
+export async function importEcdsaP256PublicKey(
+  publicKey: string | EcdsaP256PublicKeyJwk,
+  cryptoPort?: CryptoPort,
+): Promise<Result<CryptoKey, BedstoneError>> {
+  if (typeof publicKey === "string") {
+    return importEcdsaP256PublicKeyBase64Url(publicKey, cryptoPort);
+  }
+  const validRes = validateSignerPublicKey(
+    "webauthn-es256",
+    publicKey,
+    "public_key",
+  );
+  if (!validRes.ok) {
+    return validRes;
+  }
+  const port = cryptoPort ?? createWebCryptoPort();
+  try {
+    const key = await port.importEcdsaP256PublicKey(
+      validRes.value as EcdsaP256PublicKeyJwk,
+    );
+    return ok(key);
+  } catch {
+    return err({
+      code: "InvalidManifest",
+      message: "Invalid ECDSA P-256 JWK public key",
     });
   }
 }
@@ -106,22 +204,33 @@ export async function signEd25519(
   }
 }
 
+function isCryptoKey(val: unknown): val is CryptoKey {
+  return (
+    typeof val === "object" &&
+    val !== null &&
+    "type" in val &&
+    "algorithm" in val &&
+    "extractable" in val &&
+    "usages" in val
+  );
+}
+
 export async function verifyEd25519(
-  publicKey: CryptoKey | string,
+  publicKey: CryptoKey | string | Ed25519PublicKeyJwk,
   data: string | Uint8Array,
   signatureBase64Url: string,
   cryptoPort?: CryptoPort,
 ): Promise<Result<boolean, BedstoneError>> {
   const port = cryptoPort ?? createWebCryptoPort();
   let key: CryptoKey;
-  if (typeof publicKey === "string") {
-    const imported = await importEd25519PublicKeyBase64Url(publicKey, port);
+  if (isCryptoKey(publicKey)) {
+    key = publicKey;
+  } else {
+    const imported = await importEd25519PublicKey(publicKey, port);
     if (!imported.ok) {
       return imported;
     }
     key = imported.value;
-  } else {
-    key = publicKey;
   }
   const sigRes = base64UrlToBytes(signatureBase64Url);
   if (!sigRes.ok) {
@@ -237,6 +346,23 @@ export function p1363ToDerSignature(
   return ok(out);
 }
 
+const P256_ORDER_BYTES = new Uint8Array([
+  0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+  0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+  0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84,
+  0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+]);
+
+function isLessThanP256Order(bytes32: Uint8Array): boolean {
+  for (let i = 0; i < 32; i++) {
+    const a = bytes32[i]!;
+    const b = P256_ORDER_BYTES[i]!;
+    if (a < b) return true;
+    if (a > b) return false;
+  }
+  return false;
+}
+
 function readDerInt32(
   der: Uint8Array,
   offset: number,
@@ -291,6 +417,12 @@ function readDerInt32(
   }
   const padded = new Uint8Array(32);
   padded.set(stripped, 32 - stripped.length);
+  if (!isLessThanP256Order(padded)) {
+    return err({
+      code: "InvalidManifest",
+      message: "ASN.1 DER INTEGER exceeds NIST P-256 curve order",
+    });
+  }
   return ok({ value: padded, nextOffset: offset + 2 + len });
 }
 
@@ -336,11 +468,14 @@ export function derToP1363Signature(
 export interface VerifyWebAuthnAssertionInput {
   readonly artifactDigest: string;
   readonly rpId: string;
-  readonly publicKey: CryptoKey | string;
+  /** Repository's allowed WebAuthn origins from inception manifest (V5). */
+  readonly allowedOrigins?: readonly string[];
+  readonly publicKey: CryptoKey | string | EcdsaP256PublicKeyJwk;
   readonly authenticatorData: Uint8Array | string;
   readonly clientDataJSON: Uint8Array | string;
   readonly signature: Uint8Array | string;
   readonly deviceBoundOnly?: boolean;
+  /** Optional single expected origin (must also be in allowedOrigins when both are provided). */
   readonly expectedOrigin?: string;
   readonly signerId?: string;
 }
@@ -400,10 +535,10 @@ export async function verifyWebAuthnAssertion(
     return challengeRes;
   }
 
-  if (typeof input.rpId !== "string" || input.rpId.length === 0) {
+  if (!isValidRpId(input.rpId)) {
     return err({
       code: "InvalidManifest",
-      message: "rpId must be a non-empty string",
+      message: "rpId must be a valid WebAuthn effective domain",
     });
   }
 
@@ -485,10 +620,37 @@ export async function verifyWebAuthnAssertion(
     });
   }
 
+  const originVal = clientData["origin"];
+  if (typeof originVal !== "string" || !isValidOriginForRpId(originVal, input.rpId)) {
+    return err({
+      code: "BindingMismatch",
+      message: `WebAuthn clientDataJSON.origin "${String(originVal)}" is invalid or inconsistent with rp_id "${input.rpId}"`,
+      artifactDigest: input.artifactDigest,
+      field: "clientDataJSON.origin",
+      expected: input.allowedOrigins?.join(",") ?? input.expectedOrigin ?? `https://${input.rpId}`,
+      actual: typeof originVal === "string" ? originVal : undefined,
+    });
+  }
+
+  if (input.allowedOrigins !== undefined) {
+    if (
+      input.allowedOrigins.length === 0 ||
+      !input.allowedOrigins.includes(originVal)
+    ) {
+      return err({
+        code: "BindingMismatch",
+        message: `WebAuthn clientDataJSON.origin "${originVal}" is not in repository allowed_origins`,
+        artifactDigest: input.artifactDigest,
+        field: "clientDataJSON.origin",
+        expected: input.allowedOrigins.join(","),
+        actual: originVal,
+      });
+    }
+  }
+
   if (
     input.expectedOrigin !== undefined &&
-    (typeof clientData["origin"] !== "string" ||
-      clientData["origin"] !== input.expectedOrigin)
+    originVal !== input.expectedOrigin
   ) {
     return err({
       code: "BindingMismatch",
@@ -496,7 +658,7 @@ export async function verifyWebAuthnAssertion(
       artifactDigest: input.artifactDigest,
       field: "clientDataJSON.origin",
       expected: input.expectedOrigin,
-      actual: typeof clientData["origin"] === "string" ? clientData["origin"] : undefined,
+      actual: originVal,
     });
   }
 
@@ -540,55 +702,40 @@ export async function verifyWebAuthnAssertion(
     });
   }
 
-  // 4. Import public key
+  // 4. Import public key (WebCrypto JWK or raw/SPKI base64url)
   let pubKey: CryptoKey;
-  if (typeof input.publicKey === "string") {
-    const imported = await importEcdsaP256PublicKeyBase64Url(
-      input.publicKey,
-      port,
-    );
+  if (isCryptoKey(input.publicKey)) {
+    pubKey = input.publicKey;
+  } else {
+    const imported = await importEcdsaP256PublicKey(input.publicKey, port);
     if (!imported.ok) {
       return imported;
     }
     pubKey = imported.value;
-  } else {
-    pubKey = input.publicKey;
   }
 
-  // 5. Compute signed payload: authenticatorData || sha256(clientDataJSON)
+  // 5. Strictly convert ASN.1 DER signature -> 64-byte IEEE P1363 (r || s)
+  const derConverted = derToP1363Signature(rawSig);
+  if (!derConverted.ok) {
+    return err({
+      code: "InvalidManifest",
+      message: `Malformed ASN.1 DER WebAuthn signature: ${derConverted.error.message}`,
+      artifactDigest: input.artifactDigest,
+      path: "signature",
+    });
+  }
+
+  // 6. Compute signed payload: authenticatorData || sha256(clientDataJSON) and verify ECDSA P-256
   const clientDataHash = await port.sha256(clientDataBytes);
   const signedPayload = new Uint8Array(authData.byteLength + clientDataHash.byteLength);
   signedPayload.set(authData, 0);
   signedPayload.set(clientDataHash, authData.byteLength);
 
-  // 6. Verify ECDSA P-256 signature (supporting ASN.1 DER and raw 64-byte IEEE P1363)
-  const candidates: Uint8Array[] = [];
-  const derConverted = derToP1363Signature(rawSig);
-  if (derConverted.ok) {
-    candidates.push(derConverted.value);
-  }
-  if (rawSig.byteLength === 64) {
-    candidates.push(rawSig);
-  }
-  if (candidates.length === 0) {
-    return err({
-      code: "BindingMismatch",
-      message: "WebAuthn ECDSA P-256 signature is neither valid ASN.1 DER nor 64-byte IEEE P1363",
-      artifactDigest: input.artifactDigest,
-      field: "signature",
-    });
-  }
-
   let verified = false;
-  for (const p1363 of candidates) {
-    try {
-      if (await port.verifyEcdsaP256(pubKey, p1363, signedPayload)) {
-        verified = true;
-        break;
-      }
-    } catch {
-      // try next candidate
-    }
+  try {
+    verified = await port.verifyEcdsaP256(pubKey, derConverted.value, signedPayload);
+  } catch {
+    verified = false;
   }
 
   if (!verified) {

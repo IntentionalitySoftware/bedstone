@@ -20,11 +20,11 @@ import { mintTestToken } from "./helpers.js";
 const EXPECTED_JCS_SHA256 =
   "9a4738be179e9f140cff1f74eb5af5127c80d8f810f5566754be16c5900298cb";
 const EXPECTED_DET_INCEPTION_DIGEST =
-  "ad525baeb4fb5e0177a5f1d5528c255854ae62bc58c89d7055ffb023ec528bf3";
+  "f23abe5edd55d0b1f8ffd3755836b07a5a34fa70dc9379916daf0359c9084cea";
 const EXPECTED_DET_BUNDLE_SHA256 =
-  "be30ad7403669517b5654aabe5bc08686506ead124794f52050f51bdc62cb361";
+  "a443fe69be5a63098a761cf046ff0c44ce5d98cc246b147ee8db4bd628243f61";
 const EXPECTED_DET_VERIFIED_PROJECTION_SHA256 =
-  "3e1ac89c128460b38264a80eb829879c3e82e5ea7f72a2c5fc2e944a100e2915";
+  "e749e212f52a2a90c523677f730e8e58b8829eae13cb2dd0884c9f96a891a1a6";
 
 const FIXED_ED25519_PKCS8_HEX =
   "302e020100300506032b657004220420" +
@@ -96,9 +96,9 @@ describe("Section 7.4 Cloudflare Workers (workerd) Cross-Runtime Parity", () => 
     const inceptionUnsigned: InceptionManifestUnsigned = {
       format: 1,
       kind: "inception",
-      parents: [],
-      created_at: 1767000000000,
+      signed_at: 1767000000000,
       rp_id: "bedstone.dev",
+      allowed_origins: ["https://bedstone.dev"],
       policy: {
         signers: {
           founder: {

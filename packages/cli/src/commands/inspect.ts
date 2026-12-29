@@ -58,6 +58,8 @@ export async function runInspectCommand(
     bedstoneId: state.bedstoneId,
     inceptionDigest: state.inceptionDigest,
     rpId: state.rpId,
+    allowedOrigins: state.allowedOrigins,
+    activePolicyDigest: state.activePolicyDigest,
     ref,
     refs: state.refs,
     heads: state.refs,
@@ -74,6 +76,8 @@ export async function runInspectCommand(
   const human = [
     `Repository: ${state.bedstoneId}`,
     `  rp_id:      ${state.rpId}`,
+    `  origins:    ${state.allowedOrigins.join(", ")}`,
+    `  policy_ref: ${state.activePolicyDigest}`,
     `  source:     ${source}`,
     `  projection: ${projectionDigest}`,
     `  refs:`,

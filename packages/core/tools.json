@@ -17,6 +17,18 @@
       "type": "string",
       "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$"
     },
+    "RpId": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9.-]{1,253}$"
+    },
+    "Origin": {
+      "type": "string",
+      "pattern": "^https?://[^\\s/]+$"
+    },
+    "TimestampMs": {
+      "type": "integer",
+      "minimum": 0
+    },
     "ArtifactKind": {
       "type": "string",
       "enum": [
@@ -40,6 +52,13 @@
         "stage",
         "observer",
         "approver"
+      ]
+    },
+    "VerificationMode": {
+      "type": "string",
+      "enum": [
+        "offline",
+        "live"
       ]
     },
     "BedstoneErrorCode": {
@@ -87,6 +106,67 @@
         "$ref": "#/$defs/FileEntry"
       }
     },
+    "Ed25519PublicKeyJwk": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kty",
+        "crv",
+        "x"
+      ],
+      "properties": {
+        "kty": {
+          "const": "OKP"
+        },
+        "crv": {
+          "const": "Ed25519"
+        },
+        "x": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "EcdsaP256PublicKeyJwk": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kty",
+        "crv",
+        "x",
+        "y"
+      ],
+      "properties": {
+        "kty": {
+          "const": "EC"
+        },
+        "crv": {
+          "const": "P-256"
+        },
+        "x": {
+          "type": "string",
+          "minLength": 1
+        },
+        "y": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "SignerPublicKey": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "$ref": "#/$defs/Ed25519PublicKeyJwk"
+        },
+        {
+          "$ref": "#/$defs/EcdsaP256PublicKeyJwk"
+        }
+      ]
+    },
     "SignerEntry": {
       "type": "object",
       "additionalProperties": false,
@@ -109,8 +189,7 @@
           ]
         },
         "public_key": {
-          "type": "string",
-          "minLength": 1
+          "$ref": "#/$defs/SignerPublicKey"
         },
         "credential_id": {
           "type": "string",
@@ -125,19 +204,16 @@
           }
         },
         "notBefore": {
-          "type": "integer",
-          "minimum": 0
+          "$ref": "#/$defs/TimestampMs"
         },
         "notAfter": {
-          "type": "integer",
-          "minimum": 0
+          "$ref": "#/$defs/TimestampMs"
         },
         "revoked": {
           "type": "boolean"
         },
         "revokedAt": {
-          "type": "integer",
-          "minimum": 0
+          "$ref": "#/$defs/TimestampMs"
         }
       }
     },
@@ -301,6 +377,63 @@
         }
       ]
     },
+    "InceptionManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "kind",
+        "signed_at",
+        "rp_id",
+        "allowed_origins",
+        "policy",
+        "signatures"
+      ],
+      "properties": {
+        "format": {
+          "const": 1
+        },
+        "kind": {
+          "const": "inception"
+        },
+        "signed_at": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "rp_id": {
+          "$ref": "#/$defs/RpId"
+        },
+        "allowed_origins": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/Origin"
+          }
+        },
+        "policy": {
+          "$ref": "#/$defs/Policy"
+        },
+        "initial_tree": {
+          "$ref": "#/$defs/FileTree"
+        },
+        "tree_digest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "metadata": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "signatures": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/ArtifactSignature"
+          }
+        }
+      }
+    },
     "BedstoneError": {
       "type": "object",
       "required": [
@@ -319,8 +452,60 @@
   },
   "tools": [
     {
+      "name": "bedstone_init_repository",
+      "description": "Create a signed inception root-of-trust artifact (omitting bedstone_id and parents) with rp_id, allowed_origins, and initial policy.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "rp_id",
+          "allowed_origins",
+          "signed_at",
+          "policy"
+        ],
+        "properties": {
+          "rp_id": {
+            "$ref": "#/$defs/RpId"
+          },
+          "allowed_origins": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "$ref": "#/$defs/Origin"
+            }
+          },
+          "signed_at": {
+            "$ref": "#/$defs/TimestampMs"
+          },
+          "policy": {
+            "$ref": "#/$defs/Policy"
+          },
+          "initial_tree": {
+            "$ref": "#/$defs/FileTree"
+          },
+          "tree_digest": {
+            "$ref": "#/$defs/Sha256Hex"
+          },
+          "metadata": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "signatures": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/$defs/ArtifactSignature"
+            }
+          }
+        }
+      }
+    },
+    {
       "name": "bedstone_verify_repository",
-      "description": "Verify a complete Bedstone repository artifact log from inception through V0–V7 and return its verified projection state.",
+      "description": "Verify a complete Bedstone repository artifact log from inception through V0–V7 (offline by default using artifact.signed_at) and return its verified projection state.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -338,15 +523,21 @@
               "type": "object"
             }
           },
+          "mode": {
+            "$ref": "#/$defs/VerificationMode"
+          },
           "verifyBlobs": {
             "type": "boolean"
+          },
+          "expectedOrigin": {
+            "$ref": "#/$defs/Origin"
           }
         }
       }
     },
     {
       "name": "bedstone_verify_artifact",
-      "description": "Verify a single signed Bedstone artifact against existing verified repository state (V0–V6).",
+      "description": "Verify a single signed Bedstone artifact against existing verified repository state (V0–V6), supporting both offline and live ingestion modes.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -366,6 +557,9 @@
           "expectedBedstoneId": {
             "$ref": "#/$defs/BedstoneId"
           },
+          "expectedPolicyRef": {
+            "$ref": "#/$defs/Sha256Hex"
+          },
           "expectedRef": {
             "$ref": "#/$defs/RefName"
           },
@@ -377,6 +571,68 @@
           },
           "expectedTargetDigest": {
             "$ref": "#/$defs/Sha256Hex"
+          },
+          "mode": {
+            "$ref": "#/$defs/VerificationMode"
+          },
+          "requireActivePolicyHead": {
+            "type": "boolean"
+          },
+          "expectedOrigin": {
+            "$ref": "#/$defs/Origin"
+          },
+          "verifyBlobs": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    {
+      "name": "bedstone_update_policy",
+      "description": "Append a signed policy artifact on a protected ref authorized by the parent policy quorum (V1/V2).",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "bedstone_id",
+          "ref",
+          "parents",
+          "signed_at",
+          "policy",
+          "signatures"
+        ],
+        "properties": {
+          "bedstone_id": {
+            "$ref": "#/$defs/BedstoneId"
+          },
+          "ref": {
+            "$ref": "#/$defs/RefName"
+          },
+          "parents": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/$defs/Sha256Hex"
+            }
+          },
+          "policy_ref": {
+            "$ref": "#/$defs/Sha256Hex"
+          },
+          "signed_at": {
+            "$ref": "#/$defs/TimestampMs"
+          },
+          "policy": {
+            "$ref": "#/$defs/Policy"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "signatures": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/$defs/ArtifactSignature"
+            }
           }
         }
       }
@@ -403,14 +659,17 @@
     },
     {
       "name": "bedstone_stage_proposal",
-      "description": "Create an ephemeral signed stage proposal referencing base_commit and proposed file tree without advancing committed refs.",
+      "description": "Create an ephemeral signed stage proposal referencing base_commit, mandatory policy_ref, and proposed file tree without advancing committed refs.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
         "required": [
           "bedstone_id",
+          "policy_ref",
           "stage_id",
           "base_commit",
+          "parents",
+          "signed_at",
           "tree",
           "tree_digest",
           "summary"
@@ -419,12 +678,25 @@
           "bedstone_id": {
             "$ref": "#/$defs/BedstoneId"
           },
+          "policy_ref": {
+            "$ref": "#/$defs/Sha256Hex"
+          },
           "stage_id": {
             "type": "string",
             "minLength": 1
           },
           "base_commit": {
             "$ref": "#/$defs/Sha256Hex"
+          },
+          "parents": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/$defs/Sha256Hex"
+            }
+          },
+          "signed_at": {
+            "$ref": "#/$defs/TimestampMs"
           },
           "tree": {
             "$ref": "#/$defs/FileTree"
@@ -447,7 +719,7 @@
     },
     {
       "name": "bedstone_promote_stage",
-      "description": "Promote a verified stage_digest onto a committed ref with parent-head CAS and promoter quorum signatures.",
+      "description": "Promote a verified stage_digest onto a committed ref with parent-head CAS, causal monotonicity (promote.signed_at >= stage.signed_at), and promoter quorum signatures.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -455,6 +727,7 @@
           "bedstone_id",
           "ref",
           "parents",
+          "signed_at",
           "stage_digest",
           "tree_digest",
           "signatures"
@@ -472,6 +745,12 @@
             "items": {
               "$ref": "#/$defs/Sha256Hex"
             }
+          },
+          "policy_ref": {
+            "$ref": "#/$defs/Sha256Hex"
+          },
+          "signed_at": {
+            "$ref": "#/$defs/TimestampMs"
           },
           "stage_digest": {
             "$ref": "#/$defs/Sha256Hex"
@@ -497,18 +776,23 @@
     },
     {
       "name": "bedstone_append_ticket_delta",
-      "description": "Append an immutable Fossil-style review ticket delta.",
+      "description": "Append an immutable Fossil-style review ticket delta pinned to a committed policy_ref.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
         "required": [
           "bedstone_id",
+          "policy_ref",
           "parents",
+          "signed_at",
           "ticket_id"
         ],
         "properties": {
           "bedstone_id": {
             "$ref": "#/$defs/BedstoneId"
+          },
+          "policy_ref": {
+            "$ref": "#/$defs/Sha256Hex"
           },
           "parents": {
             "type": "array",
@@ -516,6 +800,9 @@
             "items": {
               "$ref": "#/$defs/Sha256Hex"
             }
+          },
+          "signed_at": {
+            "$ref": "#/$defs/TimestampMs"
           },
           "ticket_id": {
             "type": "string",
@@ -552,18 +839,23 @@
     },
     {
       "name": "bedstone_append_note",
-      "description": "Append a timestamped tech note anchored to the repository DAG.",
+      "description": "Append a timestamped tech note anchored to the repository DAG and pinned to policy_ref.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
         "required": [
           "bedstone_id",
+          "policy_ref",
           "parents",
+          "signed_at",
           "body"
         ],
         "properties": {
           "bedstone_id": {
             "$ref": "#/$defs/BedstoneId"
+          },
+          "policy_ref": {
+            "$ref": "#/$defs/Sha256Hex"
           },
           "parents": {
             "type": "array",
@@ -571,6 +863,9 @@
             "items": {
               "$ref": "#/$defs/Sha256Hex"
             }
+          },
+          "signed_at": {
+            "$ref": "#/$defs/TimestampMs"
           },
           "title": {
             "type": "string"
@@ -597,13 +892,15 @@
     },
     {
       "name": "bedstone_append_alert",
-      "description": "Append a durable governance or security alert pinned to one or more target digests.",
+      "description": "Append a durable governance or security alert pinned to target digests and policy_ref.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
         "required": [
           "bedstone_id",
+          "policy_ref",
           "parents",
+          "signed_at",
           "severity",
           "code",
           "message",
@@ -613,12 +910,18 @@
           "bedstone_id": {
             "$ref": "#/$defs/BedstoneId"
           },
+          "policy_ref": {
+            "$ref": "#/$defs/Sha256Hex"
+          },
           "parents": {
             "type": "array",
             "minItems": 1,
             "items": {
               "$ref": "#/$defs/Sha256Hex"
             }
+          },
+          "signed_at": {
+            "$ref": "#/$defs/TimestampMs"
           },
           "severity": {
             "type": "string",
@@ -657,13 +960,15 @@
     },
     {
       "name": "bedstone_append_approval",
-      "description": "Append a standalone cryptographic approval sign-off over any target digest.",
+      "description": "Append a standalone cryptographic approval sign-off over any target digest pinned to policy_ref.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
         "required": [
           "bedstone_id",
+          "policy_ref",
           "parents",
+          "signed_at",
           "target_digest",
           "decision"
         ],
@@ -671,12 +976,18 @@
           "bedstone_id": {
             "$ref": "#/$defs/BedstoneId"
           },
+          "policy_ref": {
+            "$ref": "#/$defs/Sha256Hex"
+          },
           "parents": {
             "type": "array",
             "minItems": 1,
             "items": {
               "$ref": "#/$defs/Sha256Hex"
             }
+          },
+          "signed_at": {
+            "$ref": "#/$defs/TimestampMs"
           },
           "target_digest": {
             "$ref": "#/$defs/Sha256Hex"

@@ -48,10 +48,9 @@ export async function runVerifyCommand(
   const loadedRes = await loadAndVerifyTarget(target, globals.dir, io, {
     expectedBedstoneId,
     verifyOptions: {
+      mode: enforceClockWindow ? "live" : "offline",
       enforceClockWindow,
-      ports: {
-        clock: createFixedClock(io.now()),
-      },
+      ...(enforceClockWindow ? { ports: { clock: createFixedClock(io.now()) } } : {}),
     },
   });
   if (!loadedRes.ok) {
@@ -68,6 +67,8 @@ export async function runVerifyCommand(
     bedstoneId: state.bedstoneId,
     inceptionDigest: state.inceptionDigest,
     rpId: state.rpId,
+    allowedOrigins: state.allowedOrigins,
+    activePolicyDigest: state.activePolicyDigest,
     artifactCount: state.artifacts.length,
     blobCount,
     refs: state.refs,
@@ -83,6 +84,8 @@ export async function runVerifyCommand(
     `VERIFIED ${state.bedstoneId}`,
     `  source:     ${source}`,
     `  rp_id:      ${state.rpId}`,
+    `  origins:    ${state.allowedOrigins.join(", ")}`,
+    `  policy_ref: ${state.activePolicyDigest}`,
     `  artifacts:  ${state.artifacts.length}`,
     `  blobs:      ${blobCount}`,
     `  signers:    ${policy.activeSignerCount} active / ${policy.signerCount} total (quorum k=${policy.promotionQuorum.k})`,

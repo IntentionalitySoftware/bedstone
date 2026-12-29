@@ -3,11 +3,13 @@ import {
   bytesToBase64Url,
   computeTreeDigest,
   digestManifest,
+  exportEcdsaP256PublicKeyJwk,
   generateEd25519KeyPair,
   p1363ToDerSignature,
   sha256Hex,
   signArtifactEd25519,
   utf8Encode,
+  type EcdsaP256PublicKeyJwk,
   type FileEntry,
   type FileTree,
   type GeneratedEd25519KeyPair,
@@ -18,6 +20,7 @@ import {
 export interface GeneratedP256KeyPair {
   readonly publicKey: CryptoKey;
   readonly privateKey: CryptoKey;
+  readonly publicKeyJwk: EcdsaP256PublicKeyJwk;
   readonly publicKeyRawBase64Url: string;
   readonly publicKeySpkiBase64Url: string;
 }
@@ -28,6 +31,7 @@ export async function generateP256KeyPair(): Promise<GeneratedP256KeyPair> {
     true,
     ["sign", "verify"],
   )) as CryptoKeyPair;
+  const publicKeyJwk = await exportEcdsaP256PublicKeyJwk(pair.publicKey);
   const raw = new Uint8Array(
     await globalThis.crypto.subtle.exportKey("raw", pair.publicKey),
   );
@@ -37,6 +41,7 @@ export async function generateP256KeyPair(): Promise<GeneratedP256KeyPair> {
   return {
     publicKey: pair.publicKey,
     privateKey: pair.privateKey,
+    publicKeyJwk,
     publicKeyRawBase64Url: bytesToBase64Url(raw),
     publicKeySpkiBase64Url: bytesToBase64Url(spki),
   };

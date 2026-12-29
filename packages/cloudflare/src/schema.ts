@@ -45,6 +45,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     digest TEXT PRIMARY KEY,
     stage_id TEXT NOT NULL,
     base_commit TEXT NOT NULL,
+    policy_ref TEXT NOT NULL,
     tree_json TEXT NOT NULL,
     tree_digest TEXT NOT NULL,
     summary TEXT NOT NULL,
@@ -72,6 +73,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   // Derived projection: tech notes
   `CREATE TABLE IF NOT EXISTS notes (
     digest TEXT PRIMARY KEY,
+    policy_ref TEXT NOT NULL,
     title TEXT,
     body TEXT NOT NULL,
     target_digests_json TEXT NOT NULL,
@@ -83,6 +85,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   // Derived projection: alerts
   `CREATE TABLE IF NOT EXISTS alerts (
     digest TEXT PRIMARY KEY,
+    policy_ref TEXT NOT NULL,
     severity TEXT NOT NULL,
     code TEXT NOT NULL,
     message TEXT NOT NULL,
@@ -98,6 +101,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   // Derived projection: standalone approvals
   `CREATE TABLE IF NOT EXISTS approvals (
     digest TEXT PRIMARY KEY,
+    policy_ref TEXT NOT NULL,
     target_digest TEXT NOT NULL,
     decision TEXT NOT NULL,
     scope TEXT,
@@ -111,10 +115,14 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     id INTEGER PRIMARY KEY CHECK (id = 1),
     bedstone_id TEXT NOT NULL,
     rp_id TEXT NOT NULL,
+    allowed_origins_json TEXT NOT NULL,
     inception_digest TEXT NOT NULL,
     active_policy_json TEXT NOT NULL,
+    active_policy_digest TEXT NOT NULL,
     policy_by_ref_json TEXT NOT NULL,
-    policy_at_artifact_json TEXT NOT NULL
+    policy_digest_by_ref_json TEXT NOT NULL,
+    policy_at_artifact_json TEXT NOT NULL,
+    policy_digest_at_artifact_json TEXT NOT NULL
   )`,
 
   // Derived projection: FTS5 full-text search index over files, tickets, notes, alerts, stages

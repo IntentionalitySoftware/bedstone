@@ -1,6 +1,12 @@
-import { dirname, resolve } from "node:path";
+import { execFile } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
+
+const execFileAsync = promisify(execFile);
 import { unstable_startWorker } from "wrangler";
 import {
   bytesToBase64Url,
@@ -34,6 +40,7 @@ import {
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WRANGLER_CONFIG = resolve(__dirname, "../wrangler.toml");
+const CLI_BIN = resolve(__dirname, "../../cli/dist/bin.js");
 
 describe("Node 24 Offline Bundle Verification (exported from real BedstoneDO in workerd)", () => {
   it("verifies a full multi-attempt R2-spillover bundle exported from workerd completely offline in Node 24", async () => {
@@ -77,15 +84,15 @@ describe("Node 24 Offline Bundle Verification (exported from real BedstoneDO in 
       const incU: InceptionManifestUnsigned = {
         format: 1,
         kind: "inception",
-        parents: [],
-        created_at: t0,
+        signed_at: t0,
         rp_id: "bedstone.dev",
+        allowed_origins: ["https://bedstone.dev"],
         policy: {
           signers: {
             "founder-passkey": {
               id: "founder-passkey",
               algorithm: "webauthn-es256",
-              public_key: founder.publicKeyRawBase64Url,
+              public_key: founder.publicKeyJwk,
               roles: ["promoter", "steward", "contributor"],
             },
           },
@@ -154,19 +161,19 @@ describe("Node 24 Offline Bundle Verification (exported from real BedstoneDO in 
         bedstone_id: expectedBedstoneId,
         ref: "main",
         parents: [incDigest],
-        created_at: t0 + 50,
+        signed_at: t0 + 50,
         policy: {
           signers: {
             "founder-passkey": {
               id: "founder-passkey",
               algorithm: "webauthn-es256",
-              public_key: founder.publicKeyRawBase64Url,
+              public_key: founder.publicKeyJwk,
               roles: ["promoter", "steward", "contributor"],
             },
             "attempt-1": {
               id: "attempt-1",
               algorithm: "ed25519",
-              public_key: attempt1.publicKeyBase64Url,
+              public_key: attempt1.publicKeyJwk,
               roles: ["stage", "contributor"],
               notBefore: t0 - 5_000,
               notAfter: t0 + 120_000,
@@ -260,7 +267,8 @@ describe("Node 24 Offline Bundle Verification (exported from real BedstoneDO in 
         stage_id: "offline-stage-1",
         base_commit: mainHead,
         parents: [mainHead],
-        created_at: t0 + 100,
+        policy_ref: mainHead,
+        signed_at: t0 + 100,
         tree: tree1.tree,
         tree_digest: tree1.treeDigest,
         summary: "Attempt 1 SeedSpec",
@@ -302,7 +310,8 @@ describe("Node 24 Offline Bundle Verification (exported from real BedstoneDO in 
         stage_id: "offline-stage-2",
         base_commit: mainHead,
         parents: [mainHead],
-        created_at: t0 + 110,
+        policy_ref: mainHead,
+        signed_at: t0 + 110,
         tree: tree2.tree,
         tree_digest: tree2.treeDigest,
         summary: "Attempt 2 SeedSpec",
@@ -342,7 +351,8 @@ describe("Node 24 Offline Bundle Verification (exported from real BedstoneDO in 
         kind: "ticket_delta",
         bedstone_id: expectedBedstoneId,
         parents: [mainHead],
-        created_at: t0 + 150,
+        policy_ref: mainHead,
+        signed_at: t0 + 150,
         ticket_id: "REV-OFFLINE-1",
         title: "Offline verification review",
         status: "resolved",
@@ -372,7 +382,8 @@ describe("Node 24 Offline Bundle Verification (exported from real BedstoneDO in 
         kind: "note",
         bedstone_id: expectedBedstoneId,
         parents: [mainHead],
-        created_at: t0 + 160,
+        policy_ref: mainHead,
+        signed_at: t0 + 160,
         title: "Offline audit note",
         body: "Exported bundle must verify in Node 24 with zero network access.",
         tags: ["offline"],
@@ -402,7 +413,7 @@ describe("Node 24 Offline Bundle Verification (exported from real BedstoneDO in 
         bedstone_id: expectedBedstoneId,
         ref: "main",
         parents: [mainHead],
-        created_at: t0 + 200,
+        signed_at: t0 + 200,
         stage_digest: stage1Digest,
         tree_digest: tree1.treeDigest,
         message: "Promote attempt-1",
@@ -437,7 +448,7 @@ describe("Node 24 Offline Bundle Verification (exported from real BedstoneDO in 
         bedstone_id: expectedBedstoneId,
         ref: "main",
         parents: [mainHead],
-        created_at: t0 + 210,
+        signed_at: t0 + 210,
         stage_digest: s2Json.value.digest,
         tree_digest: tree2.treeDigest,
       };
@@ -557,6 +568,33 @@ describe("Node 24 Offline Bundle Verification (exported from real BedstoneDO in 
     expect(decoded.value.blobs.has(attempt2LargeSha)).toBe(false);
     expect(verified.value.tickets["REV-OFFLINE-1"]?.status).toBe("resolved");
     expect(verified.value.notes.length).toBe(1);
+
+    // 10. ALSO run real offline `bedstone verify` CLI against the exported NDJSON bundle file
+    const tempDir = await mkdtemp(join(tmpdir(), "bedstone-cf-offline-"));
+    try {
+      const bundlePath = join(tempDir, "exported.ndjson");
+      await writeFile(bundlePath, exportedNdjson, "utf8");
+      const { stdout } = await execFileAsync(process.execPath, [
+        CLI_BIN,
+        "verify",
+        bundlePath,
+        "--json",
+      ]);
+      const cliOut = JSON.parse(stdout) as {
+        ok: boolean;
+        verified: boolean;
+        bedstoneId: string;
+        allowedOrigins: string[];
+        activePolicyDigest: string;
+      };
+      expect(cliOut.ok).toBe(true);
+      expect(cliOut.verified).toBe(true);
+      expect(cliOut.bedstoneId).toBe(expectedBedstoneId);
+      expect(cliOut.allowedOrigins).toEqual(["https://bedstone.dev"]);
+      expect(cliOut.activePolicyDigest).toBeTruthy();
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
   }, 30_000);
 
   it("verifies sub-60s capability tokens (HS256 and Ed25519) in Node 24", async () => {
