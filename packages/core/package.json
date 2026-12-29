@@ -1,0 +1,29 @@
+{
+  "name": "@bedstone/core",
+  "version": "0.0.1",
+  "description": "Zero-dependency cryptographic artifact DAG verification, RFC 8785 JCS, WebCrypto, reducer, diff, and streaming NDJSON bundle codec for Bedstone.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./tools.json": "./tools.json"
+  },
+  "files": [
+    "dist",
+    "tools.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  }
+}

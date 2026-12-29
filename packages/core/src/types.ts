@@ -1,0 +1,389 @@
+export const FORMAT_VERSION = 1 as const;
+
+export const ARTIFACT_KINDS = [
+  "inception",
+  "policy",
+  "commit",
+  "stage",
+  "promote",
+  "ticket_delta",
+  "note",
+  "alert",
+  "approval",
+] as const;
+
+export type ArtifactKind = (typeof ARTIFACT_KINDS)[number];
+
+export const ROLES = [
+  "promoter",
+  "steward",
+  "contributor",
+  "stage",
+  "observer",
+  "approver",
+] as const;
+
+export type Role = (typeof ROLES)[number];
+
+export const KEY_ALGORITHMS = ["ed25519", "webauthn-es256"] as const;
+
+export type KeyAlgorithm = (typeof KEY_ALGORITHMS)[number];
+
+export const TICKET_STATUSES = [
+  "open",
+  "in_progress",
+  "blocked",
+  "resolved",
+  "closed",
+] as const;
+
+export type TicketStatus = (typeof TICKET_STATUSES)[number];
+
+export const ALERT_SEVERITIES = [
+  "info",
+  "low",
+  "medium",
+  "high",
+  "critical",
+] as const;
+
+export type AlertSeverity = (typeof ALERT_SEVERITIES)[number];
+
+export const APPROVAL_DECISIONS = ["approved", "rejected"] as const;
+
+export type ApprovalDecision = (typeof APPROVAL_DECISIONS)[number];
+
+export interface FileEntry {
+  readonly sha256: string;
+  readonly size: number;
+  readonly mode: string;
+}
+
+export type FileTree = Readonly<Record<string, FileEntry>>;
+
+export interface SignerEntry {
+  readonly id: string;
+  readonly algorithm: KeyAlgorithm;
+  /** Base64url-encoded raw 32-byte Ed25519 key, or uncompressed 65-byte P-256 point / SPKI DER key. */
+  readonly public_key: string;
+  readonly credential_id?: string;
+  readonly roles: readonly Role[];
+  /** Inclusive epoch ms lower bound for key validity. */
+  readonly notBefore?: number;
+  /** Inclusive epoch ms upper bound for key validity. */
+  readonly notAfter?: number;
+  /** When true, key is revoked under this policy. */
+  readonly revoked?: boolean;
+  /** Optional epoch ms revocation timestamp. */
+  readonly revokedAt?: number;
+}
+
+export interface QuorumRule {
+  readonly k: number;
+  readonly roles?: readonly Role[];
+  readonly distinctFromAuthor?: boolean;
+}
+
+export interface PathRule {
+  readonly prefix: string;
+  readonly allowedRoles: readonly Role[];
+}
+
+export interface Policy {
+  readonly signers: Readonly<Record<string, SignerEntry>>;
+  readonly promotionQuorum: QuorumRule;
+  readonly policyQuorum?: QuorumRule;
+  readonly protectedRefs?: readonly string[];
+  readonly commitRolesByRef?: Readonly<Record<string, readonly Role[]>>;
+  readonly pathRules?: readonly PathRule[];
+  readonly kindRoles?: Readonly<Partial<Record<ArtifactKind, readonly Role[]>>>;
+  readonly deviceBoundOnly?: boolean;
+}
+
+export interface Ed25519Signature {
+  readonly algorithm: "ed25519";
+  readonly signer_id: string;
+  /** Base64url 64-byte Ed25519 signature over UTF-8 bytes of artifact_digest. */
+  readonly signature: string;
+}
+
+export interface WebAuthnEs256Signature {
+  readonly algorithm: "webauthn-es256";
+  readonly signer_id: string;
+  readonly credential_id?: string;
+  /** Base64url WebAuthn authenticatorData bytes (>= 37 bytes). */
+  readonly authenticator_data: string;
+  /** Base64url UTF-8 JSON bytes of clientDataJSON. */
+  readonly client_data_json: string;
+  /** Base64url ECDSA P-256 signature (ASN.1 DER or raw 64-byte IEEE P1363). */
+  readonly signature: string;
+}
+
+export type ArtifactSignature = Ed25519Signature | WebAuthnEs256Signature;
+
+export interface InceptionManifestUnsigned {
+  readonly format: typeof FORMAT_VERSION;
+  readonly kind: "inception";
+  readonly parents: readonly [];
+  readonly created_at: number;
+  readonly rp_id: string;
+  readonly policy: Policy;
+  readonly initial_tree?: FileTree;
+  readonly tree_digest?: string;
+  readonly metadata?: Readonly<Record<string, string>>;
+}
+
+export interface PolicyManifestUnsigned {
+  readonly format: typeof FORMAT_VERSION;
+  readonly kind: "policy";
+  readonly bedstone_id: string;
+  readonly ref: string;
+  readonly parents: readonly string[];
+  readonly created_at: number;
+  readonly policy: Policy;
+  readonly reason?: string;
+}
+
+export interface CommitManifestUnsigned {
+  readonly format: typeof FORMAT_VERSION;
+  readonly kind: "commit";
+  readonly bedstone_id: string;
+  readonly ref: string;
+  readonly parents: readonly string[];
+  readonly created_at: number;
+  readonly tree: FileTree;
+  readonly tree_digest: string;
+  readonly message: string;
+  readonly trailers?: Readonly<Record<string, string>>;
+}
+
+export interface StageManifestUnsigned {
+  readonly format: typeof FORMAT_VERSION;
+  readonly kind: "stage";
+  readonly bedstone_id: string;
+  readonly stage_id: string;
+  readonly base_commit: string;
+  readonly parents: readonly string[];
+  readonly created_at: number;
+  readonly tree: FileTree;
+  readonly tree_digest: string;
+  readonly summary: string;
+  readonly ttl_ms?: number;
+  readonly target_ref?: string;
+}
+
+export interface PromoteManifestUnsigned {
+  readonly format: typeof FORMAT_VERSION;
+  readonly kind: "promote";
+  readonly bedstone_id: string;
+  readonly ref: string;
+  readonly parents: readonly string[];
+  readonly created_at: number;
+  readonly stage_digest: string;
+  readonly tree?: FileTree;
+  readonly tree_digest: string;
+  readonly message?: string;
+}
+
+export type TicketFieldValue = string | number | boolean | null;
+
+export interface TicketDeltaManifestUnsigned {
+  readonly format: typeof FORMAT_VERSION;
+  readonly kind: "ticket_delta";
+  readonly bedstone_id: string;
+  readonly parents: readonly string[];
+  readonly created_at: number;
+  readonly ticket_id: string;
+  readonly title?: string;
+  readonly status?: TicketStatus;
+  readonly fields?: Readonly<Record<string, TicketFieldValue>>;
+  readonly linked_digests?: readonly string[];
+  readonly comment?: string;
+}
+
+export interface NoteManifestUnsigned {
+  readonly format: typeof FORMAT_VERSION;
+  readonly kind: "note";
+  readonly bedstone_id: string;
+  readonly parents: readonly string[];
+  readonly created_at: number;
+  readonly title?: string;
+  readonly body: string;
+  readonly target_digests?: readonly string[];
+  readonly tags?: readonly string[];
+}
+
+export interface AlertManifestUnsigned {
+  readonly format: typeof FORMAT_VERSION;
+  readonly kind: "alert";
+  readonly bedstone_id: string;
+  readonly parents: readonly string[];
+  readonly created_at: number;
+  readonly severity: AlertSeverity;
+  readonly code: string;
+  readonly message: string;
+  readonly target_digests: readonly string[];
+  readonly evidence_ref?: string;
+  readonly resolves_alert?: string;
+}
+
+export interface ApprovalManifestUnsigned {
+  readonly format: typeof FORMAT_VERSION;
+  readonly kind: "approval";
+  readonly bedstone_id: string;
+  readonly parents: readonly string[];
+  readonly created_at: number;
+  readonly target_digest: string;
+  readonly decision: ApprovalDecision;
+  readonly scope?: string;
+  readonly comment?: string;
+}
+
+export type UnsignedArtifact =
+  | InceptionManifestUnsigned
+  | PolicyManifestUnsigned
+  | CommitManifestUnsigned
+  | StageManifestUnsigned
+  | PromoteManifestUnsigned
+  | TicketDeltaManifestUnsigned
+  | NoteManifestUnsigned
+  | AlertManifestUnsigned
+  | ApprovalManifestUnsigned;
+
+export type WithSignatures<T extends UnsignedArtifact> = T & {
+  readonly signatures: readonly ArtifactSignature[];
+};
+
+export type InceptionArtifact = WithSignatures<InceptionManifestUnsigned>;
+export type PolicyArtifact = WithSignatures<PolicyManifestUnsigned>;
+export type CommitArtifact = WithSignatures<CommitManifestUnsigned>;
+export type StageArtifact = WithSignatures<StageManifestUnsigned>;
+export type PromoteArtifact = WithSignatures<PromoteManifestUnsigned>;
+export type TicketDeltaArtifact = WithSignatures<TicketDeltaManifestUnsigned>;
+export type NoteArtifact = WithSignatures<NoteManifestUnsigned>;
+export type AlertArtifact = WithSignatures<AlertManifestUnsigned>;
+export type ApprovalArtifact = WithSignatures<ApprovalManifestUnsigned>;
+
+export type SignedArtifact =
+  | InceptionArtifact
+  | PolicyArtifact
+  | CommitArtifact
+  | StageArtifact
+  | PromoteArtifact
+  | TicketDeltaArtifact
+  | NoteArtifact
+  | AlertArtifact
+  | ApprovalArtifact;
+
+export interface VerifiedArtifactEntry {
+  readonly seq: number;
+  readonly digest: string;
+  readonly artifact: SignedArtifact;
+  readonly verifiedSigners: readonly string[];
+}
+
+export interface StageProjection {
+  readonly digest: string;
+  readonly stageId: string;
+  readonly baseCommit: string;
+  readonly tree: FileTree;
+  readonly treeDigest: string;
+  readonly summary: string;
+  readonly authorIds: readonly string[];
+  readonly createdAt: number;
+  readonly ttlMs?: number;
+  readonly targetRef?: string;
+  readonly status: "open" | "promoted" | "superseded";
+  readonly promotedByDigest?: string;
+}
+
+export interface TicketComment {
+  readonly digest: string;
+  readonly authorIds: readonly string[];
+  readonly body: string;
+  readonly createdAt: number;
+}
+
+export interface TicketProjection {
+  readonly ticketId: string;
+  readonly title: string;
+  readonly status: TicketStatus;
+  readonly fields: Readonly<Record<string, TicketFieldValue>>;
+  readonly linkedDigests: readonly string[];
+  readonly comments: readonly TicketComment[];
+  readonly deltas: readonly string[];
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface NoteProjection {
+  readonly digest: string;
+  readonly title?: string;
+  readonly body: string;
+  readonly targetDigests: readonly string[];
+  readonly tags: readonly string[];
+  readonly authorIds: readonly string[];
+  readonly createdAt: number;
+}
+
+export interface AlertProjection {
+  readonly digest: string;
+  readonly severity: AlertSeverity;
+  readonly code: string;
+  readonly message: string;
+  readonly targetDigests: readonly string[];
+  readonly evidenceRef?: string;
+  readonly resolvesAlert?: string;
+  readonly resolved: boolean;
+  readonly resolvedByDigest?: string;
+  readonly authorIds: readonly string[];
+  readonly createdAt: number;
+}
+
+export interface ApprovalProjection {
+  readonly digest: string;
+  readonly targetDigest: string;
+  readonly decision: ApprovalDecision;
+  readonly scope?: string;
+  readonly comment?: string;
+  readonly approverIds: readonly string[];
+  readonly createdAt: number;
+}
+
+export interface RepoProjection {
+  readonly bedstoneId: string;
+  readonly rpId: string;
+  readonly refs: Readonly<Record<string, string>>;
+  readonly trees: Readonly<Record<string, FileTree>>;
+  readonly activePolicy: Policy;
+  readonly policyByRef: Readonly<Record<string, Policy>>;
+  readonly policyAtArtifact: Readonly<Record<string, Policy>>;
+  readonly stages: Readonly<Record<string, StageProjection>>;
+  readonly tickets: Readonly<Record<string, TicketProjection>>;
+  readonly notes: readonly NoteProjection[];
+  readonly alerts: Readonly<Record<string, AlertProjection>>;
+  readonly approvals: readonly ApprovalProjection[];
+}
+
+export interface VerifiedRepoState extends RepoProjection {
+  readonly inceptionDigest: string;
+  readonly artifacts: readonly VerifiedArtifactEntry[];
+  readonly artifactByDigest: Readonly<Record<string, VerifiedArtifactEntry>>;
+}
+
+export const BEDSTONE_ID_PREFIX = "bedstone:" as const;
+
+export function formatBedstoneId(inceptionDigest: string): string {
+  return `${BEDSTONE_ID_PREFIX}${inceptionDigest}`;
+}
+
+export function parseBedstoneId(bedstoneId: string): string | null {
+  if (!bedstoneId.startsWith(BEDSTONE_ID_PREFIX)) {
+    return null;
+  }
+  const digest = bedstoneId.slice(BEDSTONE_ID_PREFIX.length);
+  if (!/^[0-9a-f]{64}$/.test(digest)) {
+    return null;
+  }
+  return digest;
+}

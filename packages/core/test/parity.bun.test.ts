@@ -1,0 +1,271 @@
+import { describe, expect, it } from "bun:test";
+import {
+  buildWebAuthnChallenge,
+  bytesToBase64Url,
+  canonicalizeJcs,
+  computeTreeDigest,
+  createMemoryBlobStore,
+  decodeBundle,
+  diffTrees,
+  digestManifest,
+  encodeBundle,
+  generateEd25519KeyPair,
+  p1363ToDerSignature,
+  sha256Hex,
+  signArtifactEd25519,
+  utf8Encode,
+  verifyArtifact,
+  verifyRepository,
+  verifyWebAuthnAssertion,
+  type InceptionManifestUnsigned,
+  type PolicyManifestUnsigned,
+  type PromoteManifestUnsigned,
+  type SignedArtifact,
+  type StageManifestUnsigned,
+} from "../src/index.js";
+
+const T0 = 1_767_000_000_000;
+
+describe("@bedstone/core Bun runtime parity & verification suite", () => {
+  it("runs RFC 8785 JCS UTF-16 key ordering and ES6 number serialization identically in Bun", () => {
+    const res = canonicalizeJcs({
+      "\ufb33": 1,
+      "😀": 2,
+      "€": 3,
+      "\r": 4,
+      negZero: -0,
+      sci: 1e21,
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.value).toBe(
+        '{"\\r":4,"negZero":0,"sci":1e+21,"€":3,"😀":2,"\ufb33":1}',
+      );
+    }
+    expect(canonicalizeJcs(Number.NaN).ok).toBe(false);
+    expect(canonicalizeJcs(Number.POSITIVE_INFINITY).ok).toBe(false);
+  });
+
+  it("verifies WebAuthn DER & P1363 assertions, UV/BE refusals, V2 SelfAuthorization, and bundle round-trip in Bun", async () => {
+    const ecPair = (await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" },
+      true,
+      ["sign", "verify"],
+    )) as CryptoKeyPair;
+    const ecPubRaw = bytesToBase64Url(
+      new Uint8Array(await crypto.subtle.exportKey("raw", ecPair.publicKey)),
+    );
+    const agent = await generateEd25519KeyPair();
+
+    const signWa = async (
+      digest: string,
+      opts?: { uv?: boolean; be?: boolean; fmt?: "der" | "p1363" },
+    ) => {
+      const ch = buildWebAuthnChallenge(digest);
+      if (!ch.ok) throw new Error(ch.error.message);
+      const rpIdHash = new Uint8Array(
+        await crypto.subtle.digest("SHA-256", utf8Encode("bedstone.dev")),
+      );
+      const authData = new Uint8Array(37);
+      authData.set(rpIdHash, 0);
+      authData[32] =
+        0x01 | ((opts?.uv ?? true) ? 0x04 : 0) | ((opts?.be ?? false) ? 0x08 : 0);
+      const clientData = utf8Encode(
+        JSON.stringify({
+          type: "webauthn.get",
+          challenge: ch.value.base64url,
+          origin: "https://bedstone.dev",
+        }),
+      );
+      const cHash = new Uint8Array(await crypto.subtle.digest("SHA-256", clientData));
+      const payload = new Uint8Array(authData.length + cHash.length);
+      payload.set(authData, 0);
+      payload.set(cHash, authData.length);
+      const p1363 = new Uint8Array(
+        await crypto.subtle.sign(
+          { name: "ECDSA", hash: "SHA-256" },
+          ecPair.privateKey,
+          payload,
+        ),
+      );
+      const sigBytes =
+        (opts?.fmt ?? "der") === "der"
+          ? (() => {
+              const d = p1363ToDerSignature(p1363);
+              if (!d.ok) throw new Error(d.error.message);
+              return d.value;
+            })()
+          : p1363;
+      return {
+        algorithm: "webauthn-es256" as const,
+        signer_id: "founder",
+        authenticator_data: bytesToBase64Url(authData),
+        client_data_json: bytesToBase64Url(clientData),
+        signature: bytesToBase64Url(sigBytes),
+      };
+    };
+
+    const blob0 = utf8Encode("hello v0\n");
+    const blob1 = utf8Encode("hello v1\n");
+    const sha0 = await sha256Hex(blob0);
+    const sha1 = await sha256Hex(blob1);
+    const tree0 = { "a.md": { sha256: sha0, size: blob0.byteLength, mode: "100644" } };
+    const tree1 = { "a.md": { sha256: sha1, size: blob1.byteLength, mode: "100644" } };
+    const td0 = await computeTreeDigest(tree0);
+    const td1 = await computeTreeDigest(tree1);
+    if (!td0.ok || !td1.ok) throw new Error("tree digest failed");
+
+    const diff = diffTrees(tree0, tree1);
+    expect(diff.stats.modified).toBe(1);
+
+    const incU: InceptionManifestUnsigned = {
+      format: 1,
+      kind: "inception",
+      parents: [],
+      created_at: T0,
+      rp_id: "bedstone.dev",
+      policy: {
+        signers: {
+          founder: {
+            id: "founder",
+            algorithm: "webauthn-es256",
+            public_key: ecPubRaw,
+            roles: ["promoter"],
+          },
+          agent: {
+            id: "agent",
+            algorithm: "ed25519",
+            public_key: agent.publicKeyBase64Url,
+            roles: ["stage"],
+          },
+        },
+        promotionQuorum: { k: 1, distinctFromAuthor: true },
+        deviceBoundOnly: true,
+      },
+      initial_tree: tree0,
+      tree_digest: td0.value,
+    };
+    const incDigestRes = await digestManifest(incU as unknown as Record<string, unknown>);
+    if (!incDigestRes.ok) throw new Error(incDigestRes.error.message);
+
+    // Check UV=0 and BE=1 directly
+    const uv0 = await signWa(incDigestRes.value, { uv: false });
+    const uv0Res = await verifyWebAuthnAssertion({
+      artifactDigest: incDigestRes.value,
+      rpId: "bedstone.dev",
+      publicKey: ecPubRaw,
+      authenticatorData: uv0.authenticator_data,
+      clientDataJSON: uv0.client_data_json,
+      signature: uv0.signature,
+    });
+    expect(uv0Res.ok).toBe(false);
+    if (!uv0Res.ok) expect(uv0Res.error.code).toBe("UserVerificationRequired");
+
+    const be1 = await signWa(incDigestRes.value, { be: true });
+    const be1Res = await verifyWebAuthnAssertion({
+      artifactDigest: incDigestRes.value,
+      rpId: "bedstone.dev",
+      publicKey: ecPubRaw,
+      authenticatorData: be1.authenticator_data,
+      clientDataJSON: be1.client_data_json,
+      signature: be1.signature,
+      deviceBoundOnly: true,
+    });
+    expect(be1Res.ok).toBe(false);
+    if (!be1Res.ok) expect(be1Res.error.code).toBe("DeviceBoundKeyRequired");
+
+    // Valid DER inception + Ed25519 stage + P1363 promote
+    const inc: SignedArtifact = {
+      ...incU,
+      signatures: [await signWa(incDigestRes.value, { fmt: "der" })],
+    };
+    const bedstoneId = `bedstone:${incDigestRes.value}`;
+
+    const stageU: StageManifestUnsigned = {
+      format: 1,
+      kind: "stage",
+      bedstone_id: bedstoneId,
+      stage_id: "s1",
+      base_commit: incDigestRes.value,
+      parents: [incDigestRes.value],
+      created_at: T0 + 1000,
+      tree: tree1,
+      tree_digest: td1.value,
+      summary: "bun stage",
+    };
+    const stageSig = await signArtifactEd25519(agent.privateKey, "agent", stageU);
+    if (!stageSig.ok) throw new Error(stageSig.error.message);
+    const stage: SignedArtifact = { ...stageU, signatures: [stageSig.value] };
+    const stageDigest = await digestManifest(stage as unknown as Record<string, unknown>);
+    if (!stageDigest.ok) throw new Error(stageDigest.error.message);
+
+    const promoU: PromoteManifestUnsigned = {
+      format: 1,
+      kind: "promote",
+      bedstone_id: bedstoneId,
+      ref: "main",
+      parents: [incDigestRes.value],
+      created_at: T0 + 2000,
+      stage_digest: stageDigest.value,
+      tree_digest: td1.value,
+    };
+    const promoDigest = await digestManifest(promoU as unknown as Record<string, unknown>);
+    if (!promoDigest.ok) throw new Error(promoDigest.error.message);
+    const promo: SignedArtifact = {
+      ...promoU,
+      signatures: [await signWa(promoDigest.value, { fmt: "p1363" })],
+    };
+
+    const encoded = await encodeBundle({
+      artifacts: [inc, stage, promo],
+      blobs: createMemoryBlobStore({ [sha0]: blob0, [sha1]: blob1 }),
+    });
+    expect(encoded.ok).toBe(true);
+    if (!encoded.ok) return;
+
+    const decoded = await decodeBundle(encoded.value);
+    expect(decoded.ok).toBe(true);
+    if (!decoded.ok) return;
+
+    const verified = await verifyRepository(
+      {
+        expectedBedstoneId: bedstoneId,
+        artifacts: decoded.value.records.map((r) => ({
+          rawJson: r.rawJson,
+          expectedDigest: r.digest,
+        })),
+      },
+      { ports: { blobs: decoded.value.blobStore }, verifyBlobs: true },
+    );
+    expect(verified.ok).toBe(true);
+    if (!verified.ok) return;
+
+    // V2 SelfAuthorization refusal in Bun
+    const roguePolU: PolicyManifestUnsigned = {
+      format: 1,
+      kind: "policy",
+      bedstone_id: bedstoneId,
+      ref: "main",
+      parents: [verified.value.refs["main"]!],
+      created_at: T0 + 3000,
+      policy: {
+        ...verified.value.activePolicy,
+        signers: {
+          ...verified.value.activePolicy.signers,
+          agent: {
+            ...verified.value.activePolicy.signers["agent"]!,
+            roles: ["stage", "promoter"],
+          },
+        },
+      },
+    };
+    const rogueSig = await signArtifactEd25519(agent.privateKey, "agent", roguePolU);
+    if (!rogueSig.ok) throw new Error(rogueSig.error.message);
+    const rogueRes = await verifyArtifact({
+      artifact: { ...roguePolU, signatures: [rogueSig.value] },
+      state: verified.value,
+    });
+    expect(rogueRes.ok).toBe(false);
+    if (!rogueRes.ok) expect(rogueRes.error.code).toBe("SelfAuthorization");
+  });
+});
