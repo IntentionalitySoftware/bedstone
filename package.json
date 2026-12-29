@@ -14,6 +14,7 @@
     "test:cloudflare": "pnpm --filter @bedstone/cloudflare test:workers",
     "test:bun": "bun test packages/core/test/parity.bun.test.ts && node packages/core/scripts/cross-runtime-parity.mjs && node packages/cli/scripts/cli-parity.mjs",
     "eval:seedspec": "node --no-warnings=ExperimentalWarning evals/seedspec-scale/src/runner.ts",
+    "eval:workloads": "node --no-warnings=ExperimentalWarning evals/artifacts-workloads/src/runner.ts",
     "evals:build": "tsc -p evals/tsconfig.json",
     "evals:typecheck": "tsc -p evals/tsconfig.json --noEmit",
     "fuzz": "tsc -p evals/tsconfig.json && node dist/fuzz/run-all.js",
