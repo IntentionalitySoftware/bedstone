@@ -102,7 +102,7 @@ export async function runFilesCommand(
   const limit = limitRes.value;
   const cursor = typeof values["cursor"] === "string" ? values["cursor"] : undefined;
 
-  if (globals.remote) {
+  if (globals.remote && globals.expectedBedstoneId === undefined) {
     const remoteRes = await fetchRemoteFiles(
       globals.remote,
       {

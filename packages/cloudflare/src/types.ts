@@ -27,6 +27,18 @@ export const LIST_FILES_MAX_META_FILES = 1000 as const;
 export const LIST_FILES_MAX_INLINE_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_PENDING_OUTBOX_LIMIT = 100 as const;
 export const MAX_PENDING_OUTBOX_LIMIT = 1000 as const;
+/** Maximum allowed HTTP JSON request body size for POST /inception and POST /artifacts (16 MiB). */
+export const MAX_JSON_REQUEST_BYTES = 16 * 1024 * 1024;
+/** Maximum allowed HTTP raw blob body size for PUT /blobs (32 MiB). */
+export const MAX_BLOB_REQUEST_BYTES = 32 * 1024 * 1024;
+/** Maximum entries allowed in a JSON blobs map on POST /inception or POST /artifacts. */
+export const MAX_BLOB_MAP_ENTRIES = 4096 as const;
+/** Maximum allowed character length for GET /search and search() queries. */
+export const MAX_SEARCH_QUERY_CHARS = 4096 as const;
+/** Default grace period before unreferenced standalone PUT /blobs uploads are GC'd (1 hour). */
+export const DEFAULT_ORPHAN_BLOB_GRACE_MS = 60 * 60 * 1000;
+/** Default maximum delivery attempts before a failing outbox row is dead-lettered. */
+export const DEFAULT_OUTBOX_MAX_ATTEMPTS = 5 as const;
 
 export const CAPABILITY_SCOPES = ["read", "stage", "append", "promote"] as const;
 export type CapabilityScope = (typeof CAPABILITY_SCOPES)[number];
@@ -328,7 +340,10 @@ export interface VerifyAndRebuildResult {
   readonly state: VerifiedRepoState;
 }
 
-export interface GcStagesRequest extends AuthContext {}
+export interface GcStagesRequest extends AuthContext {
+  /** Grace period in milliseconds before unreferenced standalone PUT /blobs uploads are reclaimed (default: 1 hour). */
+  readonly orphanBlobGraceMs?: number;
+}
 
 export interface GcStagesResult {
   readonly deletedStages: readonly string[];
@@ -350,10 +365,16 @@ export interface PendingOutboxPage {
 
 export interface DrainOutboxRequest extends AuthContext {
   readonly limit?: number;
+  /** Maximum attempts before a failing outbox event is dead-lettered (default: 5). */
+  readonly maxAttempts?: number;
+  /** Explicit opt-in to mark events delivered when no emitter/queue binding is configured. */
+  readonly acknowledgeWithoutSink?: boolean;
 }
 
 export interface DrainOutboxResult {
   readonly deliveredCount: number;
+  readonly failedCount?: number;
+  readonly deadLetteredCount?: number;
   readonly remainingCount: number;
   readonly events: readonly ClaimCheckEvent[];
 }

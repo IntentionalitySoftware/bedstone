@@ -40,10 +40,7 @@ export async function runVerifyCommand(
   }
 
   const target = positionals[0] ?? globals.bundle;
-  const expectedBedstoneId =
-    typeof values["expected-id"] === "string"
-      ? values["expected-id"]
-      : undefined;
+  const expectedBedstoneId = globals.expectedBedstoneId;
   const enforceClockWindow = values["enforce-clock"] === true;
   const requireActivePolicyHead =
     values["require-active-policy-head"] === true;

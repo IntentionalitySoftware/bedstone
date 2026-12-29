@@ -814,4 +814,189 @@ describe("@bedstone/cli adversarial & tamper tests", () => {
       expect(capturedUrls).toEqual([expectedBundle, expectedArtifacts]);
     }
   });
+
+  it("R3-M-3 & R3-M-4 (inverts POC-CLI-SCAN-SYMLINK & POC-CLI-KEY-SYMLINK): rejects symlinks on stage --file, stage --from, init --initial-dir, init .bedstone/.bedstone/keys, and export --out", async () => {
+    const root = await makeTempDir("bedstone-r3-m3-m4-");
+    const repo = join(root, "repo");
+    const work = join(root, "work");
+    const secretDir = join(root, "secrets");
+    await mkdir(repo, { recursive: true });
+    await mkdir(work, { recursive: true });
+    await mkdir(secretDir, { recursive: true });
+
+    const secret = "DO_NOT_STAGE_SECRET_R3";
+    await writeFile(join(work, "public.txt"), "public\n");
+    await writeFile(join(secretDir, "secret.txt"), secret + "\n");
+    await symlink(join(secretDir, "secret.txt"), join(work, "password.txt"));
+    await symlink(secretDir, join(root, "linked-secrets"));
+
+    const { io } = createOfflineIo(root);
+    expect((await runCli(["init", "--dir", repo, "--key-id", "founder", "--json"], io)).exitCode).toBe(0);
+
+    // stage --file <symlink> -> rejected with InvalidManifest
+    const stageFile = await runCli(
+      ["stage", "--dir", repo, "--file", "password.txt", "--key", "founder", "--json"],
+      { ...io, cwd: work },
+    );
+    expect(stageFile.exitCode).toBe(1);
+    expect((stageFile.json as { error?: { code?: string } })?.error?.code).toBe("InvalidManifest");
+
+    // stage --from <symlink-dir> -> rejected with InvalidManifest
+    const stageFrom = await runCli(
+      ["stage", "--dir", repo, "--from", join(root, "linked-secrets"), "--key", "founder", "--json"],
+      io,
+    );
+    expect(stageFrom.exitCode).toBe(1);
+    expect((stageFrom.json as { error?: { code?: string } })?.error?.code).toBe("InvalidManifest");
+
+    // init --initial-dir <symlink-dir> -> rejected with InvalidManifest
+    const initDirLink = await runCli(
+      ["init", "--dir", join(root, "repo-init-link"), "--initial-dir", join(root, "linked-secrets"), "--key-id", "founder", "--json"],
+      io,
+    );
+    expect(initDirLink.exitCode).toBe(1);
+    expect((initDirLink.json as { error?: { code?: string } })?.error?.code).toBe("InvalidManifest");
+
+    // Control: stage --from real dir skips nested symlinks and succeeds
+    const stageControl = await runCli(
+      ["stage", "--dir", repo, "--from", work, "--key", "founder", "--json"],
+      io,
+    );
+    expect(stageControl.exitCode).toBe(0);
+
+    // init with pre-planted .bedstone/keys/founder.json symlink -> rejected, target untouched & mode unchanged
+    const repoLinkKey = join(root, "repo-link-key");
+    await mkdir(join(repoLinkKey, ".bedstone", "keys"), { recursive: true });
+    const targetFile = join(root, "authorized_keys");
+    await writeFile(targetFile, "ORIGINAL_TARGET_DATA\n");
+    await chmod(targetFile, 0o644);
+    await symlink(targetFile, join(repoLinkKey, ".bedstone", "keys", "founder.json"));
+
+    const initKeyLink = await runCli(["init", "--dir", repoLinkKey, "--key-id", "founder", "--json"], io);
+    expect(initKeyLink.exitCode).toBe(1);
+    expect((initKeyLink.json as { error?: { code?: string } })?.error?.code).toBe("InvalidManifest");
+    expect(await readFile(targetFile, "utf8")).toBe("ORIGINAL_TARGET_DATA\n");
+    expect((await stat(targetFile)).mode & 0o777).toBe(0o644);
+
+    // init with pre-planted .bedstone/keys directory symlink -> rejected
+    const repoLinkKeysDir = join(root, "repo-link-keysdir");
+    await mkdir(join(repoLinkKeysDir, ".bedstone"), { recursive: true });
+    await symlink(secretDir, join(repoLinkKeysDir, ".bedstone", "keys"));
+    const initKeysDirLink = await runCli(["init", "--dir", repoLinkKeysDir, "--key-id", "founder", "--json"], io);
+    expect(initKeysDirLink.exitCode).toBe(1);
+    expect((initKeysDirLink.json as { error?: { code?: string } })?.error?.code).toBe("InvalidManifest");
+
+    // init with pre-planted .bedstone directory symlink -> rejected
+    const repoLinkDotBedstone = join(root, "repo-link-dotbedstone");
+    await mkdir(repoLinkDotBedstone, { recursive: true });
+    await symlink(secretDir, join(repoLinkDotBedstone, ".bedstone"));
+    const initDotLink = await runCli(["init", "--dir", repoLinkDotBedstone, "--key-id", "founder", "--json"], io);
+    expect(initDotLink.exitCode).toBe(1);
+    expect((initDotLink.json as { error?: { code?: string } })?.error?.code).toBe("InvalidManifest");
+
+    // export --out <symlink> -> rejected, target untouched
+    const exportTarget = join(root, "export-target.txt");
+    await writeFile(exportTarget, "ORIGINAL_EXPORT_TARGET\n");
+    const exportLink = join(root, "bundle-link.ndjson");
+    await symlink(exportTarget, exportLink);
+    const expRes = await runCli(["export", "--dir", repo, "--out", exportLink, "--json"], io);
+    expect(expRes.exitCode).toBe(1);
+    expect((expRes.json as { error?: { code?: string } })?.error?.code).toBe("InvalidManifest");
+    expect(await readFile(exportTarget, "utf8")).toBe("ORIGINAL_EXPORT_TARGET\n");
+  });
+
+  it("R3-L-3 (inverts POC-CLI-TOFU): supports global --expected-id pinning across --remote read and write commands, rejecting hostile substitution with DigestMismatch", async () => {
+    const root = await makeTempDir("bedstone-r3-l3-pin-");
+    const { io } = createOfflineIo(root);
+    for (const name of ["wanted", "attacker"]) {
+      expect((await runCli(["init", "--dir", join(root, name), "--key-id", "founder", "--json"], io)).exitCode).toBe(0);
+    }
+    await runCli(["export", "--dir", join(root, "wanted"), "--out", join(root, "wanted.ndjson"), "--json"], io);
+    await runCli(["export", "--dir", join(root, "attacker"), "--out", join(root, "attacker.ndjson"), "--json"], io);
+
+    const wantedId = (
+      (await runCli(["inspect", "--dir", join(root, "wanted"), "--json"], io)).json as { bedstoneId: string }
+    ).bedstoneId;
+    const wantedBundle = await readFile(join(root, "wanted.ndjson"), "utf8");
+    const attackerBundle = await readFile(join(root, "attacker.ndjson"), "utf8");
+    await writeFile(join(root, "file.txt"), "hello\n");
+
+    const hostileFetch: typeof fetch = async () => new Response(attackerBundle, { status: 200 });
+    const honestFetch: typeof fetch = async () => new Response(wantedBundle, { status: 200 });
+    const remoteUrl = "https://untrusted.invalid/repos/wanted";
+
+    const readCmds: string[][] = [
+      ["inspect", "--remote", remoteUrl, "--expected-id", wantedId, "--json"],
+      ["log", "--remote", remoteUrl, "--expected-id", wantedId, "--json"],
+      ["diff", "main", "main", "--remote", remoteUrl, "--expected-id", wantedId, "--json"],
+      ["files", "--remote", remoteUrl, "--expected-id", wantedId, "--json"],
+      ["tickets", "list", "--remote", remoteUrl, "--expected-id", wantedId, "--json"],
+      ["notes", "list", "--remote", remoteUrl, "--expected-id", wantedId, "--json"],
+      ["alerts", "list", "--remote", remoteUrl, "--expected-id", wantedId, "--json"],
+      ["policy", "show", "--remote", remoteUrl, "--expected-id", wantedId, "--json"],
+      ["export", "--remote", remoteUrl, "--expected-id", wantedId, "--json"],
+    ];
+
+    for (const cmd of readCmds) {
+      const bad = await runCli(cmd, { ...io, fetch: hostileFetch });
+      expect(bad.exitCode, cmd[0]).toBe(1);
+      expect((bad.json as { error?: { code?: string } })?.error?.code, cmd[0]).toBe("DigestMismatch");
+
+      const good = await runCli(cmd, { ...io, fetch: honestFetch });
+      expect(good.exitCode, `honest ${cmd[0]}`).toBe(0);
+    }
+
+    // Write commands (stage, promote) also reject hostile remote substitution before signing/posting
+    const badStage = await runCli(
+      ["stage", "--remote", remoteUrl, "--expected-id", wantedId, "--file", "file.txt", "--key", join(root, "wanted", ".bedstone", "keys", "founder.json"), "--json"],
+      { ...io, fetch: hostileFetch },
+    );
+    expect(badStage.exitCode).toBe(1);
+    expect((badStage.json as { error?: { code?: string } })?.error?.code).toBe("DigestMismatch");
+
+    const badPromote = await runCli(
+      ["promote", "--remote", remoteUrl, "--expected-id", wantedId, "--stage", "0".repeat(64), "--key", join(root, "wanted", ".bedstone", "keys", "founder.json"), "--json"],
+      { ...io, fetch: hostileFetch },
+    );
+    expect(badPromote.exitCode).toBe(1);
+    expect((badPromote.json as { error?: { code?: string } })?.error?.code).toBe("DigestMismatch");
+  });
+
+  it("R3-L-5 (inverts POC-CLI-POLICY-REF): CLI policy revoke/quorum and promote default cleanly after policy moves onto ref policy", async () => {
+    const root = await makeTempDir("bedstone-r3-l5-policy-");
+    const repo = join(root, "repo");
+    const seed = join(root, "seed");
+    await mkdir(seed, { recursive: true });
+    await writeFile(join(seed, "canon.md"), "canon\n");
+    await writeFile(join(root, "new1.txt"), "one\n");
+    await writeFile(join(root, "new2.txt"), "two\n");
+
+    let now = 1_767_000_000_000;
+    const c = (args: string[]) => runCli(args, { cwd: root, env: {}, now: () => (now += 1000) });
+
+    expect((await c(["init", "--dir", repo, "--initial-dir", seed, "--key-id", "founder", "--json"])).exitCode).toBe(0);
+    const st1 = (await c(["stage", "--dir", repo, "--file", "new1.txt", "--key", "founder", "--json"])).json as { stageDigest: string };
+    expect((await c(["promote", "--dir", repo, "--stage", st1.stageDigest, "--key", "founder", "--json"])).exitCode).toBe(0);
+
+    const bobKey = (await c(["keygen", "--key-id", "bob", "--dir", repo, "--json"])).json as { publicKey: string };
+    const admit = await c([
+      "policy", "admit", "--dir", repo, "--key-id", "bob", "--public-key", bobKey.publicKey,
+      "--roles", "contributor", "--ref", "policy", "--key", "founder", "--json",
+    ]);
+    expect(admit.exitCode).toBe(0);
+
+    // Default policy revoke (no --ref) now succeeds cleanly on ref "policy"
+    const revokeDefault = await c(["policy", "revoke", "--dir", repo, "--key-id", "bob", "--key", "founder", "--json"]);
+    expect(revokeDefault.exitCode).toBe(0);
+    expect((revokeDefault.json as { ref?: string }).ref).toBe("policy");
+
+    // Default promote (no --policy-ref) now uses activePolicyDigest and succeeds cleanly on main
+    const st2 = (await c(["stage", "--dir", repo, "--file", "new2.txt", "--key", "founder", "--json"])).json as { stageDigest: string };
+    const promoDefault = await c(["promote", "--dir", repo, "--stage", st2.stageDigest, "--key", "founder", "--json"]);
+    expect(promoDefault.exitCode).toBe(0);
+
+    // Default policy quorum (no --ref) succeeds cleanly after main carries activePolicyDigest
+    const quorumDefault = await c(["policy", "quorum", "--dir", repo, "--k", "1", "--key", "founder", "--json"]);
+    expect(quorumDefault.exitCode).toBe(0);
+  });
 });

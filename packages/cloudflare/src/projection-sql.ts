@@ -28,6 +28,7 @@ import {
 import { readInlineBlobSync } from "./blobs.js";
 import {
   INLINE_BLOB_MAX_BYTES,
+  MAX_SEARCH_QUERY_CHARS,
   type RefsSummaryResponse,
   type RepoStateResponse,
   type RepoStateWithoutTreesResponse,
@@ -38,7 +39,13 @@ import {
 } from "./types.js";
 
 const FTS_MAX_TEXT_DECODE_BYTES = 262_144;
-const FTS_MAX_BODY_CHARS = 65_536;
+export const FTS_MAX_BODY_CHARS = 65_536;
+
+export function truncateFtsBody(text: string): string {
+  return text.length > FTS_MAX_BODY_CHARS
+    ? text.slice(0, FTS_MAX_BODY_CHARS)
+    : text;
+}
 
 function setOwn<T>(record: Record<string, T>, key: string, value: T): void {
   Object.defineProperty(record, key, {
@@ -89,17 +96,21 @@ function ticketFtsBody(ticket: TicketProjection): string {
   for (const c of ticket.comments) {
     parts.push(c.body);
   }
-  return parts.join(" ");
+  return truncateFtsBody(parts.join(" "));
 }
 
 function noteFtsBody(note: NoteProjection): string {
-  return note.tags.length > 0
-    ? `${note.body} ${note.tags.join(" ")}`
-    : note.body;
+  const raw =
+    note.tags.length > 0 ? `${note.body} ${note.tags.join(" ")}` : note.body;
+  return truncateFtsBody(raw);
 }
 
 function alertFtsBody(alert: AlertProjection): string {
-  return `${alert.severity} ${alert.message}`;
+  return truncateFtsBody(`${alert.severity} ${alert.message}`);
+}
+
+function stageFtsBody(summary: string): string {
+  return truncateFtsBody(summary);
 }
 
 /**
@@ -182,7 +193,7 @@ export function buildExpectedFtsRows(
       entity_id: stage.digest,
       ref: stage.targetRef ?? "",
       title: stage.stageId,
-      body: stage.summary,
+      body: stageFtsBody(stage.summary),
     });
   }
 
@@ -685,7 +696,7 @@ export function applyVerifiedArtifactSync(
         entity_id: digest,
         ref: artifact.target_ref ?? "",
         title: artifact.stage_id,
-        body: artifact.summary,
+        body: stageFtsBody(artifact.summary),
       });
       return;
     }
@@ -1409,7 +1420,7 @@ export function readRepoStateResponseSync(
   const pendingOutboxCount =
     sql
       .exec<{ cnt: number }>(
-        "SELECT COUNT(*) AS cnt FROM event_outbox WHERE delivered_at IS NULL",
+        "SELECT COUNT(*) AS cnt FROM event_outbox WHERE delivered_at IS NULL AND dead_lettered_at IS NULL",
       )
       .toArray()[0]?.cnt ?? 0;
 
@@ -1552,6 +1563,13 @@ export function querySearchFtsSync(
   sql: SqlStorage,
   req: SearchRequest,
 ): Result<SearchResponse, BedstoneError> {
+  if (req.query.length > MAX_SEARCH_QUERY_CHARS) {
+    return err({
+      code: "InvalidManifest",
+      message: `Search query exceeds maximum length of ${MAX_SEARCH_QUERY_CHARS} characters`,
+      path: "query",
+    });
+  }
   const trimmed = req.query.trim();
   if (trimmed.length === 0) {
     return ok({ query: req.query, hits: [] });

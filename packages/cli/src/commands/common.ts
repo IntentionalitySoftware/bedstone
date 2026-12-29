@@ -38,6 +38,7 @@ export interface GlobalOptions {
   readonly json: boolean;
   readonly dir: string;
   readonly bundle?: string;
+  readonly expectedBedstoneId?: string;
   readonly remote?: RemoteConfig;
 }
 
@@ -71,6 +72,7 @@ export function parseCommandArgs<
         bundle: { type: "string" },
         remote: { type: "string" },
         token: { type: "string" },
+        "expected-id": { type: "string" },
         help: { type: "boolean", short: "h" },
         ...options,
       },
@@ -108,13 +110,24 @@ export function mergeGlobalOptions(
     typeof values["token"] === "string"
       ? values["token"]
       : (base.remote?.token ?? io.env["BEDSTONE_TOKEN"]);
+  const expectedBedstoneId =
+    typeof values["expected-id"] === "string"
+      ? values["expected-id"]
+      : (base.expectedBedstoneId ?? base.remote?.expectedBedstoneId);
 
   return {
     json: base.json || values["json"] === true,
     dir: dirRaw ? resolve(io.cwd, dirRaw) : base.dir,
     ...(bundleRaw !== undefined ? { bundle: bundleRaw } : {}),
+    ...(expectedBedstoneId !== undefined ? { expectedBedstoneId } : {}),
     ...(remoteUrl !== undefined
-      ? { remote: { url: remoteUrl, ...(token ? { token } : {}) } }
+      ? {
+          remote: {
+            url: remoteUrl,
+            ...(token ? { token } : {}),
+            ...(expectedBedstoneId !== undefined ? { expectedBedstoneId } : {}),
+          },
+        }
       : {}),
   };
 }
@@ -174,22 +187,30 @@ export async function loadRepoForRead(
   io: CliIo,
   positionalTarget?: string,
 ): Promise<Result<LoadedVerifiedRepo, BedstoneError>> {
+  const pinOpts =
+    globals.expectedBedstoneId !== undefined
+      ? { expectedBedstoneId: globals.expectedBedstoneId }
+      : undefined;
   if (globals.remote) {
-    return fetchAndVerifyRemoteRepo(globals.remote, io);
+    return fetchAndVerifyRemoteRepo(globals.remote, io, pinOpts);
   }
   if (globals.bundle !== undefined) {
-    return loadAndVerifyBundle(globals.bundle, io);
+    return loadAndVerifyBundle(globals.bundle, io, pinOpts);
   }
   if (positionalTarget !== undefined) {
-    return loadAndVerifyTarget(positionalTarget, globals.dir, io);
+    return loadAndVerifyTarget(positionalTarget, globals.dir, io, pinOpts);
   }
-  return loadAndVerifyLocalRepo(globals.dir);
+  return loadAndVerifyLocalRepo(globals.dir, pinOpts);
 }
 
 export async function loadRepoForWrite(
   globals: GlobalOptions,
   io: CliIo,
 ): Promise<Result<LoadedVerifiedRepo, BedstoneError>> {
+  const pinOpts =
+    globals.expectedBedstoneId !== undefined
+      ? { expectedBedstoneId: globals.expectedBedstoneId }
+      : undefined;
   if (globals.bundle !== undefined) {
     return err({
       code: "InvalidManifest",
@@ -197,9 +218,9 @@ export async function loadRepoForWrite(
     });
   }
   if (globals.remote) {
-    return fetchAndVerifyRemoteRepo(globals.remote, io);
+    return fetchAndVerifyRemoteRepo(globals.remote, io, pinOpts);
   }
-  return loadAndVerifyLocalRepo(globals.dir);
+  return loadAndVerifyLocalRepo(globals.dir, pinOpts);
 }
 
 export async function resolveSigningKeys(

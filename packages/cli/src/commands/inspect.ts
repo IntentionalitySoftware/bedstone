@@ -30,7 +30,7 @@ export async function runInspectCommand(
   const globals = mergeGlobalOptions(baseGlobals, values, io);
   const ref = typeof values["ref"] === "string" ? values["ref"] : "main";
 
-  if (globals.remote) {
+  if (globals.remote && globals.expectedBedstoneId === undefined) {
     const [refsOutcome, stateOutcome] = await Promise.all([
       fetchRemoteRefs(globals.remote, io),
       fetchRemoteStateWithoutTrees(globals.remote, io),

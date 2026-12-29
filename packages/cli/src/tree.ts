@@ -1,4 +1,5 @@
-import { readdir, readFile, stat } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { lstat, open, readdir } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
 import {
   compareUtf16CodeUnits,
@@ -27,12 +28,77 @@ function posixModeFromStat(mode: number): string {
   return (mode & 0o111) !== 0 ? "100755" : "100644";
 }
 
+async function readRegularFileNoFollow(
+  filePath: string,
+): Promise<Result<{ readonly mode: number; readonly bytes: Uint8Array }, BedstoneError>> {
+  let info;
+  try {
+    info = await lstat(filePath);
+  } catch {
+    return err({
+      code: "InvalidManifest",
+      message: `File not found: "${filePath}"`,
+    });
+  }
+  if (info.isSymbolicLink()) {
+    return err({
+      code: "InvalidManifest",
+      message: `Refusing to stage symlink file "${filePath}"`,
+    });
+  }
+  if (!info.isFile()) {
+    return err({
+      code: "InvalidManifest",
+      message: `Path "${filePath}" is not a regular file`,
+    });
+  }
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(filePath, fsConstants.O_RDONLY | noFollow);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException | null)?.code;
+    if (code === "ELOOP") {
+      return err({
+        code: "InvalidManifest",
+        message: `Refusing to stage symlink file "${filePath}"`,
+      });
+    }
+    return err({
+      code: "InvalidManifest",
+      message: `File not found: "${filePath}"`,
+    });
+  }
+  try {
+    const fstat = await handle.stat();
+    if (!fstat.isFile()) {
+      return err({
+        code: "InvalidManifest",
+        message: `Path "${filePath}" is not a regular file`,
+      });
+    }
+    const buf = await handle.readFile();
+    return ok({
+      mode: fstat.mode,
+      bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+    });
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function scanDirectoryTree(
   dirPath: string,
 ): Promise<Result<ScannedTree, BedstoneError>> {
   const root = resolve(dirPath);
   try {
-    const rootInfo = await stat(root);
+    const rootInfo = await lstat(root);
+    if (rootInfo.isSymbolicLink()) {
+      return err({
+        code: "InvalidManifest",
+        message: `Refusing to scan symlink directory "${root}"`,
+      });
+    }
     if (!rootInfo.isDirectory()) {
       return err({
         code: "InvalidManifest",
@@ -51,16 +117,25 @@ export async function scanDirectoryTree(
   async function walk(current: string): Promise<void> {
     const entries = await readdir(current, { withFileTypes: true });
     for (const d of entries) {
+      if (d.isSymbolicLink()) {
+        continue;
+      }
       if (d.isDirectory() && IGNORED_DIRS.has(d.name)) {
         continue;
       }
       const full = join(current, d.name);
       if (d.isDirectory()) {
+        const dirInfo = await lstat(full);
+        if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) {
+          continue;
+        }
         await walk(full);
       } else if (d.isFile()) {
-        const info = await stat(full);
-        const buf = await readFile(full);
-        const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+        const readRes = await readRegularFileNoFollow(full);
+        if (!readRes.ok) {
+          continue;
+        }
+        const { mode, bytes } = readRes.value;
         const sha = await sha256Hex(bytes);
         const rel = toPosixPath(relative(root, full));
         collected.push({
@@ -68,7 +143,7 @@ export async function scanDirectoryTree(
           entry: {
             sha256: sha,
             size: bytes.byteLength,
-            mode: posixModeFromStat(info.mode),
+            mode: posixModeFromStat(mode),
           },
           bytes,
         });
@@ -126,30 +201,16 @@ export async function overlayFilesOntoTree(
       }
     }
 
-    let info;
-    let buf: Buffer;
-    try {
-      info = await stat(localPath);
-      if (!info.isFile()) {
-        return err({
-          code: "InvalidManifest",
-          message: `Path "${localPath}" is not a regular file`,
-        });
-      }
-      buf = await readFile(localPath);
-    } catch {
-      return err({
-        code: "InvalidManifest",
-        message: `File not found: "${localPath}"`,
-      });
+    const readRes = await readRegularFileNoFollow(localPath);
+    if (!readRes.ok) {
+      return readRes;
     }
-
-    const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    const { mode, bytes } = readRes.value;
     const sha = await sha256Hex(bytes);
     mutableTree[repoPath] = {
       sha256: sha,
       size: bytes.byteLength,
-      mode: posixModeFromStat(info.mode),
+      mode: posixModeFromStat(mode),
     };
     blobs.set(sha, bytes);
   }

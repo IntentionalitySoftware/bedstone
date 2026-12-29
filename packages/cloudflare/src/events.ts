@@ -91,6 +91,9 @@ export type OutboxRow = {
   readonly summary: string;
   readonly occurred_at: number;
   readonly delivered_at: number | null;
+  readonly attempts?: number;
+  readonly last_error?: string | null;
+  readonly dead_lettered_at?: number | null;
 };
 
 export function outboxRowToClaimCheck(row: OutboxRow): ClaimCheckEvent {

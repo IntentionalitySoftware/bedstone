@@ -49,9 +49,10 @@ Global Options:
   --json             Machine-readable JSON output on every command (including errors)
   --dir <path>       Local repository directory (default: current working directory)
   --bundle <path>    Read from a bundle file (or '-' stdin) for read-only commands
-  --remote <url>     Optional remote BedstoneDO HTTP endpoint (offline by default)
-  --token <bearer>   Optional Bearer capability token for --remote (or BEDSTONE_TOKEN env)
-  -h, --help         Show this help text
+  --remote <url>       Optional remote BedstoneDO HTTP endpoint (offline by default)
+  --token <bearer>     Optional Bearer capability token for --remote (or BEDSTONE_TOKEN env)
+  --expected-id <id>   Pin expected bedstone:<sha256> repository identity (fails closed on mismatch)
+  -h, --help           Show this help text
   -V, --version      Show CLI version`;
 
 function splitLeadingGlobals(
@@ -70,8 +71,25 @@ function splitLeadingGlobals(
   let bundle: string | undefined;
   let remoteUrl: string | undefined;
   let token: string | undefined = io.env["BEDSTONE_TOKEN"];
+  let expectedBedstoneId: string | undefined;
   let wantHelp = false;
   let wantVersion = false;
+
+  const buildGlobals = (): GlobalOptions => ({
+    json,
+    dir,
+    ...(bundle !== undefined ? { bundle } : {}),
+    ...(expectedBedstoneId !== undefined ? { expectedBedstoneId } : {}),
+    ...(remoteUrl !== undefined
+      ? {
+          remote: {
+            url: remoteUrl,
+            ...(token ? { token } : {}),
+            ...(expectedBedstoneId !== undefined ? { expectedBedstoneId } : {}),
+          },
+        }
+      : {}),
+  });
 
   let i = 0;
   while (i < argv.length) {
@@ -80,14 +98,7 @@ function splitLeadingGlobals(
       return {
         command: arg,
         rest: argv.slice(i + 1),
-        globals: {
-          json,
-          dir,
-          ...(bundle !== undefined ? { bundle } : {}),
-          ...(remoteUrl !== undefined
-            ? { remote: { url: remoteUrl, ...(token ? { token } : {}) } }
-            : {}),
-        },
+        globals: buildGlobals(),
         wantHelp,
         wantVersion,
       };
@@ -125,6 +136,12 @@ function splitLeadingGlobals(
     } else if (arg.startsWith("--token=")) {
       token = arg.slice("--token=".length);
       i++;
+    } else if (arg === "--expected-id" && i + 1 < argv.length) {
+      expectedBedstoneId = argv[i + 1]!;
+      i += 2;
+    } else if (arg.startsWith("--expected-id=")) {
+      expectedBedstoneId = arg.slice("--expected-id=".length);
+      i++;
     } else {
       return {
         rest: [],
@@ -141,14 +158,7 @@ function splitLeadingGlobals(
 
   return {
     rest: [],
-    globals: {
-      json,
-      dir,
-      ...(bundle !== undefined ? { bundle } : {}),
-      ...(remoteUrl !== undefined
-        ? { remote: { url: remoteUrl, ...(token ? { token } : {}) } }
-        : {}),
-    },
+    globals: buildGlobals(),
     wantHelp,
     wantVersion,
   };

@@ -25,6 +25,7 @@ import type { LoadedVerifiedRepo } from "./store.js";
 export interface RemoteConfig {
   readonly url: string;
   readonly token?: string;
+  readonly expectedBedstoneId?: string;
 }
 
 export interface RemoteRefsSummary {
@@ -317,10 +318,31 @@ async function fetchRemoteJson<T>(
     (parsed as Record<string, unknown>)["ok"] === true &&
     "value" in (parsed as Record<string, unknown>)
   ) {
+    const value = (parsed as { value: T }).value;
+    if (remote.expectedBedstoneId !== undefined) {
+      const actualId =
+        value &&
+        typeof value === "object" &&
+        typeof (value as Record<string, unknown>)["bedstoneId"] === "string"
+          ? ((value as Record<string, unknown>)["bedstoneId"] as string)
+          : undefined;
+      if (actualId !== remote.expectedBedstoneId) {
+        return {
+          status: "error",
+          error: {
+            code: "DigestMismatch",
+            message: `Remote bedstoneId "${actualId ?? "(missing)"}" does not match expected "${remote.expectedBedstoneId}"`,
+            expected: remote.expectedBedstoneId,
+            actual: actualId,
+            target: "bedstone_id",
+          },
+        };
+      }
+    }
     const etag = response.headers.get("etag") ?? undefined;
     return {
       status: "ok",
-      value: (parsed as { value: T }).value,
+      value,
       ...(etag ? { etag } : {}),
     };
   }
@@ -535,9 +557,10 @@ export async function fetchAndVerifyRemoteRepo(
   }
   const decoded = decodedRes.value;
 
+  const pinnedId = options?.expectedBedstoneId ?? remote.expectedBedstoneId;
   const verifyRes = await verifyRepository(
     {
-      expectedBedstoneId: options?.expectedBedstoneId ?? decoded.bedstoneId,
+      expectedBedstoneId: pinnedId ?? decoded.bedstoneId,
       artifacts: decoded.records.map((r) => ({
         rawJson: r.rawJson,
         expectedDigest: r.digest,
@@ -591,6 +614,19 @@ export async function submitRemoteArtifact(
     return err({
       code: "InvalidManifest",
       message: "Remote bearer token must not contain CR or LF characters",
+    });
+  }
+  if (
+    remote.expectedBedstoneId !== undefined &&
+    artifact.kind !== "inception" &&
+    artifact.bedstone_id !== remote.expectedBedstoneId
+  ) {
+    return err({
+      code: "BindingMismatch",
+      message: `Artifact bedstone_id "${artifact.bedstone_id}" does not match expected pinned ID "${remote.expectedBedstoneId}"`,
+      field: "bedstone_id",
+      expected: remote.expectedBedstoneId,
+      actual: artifact.bedstone_id,
     });
   }
   const endpointRes = resolveRemoteEndpoint(remote.url, "/artifacts");

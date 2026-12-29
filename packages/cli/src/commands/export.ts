@@ -1,6 +1,7 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { lstat, mkdir, open } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { encodeBundle, ok, sha256Hex, utf8Encode } from "@bedstone/core";
+import { encodeBundle, err, ok, sha256Hex, utf8Encode } from "@bedstone/core";
 import type { CliIo } from "../io.js";
 import { countReferencedBlobs } from "../store.js";
 import {
@@ -49,8 +50,62 @@ export async function runExportCommand(
 
   if (outArg !== undefined && outArg !== "-") {
     const absOut = resolve(io.cwd, outArg);
+    try {
+      const existing = await lstat(absOut);
+      if (existing.isSymbolicLink()) {
+        return err({
+          code: "InvalidManifest",
+          message: `Refusing to export bundle to symlink "${absOut}"`,
+        });
+      }
+      if (existing.isDirectory()) {
+        return err({
+          code: "InvalidManifest",
+          message: `Refusing to export bundle to directory "${absOut}"`,
+        });
+      }
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT") {
+        return err({
+          code: "InvalidManifest",
+          message: `Unable to inspect export path "${absOut}": ${e instanceof Error ? e.message : String(e)}`,
+        });
+      }
+    }
     await mkdir(dirname(absOut), { recursive: true });
-    await writeFile(absOut, bytes);
+    const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+    let handle: Awaited<ReturnType<typeof open>>;
+    try {
+      handle = await open(
+        absOut,
+        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | noFollow,
+        0o644,
+      );
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException | null)?.code;
+      if (code === "ELOOP") {
+        return err({
+          code: "InvalidManifest",
+          message: `Refusing to export bundle to symlink "${absOut}"`,
+        });
+      }
+      if (code === "EISDIR") {
+        return err({
+          code: "InvalidManifest",
+          message: `Refusing to export bundle to directory "${absOut}"`,
+        });
+      }
+      return err({
+        code: "InvalidManifest",
+        message: `Unable to open export output "${absOut}": ${e instanceof Error ? e.message : String(e)}`,
+      });
+    }
+    try {
+      await handle.writeFile(bytes);
+    } finally {
+      await handle.close();
+    }
     const data = {
       bedstoneId: state.bedstoneId,
       out: absOut,

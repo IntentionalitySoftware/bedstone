@@ -1,3 +1,4 @@
+import { lstat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   computeTreeDigest,
@@ -5,9 +6,11 @@ import {
   FORMAT_VERSION,
   ok,
   signArtifactEd25519,
+  type BedstoneError,
   type InceptionArtifact,
   type InceptionManifestUnsigned,
   type Policy,
+  type Result,
 } from "@bedstone/core";
 import type { CliIo } from "../io.js";
 import {
@@ -78,6 +81,40 @@ export async function runInitCommand(
 
   const paths = getStorePaths(globals.dir);
 
+  const rejectSymlinkPath = async (
+    targetPath: string,
+  ): Promise<Result<void, BedstoneError>> => {
+    try {
+      const info = await lstat(targetPath);
+      if (info.isSymbolicLink()) {
+        return err({
+          code: "InvalidManifest",
+          message: `Refusing to initialize repository through symlink "${targetPath}"`,
+        });
+      }
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT") {
+        return err({
+          code: "InvalidManifest",
+          message: `Unable to inspect path "${targetPath}": ${e instanceof Error ? e.message : String(e)}`,
+        });
+      }
+    }
+    return ok(undefined);
+  };
+
+  for (const dirOrFile of [
+    paths.bedstoneDir,
+    paths.keysDir,
+    paths.blobsDir,
+    paths.artifactsPath,
+    paths.configPath,
+  ]) {
+    const check = await rejectSymlinkPath(dirOrFile);
+    if (!check.ok) return check;
+  }
+
   let foundingKey: LoadedEd25519Key;
   let generatedKeyFile: { path: string; file: Parameters<typeof saveLocalEd25519Key>[1] } | null =
     null;
@@ -94,6 +131,8 @@ export async function runInitCommand(
       path: join(paths.keysDir, sanitizeKeyFileName(foundingKey.id)),
       file: created.value.file,
     };
+    const keyPathCheck = await rejectSymlinkPath(generatedKeyFile.path);
+    if (!keyPathCheck.ok) return keyPathCheck;
   }
 
   let initialTree: InceptionManifestUnsigned["initial_tree"] | undefined;

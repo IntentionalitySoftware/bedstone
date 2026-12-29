@@ -64,11 +64,17 @@ import {
 } from "./tokens.js";
 import {
   bedstoneErrorToHttpStatus,
+  DEFAULT_ORPHAN_BLOB_GRACE_MS,
+  DEFAULT_OUTBOX_MAX_ATTEMPTS,
   INLINE_BLOB_MAX_BYTES,
   LIST_FILES_DEFAULT_LIMIT,
   LIST_FILES_MAX_INLINE_BYTES,
   LIST_FILES_MAX_INLINE_FILES,
   LIST_FILES_MAX_META_FILES,
+  MAX_BLOB_MAP_ENTRIES,
+  MAX_BLOB_REQUEST_BYTES,
+  MAX_JSON_REQUEST_BYTES,
+  MAX_SEARCH_QUERY_CHARS,
   type AdminRequest,
   type BedstoneEnv,
   type BedstoneOutboxEmitter,
@@ -376,8 +382,107 @@ function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+function payloadTooLargeResponse(maxBytes: number): Response {
+  return jsonResponse(
+    {
+      ok: false,
+      error: {
+        code: "InvalidManifest",
+        message: `Request body exceeds maximum allowed size of ${maxBytes} bytes`,
+      },
+    },
+    413,
+  );
+}
+
+function checkContentLengthHeader(
+  request: Request,
+  maxBytes: number,
+): Response | null {
+  const raw = request.headers.get("content-length");
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  if (!/^[0-9]+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (Number.isFinite(parsed) && parsed > maxBytes) {
+    return payloadTooLargeResponse(maxBytes);
+  }
+  return null;
+}
+
+async function drainAndDiscardBody(
+  request: Request,
+  maxDiscardBytes: number,
+): Promise<void> {
+  if (request.body === null || request.bodyUsed) return;
+  const reader = request.body.getReader();
+  let discarded = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        discarded += value.byteLength;
+        if (discarded > maxDiscardBytes) {
+          await reader.cancel().catch(() => {});
+          break;
+        }
+      }
+    }
+  } catch {
+    // ignore stream errors while discarding unread body
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function readRequestBodyBounded(
+  request: Request,
+  maxBytes: number,
+): Promise<Result<Uint8Array, Response>> {
+  const headerErr = checkContentLengthHeader(request, maxBytes);
+  if (headerErr !== null) return err(headerErr);
+
+  if (request.body === null) {
+    return ok(new Uint8Array(0));
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return err(payloadTooLargeResponse(maxBytes));
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (chunks.length === 0) {
+    return ok(new Uint8Array(0));
+  }
+  if (chunks.length === 1) {
+    return ok(chunks[0]!);
+  }
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return ok(combined);
+}
+
 function decodeBase64UrlBlobMap(
   raw: unknown,
+  maxTotalBytes = MAX_JSON_REQUEST_BYTES,
 ): Result<Record<string, Uint8Array> | undefined, BedstoneError> {
   if (raw === undefined) return ok(undefined);
   if (!isPlainJsonObject(raw)) {
@@ -387,8 +492,17 @@ function decodeBase64UrlBlobMap(
       path: "blobs",
     });
   }
+  const entries = Object.entries(raw);
+  if (entries.length > MAX_BLOB_MAP_ENTRIES) {
+    return err({
+      code: "InvalidManifest",
+      message: `blobs map exceeds maximum of ${MAX_BLOB_MAP_ENTRIES} entries`,
+      path: "blobs",
+    });
+  }
   const out: Record<string, Uint8Array> = {};
-  for (const [sha, b64u] of Object.entries(raw)) {
+  let totalDecodedBytes = 0;
+  for (const [sha, b64u] of entries) {
     if (!isValidSha256Hex(sha) || typeof b64u !== "string") {
       return err({
         code: "InvalidManifest",
@@ -396,11 +510,27 @@ function decodeBase64UrlBlobMap(
         path: `blobs.${sha}`,
       });
     }
+    const approxBytes = Math.ceil((b64u.length * 3) / 4);
+    if (totalDecodedBytes + approxBytes > maxTotalBytes) {
+      return err({
+        code: "InvalidManifest",
+        message: `Decoded blobs payload exceeds maximum allowed size of ${maxTotalBytes} bytes`,
+        path: "blobs",
+      });
+    }
     const normalized = b64u.replace(/-/g, "+").replace(/_/g, "/");
     const pad =
       normalized.length % 4 === 0 ? "" : "=".repeat(4 - (normalized.length % 4));
     try {
       const bin = atob(normalized + pad);
+      totalDecodedBytes += bin.length;
+      if (totalDecodedBytes > maxTotalBytes) {
+        return err({
+          code: "InvalidManifest",
+          message: `Decoded blobs payload exceeds maximum allowed size of ${maxTotalBytes} bytes`,
+          path: "blobs",
+        });
+      }
       const bytes = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) {
         bytes[i] = bin.charCodeAt(i);
@@ -1037,9 +1167,22 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         : existingBedstoneId ?? artifact.bedstone_id;
 
     const pinnedBlobHashes = collectArtifactTreeBlobHashes(artifact);
-    if (req.blobs) {
-      for (const claimedSha of Object.keys(req.blobs)) {
-        pinnedBlobHashes.add(claimedSha);
+    if (artifact.kind === "promote" && artifact.tree === undefined) {
+      const stageTreeRow = this.sql
+        .exec<{ tree_json: string }>(
+          "SELECT tree_json FROM stages WHERE digest = ? LIMIT 1",
+          artifact.stage_digest,
+        )
+        .toArray()[0];
+      if (stageTreeRow) {
+        try {
+          const stageTree = JSON.parse(stageTreeRow.tree_json) as FileTree;
+          for (const entry of Object.values(stageTree)) {
+            pinnedBlobHashes.add(entry.sha256);
+          }
+        } catch {
+          // ignore malformed stage projection; verifier will validate
+        }
       }
     }
     const releaseBlobPins = this.pinInFlightBlobs(pinnedBlobHashes);
@@ -1054,11 +1197,33 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
 
       await this.awaitActiveR2Deletes(pinnedBlobHashes);
 
+      const sqlCtxRes = this.createSqlVerificationContextSync();
+      if (!sqlCtxRes.ok) return sqlCtxRes;
+      const sqlCtx = sqlCtxRes.value;
+
+      const candidateReferencedBlobs = collectArtifactTreeBlobHashes(artifact);
+      if (
+        artifact.kind === "promote" &&
+        artifact.tree === undefined &&
+        sqlCtx !== null
+      ) {
+        const st = sqlCtx.getStage(artifact.stage_digest);
+        if (st) {
+          for (const fileEntry of Object.values(st.tree)) {
+            candidateReferencedBlobs.add(fileEntry.sha256);
+          }
+        }
+      }
+
       const overlayBlobs = new Map<string, Uint8Array>();
       const inlineBlobsToCommit = new Map<string, Uint8Array>();
       const r2BlobsToCommit = new Map<string, Uint8Array>();
       if (req.blobs) {
         for (const [claimedSha, rawBytes] of Object.entries(req.blobs)) {
+          // M-5: Ignore unreferenced blobs — never persist blobs not referenced by the artifact's tree.
+          if (!candidateReferencedBlobs.has(claimedSha)) {
+            continue;
+          }
           const bytes =
             rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
           const actualSha = await sha256Hex(bytes, this.cryptoPort);
@@ -1079,10 +1244,6 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           }
         }
       }
-
-      const sqlCtxRes = this.createSqlVerificationContextSync();
-      if (!sqlCtxRes.ok) return sqlCtxRes;
-      const sqlCtx = sqlCtxRes.value;
 
       const blobPort = createDoBlobStorePort({
         sql: this.sql,
@@ -1180,8 +1341,17 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         resultingTreeDigest,
       } = verifyRes.value;
 
-      // L-4: Persist >64 KiB R2 blobs only AFTER cryptographic verification succeeds.
+      const verifiedReferencedBlobs = collectArtifactTreeBlobHashes(artifact);
+      if (resultingTree !== undefined) {
+        for (const fileEntry of Object.values(resultingTree)) {
+          verifiedReferencedBlobs.add(fileEntry.sha256);
+        }
+      }
+
+      // L-4 & M-5: Persist >64 KiB R2 blobs only AFTER cryptographic verification succeeds
+      // and only when referenced by the verified artifact's tree.
       for (const [sha, bytes] of r2BlobsToCommit.entries()) {
+        if (!verifiedReferencedBlobs.has(sha)) continue;
         const putRes = await storeBlob({
           sql: this.sql,
           bucket: this.env.BEDSTONE_BLOBS,
@@ -1406,7 +1576,11 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           }
 
           for (const [sha, bytes] of inlineBlobsToCommit.entries()) {
+            if (!verifiedReferencedBlobs.has(sha)) continue;
             writeInlineBlobSync(this.sql, sha, bytes);
+          }
+          for (const sha of verifiedReferencedBlobs) {
+            this.sql.exec("DELETE FROM uploaded_blobs WHERE sha256 = ?", sha);
           }
 
           const ingestNowMs = clock.now();
@@ -1584,6 +1758,13 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
 
     const bytes =
       req.bytes instanceof Uint8Array ? req.bytes : new Uint8Array(req.bytes);
+    if (bytes.byteLength > MAX_BLOB_REQUEST_BYTES) {
+      return err({
+        code: "InvalidManifest",
+        message: `Blob exceeds maximum allowed size of ${MAX_BLOB_REQUEST_BYTES} bytes`,
+        path: "bytes",
+      });
+    }
     const actualSha = await sha256Hex(bytes, this.cryptoPort);
     if (
       req.expectedSha256 !== undefined &&
@@ -1604,7 +1785,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     }
     try {
       await this.awaitActiveR2Deletes([actualSha]);
-      return await storeBlob({
+      const stored = await storeBlob({
         sql: this.sql,
         bucket: this.env.BEDSTONE_BLOBS,
         bytes,
@@ -1613,6 +1794,22 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         precomputedSha256: actualSha,
         crypto: this.cryptoPort,
       });
+      if (stored.ok) {
+        const uploadedAt = this.resolveNowMs(req.nowMs);
+        this.sql.exec(
+          `INSERT INTO uploaded_blobs (sha256, storage, size, uploaded_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(sha256) DO UPDATE SET
+             storage = excluded.storage,
+             size = excluded.size,
+             uploaded_at = excluded.uploaded_at`,
+          actualSha,
+          stored.value.storage,
+          stored.value.size,
+          uploadedAt,
+        );
+      }
+      return stored;
     } finally {
       releasePin();
     }
@@ -2772,16 +2969,30 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         path: "nowMs",
       });
     }
+    if (
+      req.orphanBlobGraceMs !== undefined &&
+      (!Number.isSafeInteger(req.orphanBlobGraceMs) || req.orphanBlobGraceMs < 0)
+    ) {
+      return err({
+        code: "InvalidManifest",
+        message: "gcStages orphanBlobGraceMs must be a non-negative safe integer",
+        path: "orphanBlobGraceMs",
+      });
+    }
 
-    return this.gcStagesInternal(this.resolveNowMs(req.nowMs));
+    return this.gcStagesInternal(
+      this.resolveNowMs(req.nowMs),
+      req.orphanBlobGraceMs ?? DEFAULT_ORPHAN_BLOB_GRACE_MS,
+    );
   }
 
   override async alarm(): Promise<void> {
-    await this.gcStagesInternal(this.clockPort.now());
+    await this.gcStagesInternal(this.clockPort.now(), DEFAULT_ORPHAN_BLOB_GRACE_MS);
   }
 
   private async gcStagesInternal(
     nowMs: number,
+    orphanBlobGraceMs = DEFAULT_ORPHAN_BLOB_GRACE_MS,
   ): Promise<Result<GcStagesResult, BedstoneError>> {
     const plan = this.ctx.storage.transactionSync(() => {
       const bedstoneId = this.getInitializedBedstoneIdSync();
@@ -2828,7 +3039,15 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         }
       }
 
-      if (eligibleStageDigests.size === 0) {
+      const expiredUploadedBlobs = this.sql
+        .exec<{ sha256: string; storage: string; size: number; uploaded_at: number }>(
+          "SELECT sha256, storage, size, uploaded_at FROM uploaded_blobs WHERE uploaded_at + ? <= ?",
+          orphanBlobGraceMs,
+          nowMs,
+        )
+        .toArray();
+
+      if (eligibleStageDigests.size === 0 && expiredUploadedBlobs.length === 0) {
         return {
           bedstoneId,
           deletedStages: [] as string[],
@@ -2891,7 +3110,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         }
       }
 
-      if (deletedStages.length === 0) {
+      if (deletedStages.length === 0 && expiredUploadedBlobs.length === 0) {
         return {
           bedstoneId,
           deletedStages: [] as string[],
@@ -2924,6 +3143,15 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         stillReferencedBlobs.add(f.sha256);
       }
 
+      // Include expired standalone PUT /blobs uploads that remain unreferenced past the grace period.
+      for (const ub of expiredUploadedBlobs) {
+        if (stillReferencedBlobs.has(ub.sha256)) {
+          this.sql.exec("DELETE FROM uploaded_blobs WHERE sha256 = ?", ub.sha256);
+        } else {
+          candidateBlobs.set(ub.sha256, ub.size);
+        }
+      }
+
       const deletedInlineBlobs: string[] = [];
       const r2CandidateBlobs: string[] = [];
 
@@ -2937,6 +3165,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             continue;
           }
           this.sql.exec("DELETE FROM inline_blobs WHERE sha256 = ?", sha);
+          this.sql.exec("DELETE FROM uploaded_blobs WHERE sha256 = ?", sha);
           deletedInlineBlobs.push(sha);
         } else if (size > INLINE_BLOB_MAX_BYTES) {
           r2CandidateBlobs.push(sha);
@@ -2958,10 +3187,12 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         );
       }
 
-      this.sql.exec(
-        "UPDATE policy_state SET expected_artifact_count = MAX(0, expected_artifact_count - ?) WHERE id = 1",
-        deletedStages.length,
-      );
+      if (deletedStages.length > 0) {
+        this.sql.exec(
+          "UPDATE policy_state SET expected_artifact_count = MAX(0, expected_artifact_count - ?) WHERE id = 1",
+          deletedStages.length,
+        );
+      }
 
       return {
         bedstoneId,
@@ -2998,6 +3229,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           const r2Key = formatR2BlobKey(plan.bedstoneId, sha);
           const head = await this.env.BEDSTONE_BLOBS.head(r2Key);
           if (head === null) {
+            this.sql.exec("DELETE FROM uploaded_blobs WHERE sha256 = ?", sha);
             continue;
           }
           if (!isStillUnreferenced(sha)) {
@@ -3008,6 +3240,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           try {
             await deletePromise;
             this.verifiedBlobSizes.delete(sha);
+            this.sql.exec("DELETE FROM uploaded_blobs WHERE sha256 = ?", sha);
             deletedR2Blobs.push(sha);
           } finally {
             if (this.activeR2DeletePromises.get(sha) === deletePromise) {
@@ -3069,7 +3302,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
 
     const rows = this.sql
       .exec<OutboxRow>(
-        "SELECT id, bedstone_id, seq, digest, kind, ref, actor_key_id, summary, occurred_at, delivered_at FROM event_outbox WHERE delivered_at IS NULL AND id > ? ORDER BY id ASC LIMIT ?",
+        "SELECT id, bedstone_id, seq, digest, kind, ref, actor_key_id, summary, occurred_at, delivered_at, attempts, last_error, dead_lettered_at FROM event_outbox WHERE delivered_at IS NULL AND dead_lettered_at IS NULL AND id > ? ORDER BY id ASC LIMIT ?",
         cursor,
         limit + 1,
       )
@@ -3118,24 +3351,73 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     });
     if (!authRes.ok) return authRes;
 
+    if (emitter === null && req.acknowledgeWithoutSink !== true) {
+      return err({
+        code: "InvalidManifest",
+        message:
+          "No outbox emitter configured (bind BEDSTONE_EVENTS, register a custom outbox emitter, or pass acknowledgeWithoutSink: true)",
+        path: "outbox",
+      });
+    }
+
+    if (
+      req.maxAttempts !== undefined &&
+      (!Number.isSafeInteger(req.maxAttempts) || req.maxAttempts < 1)
+    ) {
+      return err({
+        code: "InvalidManifest",
+        message: "maxAttempts must be a positive safe integer",
+        path: "maxAttempts",
+      });
+    }
+    const maxAttempts = req.maxAttempts ?? DEFAULT_OUTBOX_MAX_ATTEMPTS;
+
     const limit = Math.min(Math.max(Math.trunc(req.limit ?? 100), 1), 1000);
     const rows = this.sql
       .exec<OutboxRow>(
-        "SELECT id, bedstone_id, seq, digest, kind, ref, actor_key_id, summary, occurred_at, delivered_at FROM event_outbox WHERE delivered_at IS NULL ORDER BY id ASC LIMIT ?",
+        "SELECT id, bedstone_id, seq, digest, kind, ref, actor_key_id, summary, occurred_at, delivered_at, attempts, last_error, dead_lettered_at FROM event_outbox WHERE delivered_at IS NULL AND dead_lettered_at IS NULL ORDER BY id ASC LIMIT ?",
         limit,
       )
       .toArray();
 
     const deliveredEvents: ClaimCheckEvent[] = [];
+    let failedCount = 0;
+    let deadLetteredCount = 0;
     const deliveredAt = this.resolveNowMs(req.nowMs);
 
     for (const row of rows) {
       const event = outboxRowToClaimCheck(row);
-      if (emitter) {
-        await emitter.emit(event);
+      if (emitter !== null) {
+        try {
+          await emitter.emit(event);
+        } catch (emitError) {
+          const nextAttempts = (row.attempts ?? 0) + 1;
+          const errorMessage = (
+            emitError instanceof Error ? emitError.message : String(emitError)
+          ).slice(0, 1024);
+          if (nextAttempts >= maxAttempts) {
+            this.sql.exec(
+              "UPDATE event_outbox SET attempts = ?, last_error = ?, dead_lettered_at = ? WHERE id = ? AND delivered_at IS NULL",
+              nextAttempts,
+              errorMessage,
+              deliveredAt,
+              row.id,
+            );
+            deadLetteredCount++;
+          } else {
+            this.sql.exec(
+              "UPDATE event_outbox SET attempts = ?, last_error = ? WHERE id = ? AND delivered_at IS NULL",
+              nextAttempts,
+              errorMessage,
+              row.id,
+            );
+          }
+          failedCount++;
+          continue;
+        }
       }
       this.sql.exec(
-        "UPDATE event_outbox SET delivered_at = ? WHERE id = ? AND delivered_at IS NULL",
+        "UPDATE event_outbox SET delivered_at = ?, attempts = attempts + 1, last_error = NULL WHERE id = ? AND delivered_at IS NULL",
         deliveredAt,
         row.id,
       );
@@ -3145,12 +3427,14 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const remainingCount =
       this.sql
         .exec<{ cnt: number }>(
-          "SELECT COUNT(*) AS cnt FROM event_outbox WHERE delivered_at IS NULL",
+          "SELECT COUNT(*) AS cnt FROM event_outbox WHERE delivered_at IS NULL AND dead_lettered_at IS NULL",
         )
         .toArray()[0]?.cnt ?? 0;
 
     return ok({
       deliveredCount: deliveredEvents.length,
+      failedCount,
+      deadLetteredCount,
       remainingCount,
       events: deliveredEvents,
     });
@@ -3475,7 +3759,24 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
 
     try {
       if (method === "POST" && pathname === "/inception") {
-        const rawBody: unknown = await request.json();
+        const oversize = checkContentLengthHeader(request, MAX_JSON_REQUEST_BYTES);
+        if (oversize !== null) return oversize;
+        const earlyAuth = await this.authorize({
+          token,
+          requiredScope: "promote",
+        });
+        if (!earlyAuth.ok) {
+          await drainAndDiscardBody(request, MAX_JSON_REQUEST_BYTES);
+          return resultToHttpResponse(earlyAuth);
+        }
+        const bodyRes = await readRequestBodyBounded(
+          request,
+          MAX_JSON_REQUEST_BYTES,
+        );
+        if (!bodyRes.ok) return bodyRes.error;
+        const rawBody: unknown = JSON.parse(
+          new TextDecoder().decode(bodyRes.value),
+        );
         if (!isPlainJsonObject(rawBody)) {
           return resultToHttpResponse(
             err({
@@ -3484,7 +3785,10 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             }),
           );
         }
-        const blobs = decodeBase64UrlBlobMap(rawBody["blobs"]);
+        const blobs = decodeBase64UrlBlobMap(
+          rawBody["blobs"],
+          MAX_JSON_REQUEST_BYTES,
+        );
         if (!blobs.ok) return resultToHttpResponse(blobs);
         return resultToHttpResponse(
           await this.inception({
@@ -3501,7 +3805,26 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       }
 
       if (method === "POST" && pathname === "/artifacts") {
-        const rawBody: unknown = await request.json();
+        const oversize = checkContentLengthHeader(request, MAX_JSON_REQUEST_BYTES);
+        if (oversize !== null) return oversize;
+        const existingBedstoneId = this.getInitializedBedstoneIdSync();
+        const earlyAuth = await this.authorize({
+          token,
+          requiredScope: ["stage", "append", "promote"],
+          expectedBedstoneId: existingBedstoneId ?? undefined,
+        });
+        if (!earlyAuth.ok) {
+          await drainAndDiscardBody(request, MAX_JSON_REQUEST_BYTES);
+          return resultToHttpResponse(earlyAuth);
+        }
+        const bodyRes = await readRequestBodyBounded(
+          request,
+          MAX_JSON_REQUEST_BYTES,
+        );
+        if (!bodyRes.ok) return bodyRes.error;
+        const rawBody: unknown = JSON.parse(
+          new TextDecoder().decode(bodyRes.value),
+        );
         if (!isPlainJsonObject(rawBody)) {
           return resultToHttpResponse(
             err({
@@ -3510,7 +3833,10 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             }),
           );
         }
-        const blobs = decodeBase64UrlBlobMap(rawBody["blobs"]);
+        const blobs = decodeBase64UrlBlobMap(
+          rawBody["blobs"],
+          MAX_JSON_REQUEST_BYTES,
+        );
         if (!blobs.ok) return resultToHttpResponse(blobs);
         // Never trust client-supplied enforceClockWindow, requireActivePolicyHead, or expectedPolicyRef on public HTTP ingress.
         return resultToHttpResponse(
@@ -3530,12 +3856,38 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       }
 
       if (method === "PUT" && pathname === "/blobs") {
-        const bytes = new Uint8Array(await request.arrayBuffer());
+        const oversize = checkContentLengthHeader(request, MAX_BLOB_REQUEST_BYTES);
+        if (oversize !== null) return oversize;
+        const existingBedstoneId = this.getInitializedBedstoneIdSync();
+        if (existingBedstoneId === null) {
+          await drainAndDiscardBody(request, MAX_BLOB_REQUEST_BYTES);
+          return resultToHttpResponse(
+            err({
+              code: "InvalidManifest",
+              message:
+                "Repository has not been initialized with an inception artifact",
+            }),
+          );
+        }
+        const earlyAuth = await this.authorize({
+          token,
+          requiredScope: ["stage", "append", "promote"],
+          expectedBedstoneId: existingBedstoneId,
+        });
+        if (!earlyAuth.ok) {
+          await drainAndDiscardBody(request, MAX_BLOB_REQUEST_BYTES);
+          return resultToHttpResponse(earlyAuth);
+        }
+        const bodyRes = await readRequestBodyBounded(
+          request,
+          MAX_BLOB_REQUEST_BYTES,
+        );
+        if (!bodyRes.ok) return bodyRes.error;
         const expectedSha256 = url.searchParams.get("sha256") ?? undefined;
         const bedstoneId = url.searchParams.get("bedstoneId") ?? undefined;
         return resultToHttpResponse(
           await this.putBlob({
-            bytes,
+            bytes: bodyRes.value,
             expectedSha256,
             bedstoneId,
             token,
@@ -3794,6 +4146,15 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
 
       if (method === "GET" && pathname === "/search") {
         const q = url.searchParams.get("q") ?? "";
+        if (q.length > MAX_SEARCH_QUERY_CHARS) {
+          return resultToHttpResponse(
+            err({
+              code: "InvalidManifest",
+              message: `Search query exceeds maximum length of ${MAX_SEARCH_QUERY_CHARS} characters`,
+              path: "query",
+            }),
+          );
+        }
         const kindParam = url.searchParams.get("kind") as SearchEntityKind | null;
         const refParam = url.searchParams.get("ref") ?? undefined;
         const limitParam = url.searchParams.get("limit");

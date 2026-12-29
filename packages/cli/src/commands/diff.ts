@@ -165,7 +165,7 @@ export async function runDiffCommand(
           : positionals[1];
 
   // Lightweight remote fast-path: use GET /diff for remote-vs-remote diffs, or GET /files for remote-ref-vs-workdir
-  if (globals.remote) {
+  if (globals.remote && globals.expectedBedstoneId === undefined) {
     const remote = globals.remote;
     let remoteFrom = fromSpec;
     let remoteTo = toSpec;

@@ -49,6 +49,150 @@ const RESERVED_PROTO_KEYS = new Set<string>([
 
 /** Maximum allowed stage TTL (1 year in milliseconds). */
 export const MAX_STAGE_TTL_MS = 365 * 24 * 60 * 60 * 1000;
+/** Maximum character length for long body/comment fields (512 KiB). */
+export const MAX_BODY_LENGTH = 512 * 1024;
+/** Maximum character length for messages, summaries, titles, reasons, and field values (16 KiB). */
+export const MAX_SHORT_TEXT_LENGTH = 16 * 1024;
+/** Maximum character length for identifiers, tags, codes, and record keys. */
+export const MAX_IDENTIFIER_LENGTH = 512;
+/** Maximum number of tags allowed on a note artifact. */
+export const MAX_TAGS_COUNT = 256;
+
+// Ed25519 twisted Edwards curve constants over F_p (RFC 8032 §5.1)
+const ED25519_P = (1n << 255n) - 19n;
+const ED25519_D =
+  37095705934669439343138083508754565189542113879843219016388785533085940283555n;
+const ED25519_SQRT_M1 =
+  19681161376707505956807079304988542015446066515923890162744021073123829784752n;
+const ED25519_P_MINUS_5_DIV_8 = (ED25519_P - 5n) >> 3n;
+
+/** All 8 canonical Ed25519 small-order torsion point encodings (orders 1, 2, 4, 8). */
+const ED25519_LOW_ORDER_POINTS_HEX = new Set<string>([
+  "0100000000000000000000000000000000000000000000000000000000000000", // order 1 (identity)
+  "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // order 2
+  "0000000000000000000000000000000000000000000000000000000000000000", // order 4 (+sqrt(-1), 0)
+  "0000000000000000000000000000000000000000000000000000000000000080", // order 4 (-sqrt(-1), 0)
+  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a", // order 8
+  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa", // order 8
+  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05", // order 8
+  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85", // order 8
+]);
+
+function modP(n: bigint): bigint {
+  const r = n % ED25519_P;
+  return r >= 0n ? r : r + ED25519_P;
+}
+
+function modPowP(base: bigint, exp: bigint): bigint {
+  let result = 1n;
+  let b = modP(base);
+  let e = exp;
+  while (e > 0n) {
+    if ((e & 1n) === 1n) {
+      result = (result * b) % ED25519_P;
+    }
+    b = (b * b) % ED25519_P;
+    e >>= 1n;
+  }
+  return result;
+}
+
+function doubleEd25519Point(
+  x: bigint,
+  y: bigint,
+  z: bigint,
+): [bigint, bigint, bigint] {
+  const a = (x * x) % ED25519_P;
+  const b = (y * y) % ED25519_P;
+  const c = (2n * ((z * z) % ED25519_P)) % ED25519_P;
+  const h = (a + b) % ED25519_P;
+  const xySum = (x + y) % ED25519_P;
+  const e = modP(h - ((xySum * xySum) % ED25519_P));
+  const g = modP(a - b);
+  const f = (c + g) % ED25519_P;
+  const x3 = (e * f) % ED25519_P;
+  const y3 = (g * h) % ED25519_P;
+  const z3 = (f * g) % ED25519_P;
+  return [x3, y3, z3];
+}
+
+/**
+ * Validates that a 32-byte Ed25519 compressed public key is canonical (y < p,
+ * canonical sign bit when x === 0), lies on the twisted Edwards curve
+ * -x^2 + y^2 ≡ 1 + d*x^2*y^2 (mod p), and is NOT a small-order torsion point
+ * (explicit check of all 8 low-order encodings + [8]P !== identity).
+ */
+export function validateEd25519PublicKeyBytes(
+  bytes: Uint8Array,
+  path: string,
+): Result<void, BedstoneError> {
+  if (bytes.byteLength !== 32) {
+    return invalid("Ed25519 public key must be exactly 32 bytes", path);
+  }
+  if (ED25519_LOW_ORDER_POINTS_HEX.has(bytesToHex(bytes))) {
+    return invalid(
+      "Ed25519 public key must not be a small-order torsion point",
+      path,
+    );
+  }
+
+  const signBit = (bytes[31]! >> 7) & 1;
+  let y = 0n;
+  for (let i = 31; i >= 0; i--) {
+    const byte = i === 31 ? bytes[i]! & 0x7f : bytes[i]!;
+    y = (y << 8n) | BigInt(byte);
+  }
+  if (y >= ED25519_P) {
+    return invalid(
+      "Ed25519 public key has non-canonical y coordinate (y >= p)",
+      path,
+    );
+  }
+
+  const y2 = (y * y) % ED25519_P;
+  const u = modP(y2 - 1n);
+  const v = (ED25519_D * y2 + 1n) % ED25519_P;
+  const v2 = (v * v) % ED25519_P;
+  const v3 = (v2 * v) % ED25519_P;
+  const v7 = (((v3 * v3) % ED25519_P) * v) % ED25519_P;
+  const uv7 = (u * v7) % ED25519_P;
+  let x = (((u * v3) % ED25519_P) * modPowP(uv7, ED25519_P_MINUS_5_DIV_8)) % ED25519_P;
+
+  const vx2 = (v * ((x * x) % ED25519_P)) % ED25519_P;
+  if (vx2 !== u) {
+    if (vx2 === modP(-u)) {
+      x = (x * ED25519_SQRT_M1) % ED25519_P;
+    } else {
+      return invalid(
+        "Ed25519 public key does not decode to a valid point on the curve",
+        path,
+      );
+    }
+  }
+
+  if (x === 0n && signBit === 1) {
+    return invalid(
+      "Ed25519 public key has non-canonical sign bit for x = 0",
+      path,
+    );
+  }
+  if (x !== 0n && Number(x & 1n) !== signBit) {
+    x = ED25519_P - x;
+  }
+
+  // Verify [8]P !== identity (rejects all torsion points of order 1, 2, 4, or 8)
+  let [px, py, pz] = doubleEd25519Point(x, y, 1n);
+  [px, py, pz] = doubleEd25519Point(px, py, pz);
+  [px, py, pz] = doubleEd25519Point(px, py, pz);
+  if (px === 0n && py === pz) {
+    return invalid(
+      "Ed25519 public key must not be a small-order torsion point",
+      path,
+    );
+  }
+
+  return ok(undefined);
+}
 
 const ED25519_SPKI_PREFIX = new Uint8Array([
   0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
@@ -103,9 +247,16 @@ function checkAllowedKeys(
 function requireNonEmptyString(
   val: unknown,
   path: string,
+  maxLength?: number,
 ): Result<string, BedstoneError> {
   if (typeof val !== "string" || val.length === 0) {
     return invalid("Must be a non-empty string", path);
+  }
+  if (maxLength !== undefined && val.length > maxLength) {
+    return invalid(
+      `String exceeds maximum length of ${maxLength} characters`,
+      path,
+    );
   }
   return ok(val);
 }
@@ -113,9 +264,16 @@ function requireNonEmptyString(
 function requireString(
   val: unknown,
   path: string,
+  maxLength?: number,
 ): Result<string, BedstoneError> {
   if (typeof val !== "string") {
     return invalid("Must be a string", path);
+  }
+  if (maxLength !== undefined && val.length > maxLength) {
+    return invalid(
+      `String exceeds maximum length of ${maxLength} characters`,
+      path,
+    );
   }
   return ok(val);
 }
@@ -373,6 +531,9 @@ export function validateSignerPublicKey(
           path,
         );
       }
+      const rawPoint = isRawEd25519 ? bytes : bytes.subarray(12, 44);
+      const ptRes = validateEd25519PublicKeyBytes(rawPoint, path);
+      if (!ptRes.ok) return ptRes;
       return ok(val);
     }
     const isRawP256 = bytes.byteLength === 65 && bytes[0] === 0x04;
@@ -405,6 +566,8 @@ export function validateSignerPublicKey(
       if (!xBytes.ok || xBytes.value.byteLength !== 32) {
         return invalid("Ed25519 JWK x must decode to exactly 32 bytes", `${path}.x`);
       }
+      const ptRes = validateEd25519PublicKeyBytes(xBytes.value, `${path}.x`);
+      if (!ptRes.ok) return ptRes;
       const jwk: Ed25519PublicKeyJwk = {
         kty: "OKP",
         crv: "Ed25519",
@@ -462,13 +625,18 @@ export function canonicalPublicKeyFingerprint(
       }
       const bytes = bytesRes.value;
       if (bytes.byteLength === 32) {
+        const ptRes = validateEd25519PublicKeyBytes(bytes, path);
+        if (!ptRes.ok) return ptRes;
         return ok(`ed25519:${bytesToHex(bytes)}`);
       }
       if (
         bytes.byteLength === 44 &&
         hasBytePrefix(bytes, ED25519_SPKI_PREFIX)
       ) {
-        return ok(`ed25519:${bytesToHex(bytes.subarray(12, 44))}`);
+        const rawPoint = bytes.subarray(12, 44);
+        const ptRes = validateEd25519PublicKeyBytes(rawPoint, path);
+        if (!ptRes.ok) return ptRes;
+        return ok(`ed25519:${bytesToHex(rawPoint)}`);
       }
       return invalid("Invalid Ed25519 public_key format", path);
     }
@@ -476,6 +644,8 @@ export function canonicalPublicKeyFingerprint(
     if (!xRes.ok || xRes.value.byteLength !== 32) {
       return invalid("Invalid Ed25519 JWK x coordinate", `${path}.x`);
     }
+    const ptRes = validateEd25519PublicKeyBytes(xRes.value, `${path}.x`);
+    if (!ptRes.ok) return ptRes;
     return ok(`ed25519:${bytesToHex(xRes.value)}`);
   }
 
@@ -913,8 +1083,19 @@ function validateStringRecord(
   }
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(val)) {
-    if (k.length === 0 || RESERVED_PROTO_KEYS.has(k) || typeof v !== "string") {
+    if (
+      k.length === 0 ||
+      k.length > MAX_IDENTIFIER_LENGTH ||
+      RESERVED_PROTO_KEYS.has(k) ||
+      typeof v !== "string"
+    ) {
       return invalid("Entries must have valid non-empty string keys and string values", `${path}["${k}"]`);
+    }
+    if (v.length > MAX_SHORT_TEXT_LENGTH) {
+      return invalid(
+        `String value exceeds maximum length of ${MAX_SHORT_TEXT_LENGTH} characters`,
+        `${path}["${k}"]`,
+      );
     }
     setOwn(out, k, v);
   }
@@ -930,7 +1111,11 @@ function validateTicketFields(
   }
   const out: Record<string, TicketFieldValue> = {};
   for (const [k, v] of Object.entries(val)) {
-    if (k.length === 0 || RESERVED_PROTO_KEYS.has(k)) {
+    if (
+      k.length === 0 ||
+      k.length > MAX_IDENTIFIER_LENGTH ||
+      RESERVED_PROTO_KEYS.has(k)
+    ) {
       return invalid(`Invalid field key "${k}"`, path);
     }
     if (
@@ -941,6 +1126,12 @@ function validateTicketFields(
     ) {
       return invalid(
         "Field values must be string, finite number, boolean, or null",
+        `${path}["${k}"]`,
+      );
+    }
+    if (typeof v === "string" && v.length > MAX_SHORT_TEXT_LENGTH) {
+      return invalid(
+        `Field value exceeds maximum length of ${MAX_SHORT_TEXT_LENGTH} characters`,
         `${path}["${k}"]`,
       );
     }
@@ -1209,6 +1400,12 @@ function validateManifestBody(
       if (!bedstoneId.ok) return bedstoneId;
       const refRes = requireRefName(val["ref"], "$.ref");
       if (!refRes.ok) return refRes;
+      if (refRes.value !== "main" && refRes.value !== "policy") {
+        return invalid(
+          'Policy artifacts may only target ref "main" or "policy"',
+          "$.ref",
+        );
+      }
       const parentsRes = requireDigestArray(val["parents"], "$.parents", 1);
       if (!parentsRes.ok) return parentsRes;
       let policyRef: string | undefined;
@@ -1221,7 +1418,7 @@ function validateManifestBody(
       if (!policyRes.ok) return policyRes;
       let reason: string | undefined;
       if (val["reason"] !== undefined) {
-        const rRes = requireString(val["reason"], "$.reason");
+        const rRes = requireString(val["reason"], "$.reason", MAX_SHORT_TEXT_LENGTH);
         if (!rRes.ok) return rRes;
         reason = rRes.value;
       }
@@ -1260,7 +1457,7 @@ function validateManifestBody(
       if (!treeRes.ok) return treeRes;
       const tdRes = requireSha256Hex(val["tree_digest"], "$.tree_digest");
       if (!tdRes.ok) return tdRes;
-      const msgRes = requireString(val["message"], "$.message");
+      const msgRes = requireString(val["message"], "$.message", MAX_SHORT_TEXT_LENGTH);
       if (!msgRes.ok) return msgRes;
       let trailers: Readonly<Record<string, string>> | undefined;
       if (val["trailers"] !== undefined) {
@@ -1293,7 +1490,7 @@ function validateManifestBody(
       if (!bedstoneId.ok) return bedstoneId;
       const policyRefRes = requireSha256Hex(val["policy_ref"], "$.policy_ref");
       if (!policyRefRes.ok) return policyRefRes;
-      const stageIdRes = requireNonEmptyString(val["stage_id"], "$.stage_id");
+      const stageIdRes = requireNonEmptyString(val["stage_id"], "$.stage_id", MAX_IDENTIFIER_LENGTH);
       if (!stageIdRes.ok) return stageIdRes;
       const baseCommitRes = requireSha256Hex(val["base_commit"], "$.base_commit");
       if (!baseCommitRes.ok) return baseCommitRes;
@@ -1303,7 +1500,7 @@ function validateManifestBody(
       if (!treeRes.ok) return treeRes;
       const tdRes = requireSha256Hex(val["tree_digest"], "$.tree_digest");
       if (!tdRes.ok) return tdRes;
-      const summaryRes = requireString(val["summary"], "$.summary");
+      const summaryRes = requireString(val["summary"], "$.summary", MAX_SHORT_TEXT_LENGTH);
       if (!summaryRes.ok) return summaryRes;
       let ttlMs: number | undefined;
       if (val["ttl_ms"] !== undefined) {
@@ -1370,7 +1567,7 @@ function validateManifestBody(
       if (!tdRes.ok) return tdRes;
       let message: string | undefined;
       if (val["message"] !== undefined) {
-        const mRes = requireString(val["message"], "$.message");
+        const mRes = requireString(val["message"], "$.message", MAX_SHORT_TEXT_LENGTH);
         if (!mRes.ok) return mRes;
         message = mRes.value;
       }
@@ -1401,7 +1598,7 @@ function validateManifestBody(
       if (!policyRefRes.ok) return policyRefRes;
       const parentsRes = requireDigestArray(val["parents"], "$.parents", 1);
       if (!parentsRes.ok) return parentsRes;
-      const ticketIdRes = requireNonEmptyString(val["ticket_id"], "$.ticket_id");
+      const ticketIdRes = requireNonEmptyString(val["ticket_id"], "$.ticket_id", MAX_IDENTIFIER_LENGTH);
       if (!ticketIdRes.ok) return ticketIdRes;
       if (RESERVED_PROTO_KEYS.has(ticketIdRes.value)) {
         return invalid(`Invalid ticket_id "${ticketIdRes.value}"`, "$.ticket_id");
@@ -1409,7 +1606,7 @@ function validateManifestBody(
 
       let title: string | undefined;
       if (val["title"] !== undefined) {
-        const tRes = requireNonEmptyString(val["title"], "$.title");
+        const tRes = requireNonEmptyString(val["title"], "$.title", MAX_SHORT_TEXT_LENGTH);
         if (!tRes.ok) return tRes;
         title = tRes.value;
       }
@@ -1434,7 +1631,7 @@ function validateManifestBody(
       }
       let comment: string | undefined;
       if (val["comment"] !== undefined) {
-        const cRes = requireString(val["comment"], "$.comment");
+        const cRes = requireString(val["comment"], "$.comment", MAX_BODY_LENGTH);
         if (!cRes.ok) return cRes;
         comment = cRes.value;
       }
@@ -1481,11 +1678,11 @@ function validateManifestBody(
       if (!parentsRes.ok) return parentsRes;
       let title: string | undefined;
       if (val["title"] !== undefined) {
-        const tRes = requireString(val["title"], "$.title");
+        const tRes = requireString(val["title"], "$.title", MAX_SHORT_TEXT_LENGTH);
         if (!tRes.ok) return tRes;
         title = tRes.value;
       }
-      const bodyRes = requireNonEmptyString(val["body"], "$.body");
+      const bodyRes = requireNonEmptyString(val["body"], "$.body", MAX_BODY_LENGTH);
       if (!bodyRes.ok) return bodyRes;
       let targetDigests: readonly string[] | undefined;
       if (val["target_digests"] !== undefined) {
@@ -1498,9 +1695,12 @@ function validateManifestBody(
         if (!Array.isArray(val["tags"])) {
           return invalid("tags must be an array of non-empty strings", "$.tags");
         }
+        if (val["tags"].length > MAX_TAGS_COUNT) {
+          return invalid(`tags must contain at most ${MAX_TAGS_COUNT} entries`, "$.tags");
+        }
         const tagList: string[] = [];
         for (let i = 0; i < val["tags"].length; i++) {
-          const tr = requireNonEmptyString(val["tags"][i], `$.tags[${i}]`);
+          const tr = requireNonEmptyString(val["tags"][i], `$.tags[${i}]`, MAX_IDENTIFIER_LENGTH);
           if (!tr.ok) return tr;
           tagList.push(tr.value);
         }
@@ -1535,15 +1735,15 @@ function validateManifestBody(
       if (typeof val["severity"] !== "string" || !ALERT_SEVERITY_SET.has(val["severity"])) {
         return invalid("Invalid alert severity", "$.severity");
       }
-      const codeRes = requireNonEmptyString(val["code"], "$.code");
+      const codeRes = requireNonEmptyString(val["code"], "$.code", MAX_IDENTIFIER_LENGTH);
       if (!codeRes.ok) return codeRes;
-      const msgRes = requireNonEmptyString(val["message"], "$.message");
+      const msgRes = requireNonEmptyString(val["message"], "$.message", MAX_SHORT_TEXT_LENGTH);
       if (!msgRes.ok) return msgRes;
       const targetsRes = requireDigestArray(val["target_digests"], "$.target_digests", 1);
       if (!targetsRes.ok) return targetsRes;
       let evidenceRef: string | undefined;
       if (val["evidence_ref"] !== undefined) {
-        const er = requireNonEmptyString(val["evidence_ref"], "$.evidence_ref");
+        const er = requireNonEmptyString(val["evidence_ref"], "$.evidence_ref", MAX_SHORT_TEXT_LENGTH);
         if (!er.ok) return er;
         evidenceRef = er.value;
       }
@@ -1591,13 +1791,13 @@ function validateManifestBody(
       }
       let scope: string | undefined;
       if (val["scope"] !== undefined) {
-        const sr = requireNonEmptyString(val["scope"], "$.scope");
+        const sr = requireNonEmptyString(val["scope"], "$.scope", MAX_IDENTIFIER_LENGTH);
         if (!sr.ok) return sr;
         scope = sr.value;
       }
       let comment: string | undefined;
       if (val["comment"] !== undefined) {
-        const cr = requireString(val["comment"], "$.comment");
+        const cr = requireString(val["comment"], "$.comment", MAX_BODY_LENGTH);
         if (!cr.ok) return cr;
         comment = cr.value;
       }

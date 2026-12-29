@@ -14,7 +14,8 @@ import {
 
 const DUMMY_SHA = "a".repeat(64);
 const DUMMY_REPO = `bedstone:${DUMMY_SHA}`;
-const DUMMY_ED_PUB = "B".repeat(42) + "A"; // distinct valid 32-byte raw key in base64url
+// RFC 8032 §7.1 Test 1 & Test 2 valid prime-order Ed25519 public keys
+const DUMMY_ED_PUB = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
 const DUMMY_EC_JWK = {
   kty: "EC",
   crv: "P-256",
@@ -24,7 +25,7 @@ const DUMMY_EC_JWK = {
 const DUMMY_ED_JWK = {
   kty: "OKP",
   crv: "Ed25519",
-  x: "A".repeat(43),
+  x: "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
 } as const;
 
 describe("Handwritten strict manifest validators & tools.json", () => {

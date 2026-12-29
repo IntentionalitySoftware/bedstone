@@ -77,7 +77,7 @@ export async function runLogCommand(
   const refFilter = typeof values["ref"] === "string" ? values["ref"] : undefined;
   const reverse = values["reverse"] === true;
 
-  if (globals.remote) {
+  if (globals.remote && globals.expectedBedstoneId === undefined) {
     const historyOutcome = await fetchRemoteHistory(
       globals.remote,
       {

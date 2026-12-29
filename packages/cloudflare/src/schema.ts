@@ -22,6 +22,14 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     bytes BLOB NOT NULL
   )`,
 
+  // Standalone PUT /blobs upload tracking for orphan blob GC
+  `CREATE TABLE IF NOT EXISTS uploaded_blobs (
+    sha256 TEXT PRIMARY KEY,
+    storage TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    uploaded_at INTEGER NOT NULL
+  )`,
+
   // Derived projection: ref heads
   `CREATE TABLE IF NOT EXISTS refs (
     ref TEXT PRIMARY KEY,
@@ -158,13 +166,17 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     actor_key_id TEXT NOT NULL,
     summary TEXT NOT NULL,
     occurred_at INTEGER NOT NULL,
-    delivered_at INTEGER
+    delivered_at INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    dead_lettered_at INTEGER
   )`,
 
   `CREATE INDEX IF NOT EXISTS idx_files_sha256 ON files(sha256)`,
   `CREATE INDEX IF NOT EXISTS idx_stages_status ON stages(status)`,
   `CREATE INDEX IF NOT EXISTS idx_artifact_policies_policy_digest ON artifact_policies(policy_digest)`,
   `CREATE INDEX IF NOT EXISTS idx_outbox_undelivered ON event_outbox(delivered_at, id)`,
+  `CREATE INDEX IF NOT EXISTS idx_uploaded_blobs_uploaded_at ON uploaded_blobs(uploaded_at)`,
 ];
 
 export function initializeSchema(sql: SqlStorage): void {
@@ -192,6 +204,21 @@ export function initializeSchema(sql: SqlStorage): void {
     sql.exec(
       "UPDATE policy_state SET expected_artifact_count = (SELECT COUNT(*) FROM artifacts) WHERE id = 1",
     );
+  }
+  const outboxCols = sql
+    .exec<{ name: string }>("PRAGMA table_info(event_outbox)")
+    .toArray()
+    .map((c) => c.name);
+  if (!outboxCols.includes("attempts")) {
+    sql.exec(
+      "ALTER TABLE event_outbox ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
+    );
+  }
+  if (!outboxCols.includes("last_error")) {
+    sql.exec("ALTER TABLE event_outbox ADD COLUMN last_error TEXT");
+  }
+  if (!outboxCols.includes("dead_lettered_at")) {
+    sql.exec("ALTER TABLE event_outbox ADD COLUMN dead_lettered_at INTEGER");
   }
 }
 

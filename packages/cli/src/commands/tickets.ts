@@ -92,7 +92,7 @@ export async function runTicketsCommand(
 
     let bedstoneId: string;
     let ticketMap: Readonly<Record<string, import("@bedstone/core").TicketProjection>>;
-    if (globals.remote) {
+    if (globals.remote && globals.expectedBedstoneId === undefined) {
       const st = await fetchRemoteStateWithoutTrees(globals.remote, io);
       if (st.status === "error") return err(st.error);
       if (st.status === "ok") {

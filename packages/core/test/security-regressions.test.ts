@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_MAX_FUTURE_SKEW_MS,
+  MAX_BODY_LENGTH,
+  MAX_SHORT_TEXT_LENGTH,
   MAX_STAGE_TTL_MS,
+  MAX_TAGS_COUNT,
   base64UrlToBytes,
   bytesToBase64Url,
   canonicalPublicKeyFingerprint,
@@ -22,6 +25,7 @@ import {
   validateSignedArtifact,
   validateSignerPublicKey,
   verifyArtifact,
+  verifyEd25519,
   verifyRepository,
   type BlobStorePort,
   type GeneratedEd25519KeyPair,
@@ -2455,5 +2459,308 @@ describe("Security Review #3 Regressions (@bedstone/core, BEDS-17)", () => {
       ]);
       expect(await digestOf(legitMerge)).toBe(rLegitOffline.value.refs["main"]);
     }
+  });
+
+  it("R3-H-2 (inverts POC-ED-SMALL-ORDER): rejects all 8 Ed25519 small-order torsion points and non-canonical/off-curve encodings across raw, SPKI, and JWK", async () => {
+    const fromHex = (hex: string) =>
+      Uint8Array.from(hex.match(/.{2}/g)!, (h) => Number.parseInt(h, 16));
+    const edSpkiPrefix = Uint8Array.from([
+      0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ]);
+    const wrapSpki = (raw32: Uint8Array) => {
+      const out = new Uint8Array(44);
+      out.set(edSpkiPrefix, 0);
+      out.set(raw32, 12);
+      return bytesToBase64Url(out);
+    };
+
+    const badKeys: ReadonlyArray<readonly [string, Uint8Array]> = [
+      ["order-1 identity", fromHex("01" + "00".repeat(31))],
+      ["order-2", fromHex("ec" + "ff".repeat(30) + "7f")],
+      ["order-4 zero (+i, 0)", fromHex("00".repeat(32))],
+      ["order-4 (-i, 0)", fromHex("00".repeat(31) + "80")],
+      ["order-8 #1", fromHex("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a")],
+      ["order-8 #2", fromHex("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa")],
+      ["order-8 #3", fromHex("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05")],
+      ["order-8 #4", fromHex("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85")],
+      ["non-canonical y === p", fromHex("ed" + "ff".repeat(30) + "7f")],
+      ["non-canonical y > p", fromHex("ff".repeat(31) + "7f")],
+      ["non-canonical x=0 sign=1 (identity)", fromHex("01" + "00".repeat(30) + "80")],
+      ["non-canonical x=0 sign=1 (order-2)", fromHex("ec" + "ff".repeat(31))],
+      ["off-curve point (y=2)", fromHex("02" + "00".repeat(31))],
+    ];
+
+    const B = fromHex("5866666666666666666666666666666666666666666666666666666666666666");
+    const identity = fromHex("01" + "00".repeat(31));
+    const forgedRB = new Uint8Array(64);
+    forgedRB.set(B, 0);
+    forgedRB[32] = 1;
+    const forgedId = new Uint8Array(64);
+    forgedId.set(identity, 0);
+
+    for (const [label, rawBytes] of badKeys) {
+      const rawB64 = bytesToBase64Url(rawBytes);
+      const spkiB64 = wrapSpki(rawBytes);
+      const jwk = { kty: "OKP" as const, crv: "Ed25519" as const, x: rawB64 };
+
+      for (const [fmt, keyVal] of [
+        ["raw", rawB64],
+        ["spki", spkiB64],
+        ["jwk", jwk],
+      ] as const) {
+        const v = validateSignerPublicKey("ed25519", keyVal, "public_key");
+        expect(v.ok, `${label} (${fmt}) validateSignerPublicKey`).toBe(false);
+        if (!v.ok) expect(v.error.code).toBe("InvalidManifest");
+
+        const fp = canonicalPublicKeyFingerprint("ed25519", keyVal);
+        expect(fp.ok, `${label} (${fmt}) fingerprint`).toBe(false);
+        if (!fp.ok) expect(fp.error.code).toBe("InvalidManifest");
+
+        const imp = await importEd25519PublicKey(keyVal);
+        expect(imp.ok, `${label} (${fmt}) import`).toBe(false);
+        if (!imp.ok) expect(imp.error.code).toBe("InvalidManifest");
+
+        const ver = await verifyEd25519(keyVal, "any-digest", bytesToBase64Url(forgedId));
+        expect(ver.ok, `${label} (${fmt}) verifyEd25519`).toBe(false);
+        if (!ver.ok) expect(ver.error.code).toBe("InvalidManifest");
+      }
+    }
+
+    // Forged inception signed only by identity key must be rejected with InvalidManifest
+    const ghostPolicy: Policy = {
+      signers: {
+        ghost: {
+          id: "ghost",
+          algorithm: "ed25519",
+          public_key: bytesToBase64Url(identity),
+          roles: ["promoter", "steward", "contributor"],
+        },
+      },
+      promotionQuorum: { k: 1 },
+    };
+    const forgedInc = {
+      format: 1,
+      kind: "inception",
+      signed_at: T0,
+      rp_id: "bedstone.dev",
+      allowed_origins: ["https://bedstone.dev"],
+      policy: ghostPolicy,
+      signatures: [
+        {
+          algorithm: "ed25519",
+          signer_id: "ghost",
+          signature: bytesToBase64Url(forgedRB),
+        },
+      ],
+    } as SignedArtifact;
+    const repoRes = await verifyRepository({ artifacts: [forgedInc] });
+    expect(repoRes.ok).toBe(false);
+    if (!repoRes.ok) expect(repoRes.error.code).toBe("InvalidManifest");
+
+    // Control: valid prime-order Ed25519 key passes in raw, SPKI, and JWK forms
+    const real = await generateEd25519KeyPair();
+    const realSpki = bytesToBase64Url(
+      new Uint8Array(await crypto.subtle.exportKey("spki", real.publicKey)),
+    );
+    for (const k of [real.publicKeyBase64Url, realSpki, real.publicKeyJwk] as const) {
+      expect(validateSignerPublicKey("ed25519", k, "public_key").ok).toBe(true);
+      expect(canonicalPublicKeyFingerprint("ed25519", k).ok).toBe(true);
+      expect((await importEd25519PublicKey(k)).ok).toBe(true);
+    }
+  });
+
+  it("R3-M-1 (inverts POC-SHADOW-REF): rejects policy artifacts targeting any ref other than main or policy with InvalidManifest", async () => {
+    const alice = await generateEd25519KeyPair();
+    const mallory = await generateEd25519KeyPair();
+    const inc = await signEd(alice, "alice", {
+      format: 1,
+      kind: "inception",
+      signed_at: T0,
+      rp_id: "bedstone.dev",
+      allowed_origins: ["https://bedstone.dev"],
+      policy: {
+        signers: {
+          alice: { id: "alice", algorithm: "ed25519", public_key: alice.publicKeyBase64Url, roles: ["promoter", "contributor"] },
+          mallory: { id: "mallory", algorithm: "ed25519", public_key: mallory.publicKeyBase64Url, roles: ["promoter", "contributor"] },
+        },
+        promotionQuorum: { k: 1 },
+      },
+    });
+    const r0 = await verifyArtifact({ artifact: inc, state: null }, { mode: "live", ports: { clock: createFixedClock(T0) } });
+    expect(r0.ok).toBe(true);
+    if (!r0.ok) return;
+    const state = r0.value.state;
+
+    for (const badRef of ["custom", "shadow", "release/v1", "feature/policy"]) {
+      const shadow = await signEd(alice, "alice", {
+        format: 1,
+        kind: "policy",
+        bedstone_id: state.bedstoneId,
+        ref: badRef,
+        parents: [state.inceptionDigest],
+        policy_ref: state.inceptionDigest,
+        signed_at: T0 + 1000,
+        policy: state.activePolicy,
+        reason: `shadow policy on ${badRef}`,
+      });
+      const val = validateSignedArtifact(shadow);
+      expect(val.ok, badRef).toBe(false);
+      if (!val.ok) expect(val.error.code).toBe("InvalidManifest");
+
+      const live = await verifyArtifact(
+        { artifact: shadow, state },
+        { mode: "live", ports: { clock: createFixedClock(T0 + 1000) } },
+      );
+      expect(live.ok, badRef).toBe(false);
+      if (!live.ok) expect(live.error.code).toBe("InvalidManifest");
+
+      const offline = await verifyRepository(
+        { expectedBedstoneId: state.bedstoneId, artifacts: [inc, shadow] },
+        { mode: "offline" },
+      );
+      expect(offline.ok, badRef).toBe(false);
+      if (!offline.ok) expect(offline.error.code).toBe("InvalidManifest");
+    }
+  });
+
+  it("R3-L-4 (inverts POC-POLICY-PARENT): rejects policy artifacts whose parents include unchained note/stage/ticket_delta/alert/approval artifacts", async () => {
+    const alice = await generateEd25519KeyPair();
+    const blobs = createMemoryBlobStore();
+    const inc = await signEd(alice, "alice", {
+      format: 1,
+      kind: "inception",
+      signed_at: T0,
+      rp_id: "bedstone.dev",
+      allowed_origins: ["https://bedstone.dev"],
+      policy: {
+        signers: {
+          alice: {
+            id: "alice",
+            algorithm: "ed25519",
+            public_key: alice.publicKeyBase64Url,
+            roles: ["promoter", "steward", "contributor", "stage", "approver"],
+          },
+        },
+        promotionQuorum: { k: 1 },
+      },
+    });
+    let state: VerifiedRepoState = (
+      await verifyArtifact({ artifact: inc, state: null }, { mode: "live", ports: { clock: createFixedClock(T0), blobs } })
+    ).ok
+      ? ((await verifyArtifact({ artifact: inc, state: null }, { mode: "live", ports: { clock: createFixedClock(T0), blobs } })) as { ok: true; value: { state: VerifiedRepoState } }).value.state
+      : (() => { throw new Error("inc failed"); })();
+    const incDigest = state.inceptionDigest;
+
+    const noteArt = await signEd(alice, "alice", {
+      format: 1, kind: "note", bedstone_id: state.bedstoneId, policy_ref: incDigest,
+      parents: [incDigest], signed_at: T0 + 1000, body: "delegate note",
+    });
+    const stageTree = await makeTreeWithBlobs({ "a.txt": "hello" });
+    for (const [sha, bytes] of stageTree.blobs) await blobs.put(sha, bytes);
+    const stageArt = await signEd(alice, "alice", {
+      format: 1, kind: "stage", bedstone_id: state.bedstoneId, policy_ref: incDigest,
+      stage_id: "s1", base_commit: incDigest, parents: [incDigest], signed_at: T0 + 1100,
+      tree: stageTree.tree, tree_digest: stageTree.treeDigest, summary: "delegate stage",
+    });
+    const ticketArt = await signEd(alice, "alice", {
+      format: 1, kind: "ticket_delta", bedstone_id: state.bedstoneId, policy_ref: incDigest,
+      parents: [incDigest], signed_at: T0 + 1200, ticket_id: "T-1", title: "delegate",
+    });
+    const alertArt = await signEd(alice, "alice", {
+      format: 1, kind: "alert", bedstone_id: state.bedstoneId, policy_ref: incDigest,
+      parents: [incDigest], signed_at: T0 + 1300, severity: "low", code: "TEST",
+      message: "delegate alert", target_digests: [incDigest],
+    });
+    const approvalArt = await signEd(alice, "alice", {
+      format: 1, kind: "approval", bedstone_id: state.bedstoneId, policy_ref: incDigest,
+      parents: [incDigest], signed_at: T0 + 1400, target_digest: incDigest, decision: "approved",
+    });
+
+    const unchainedDigests: Array<[string, string]> = [];
+    for (const art of [noteArt, stageArt, ticketArt, alertArt, approvalArt]) {
+      const r = await verifyArtifact(
+        { artifact: art, state },
+        { mode: "live", verifyBlobs: true, ports: { clock: createFixedClock(art.signed_at), blobs } },
+      );
+      expect(r.ok, art.kind).toBe(true);
+      if (!r.ok) return;
+      state = r.value.state;
+      unchainedDigests.push([art.kind, r.value.entry.digest]);
+    }
+
+    // Policy with unchained parents[0] or secondary parent must fail BindingMismatch
+    for (const [kind, badParent] of unchainedDigests) {
+      const badPrimary = await signEd(alice, "alice", {
+        format: 1, kind: "policy", bedstone_id: state.bedstoneId, ref: "policy",
+        parents: [badParent], policy_ref: incDigest, signed_at: T0 + 2000,
+        policy: state.activePolicy, reason: `parented by ${kind}`,
+      });
+      const resPrimary = await verifyArtifact(
+        { artifact: badPrimary, state },
+        { mode: "live", ports: { clock: createFixedClock(T0 + 2000), blobs } },
+      );
+      expect(resPrimary.ok, `primary ${kind}`).toBe(false);
+      if (!resPrimary.ok) expect(resPrimary.error.code).toBe("BindingMismatch");
+
+      const badSecondary = await signEd(alice, "alice", {
+        format: 1, kind: "policy", bedstone_id: state.bedstoneId, ref: "policy",
+        parents: [incDigest, badParent], policy_ref: incDigest, signed_at: T0 + 2100,
+        policy: state.activePolicy, reason: `secondary parent ${kind}`,
+      });
+      const resSecondary = await verifyArtifact(
+        { artifact: badSecondary, state },
+        { mode: "live", ports: { clock: createFixedClock(T0 + 2100), blobs } },
+      );
+      expect(resSecondary.ok, `secondary ${kind}`).toBe(false);
+      if (!resSecondary.ok) expect(resSecondary.error.code).toBe("BindingMismatch");
+    }
+
+    // Control: committed parent (inception) succeeds
+    const validPol = await signEd(alice, "alice", {
+      format: 1, kind: "policy", bedstone_id: state.bedstoneId, ref: "policy",
+      parents: [incDigest], policy_ref: incDigest, signed_at: T0 + 3000,
+      policy: state.activePolicy, reason: "committed parent",
+    });
+    const okRes = await verifyArtifact(
+      { artifact: validPol, state },
+      { mode: "live", ports: { clock: createFixedClock(T0 + 3000), blobs } },
+    );
+    expect(okRes.ok).toBe(true);
+  });
+
+  it("R3-M-5: enforces maximum field lengths on note.body, comments, messages, summaries, titles, and tag counts", async () => {
+    const alice = await generateEd25519KeyPair();
+    const sha = "a".repeat(64);
+    const repo = formatBedstoneId(sha);
+
+    const oversizedNote = await signEd(alice, "alice", {
+      format: 1, kind: "note", bedstone_id: repo, policy_ref: sha, parents: [sha],
+      signed_at: T0, body: "x".repeat(MAX_BODY_LENGTH + 1),
+    });
+    const rNote = validateSignedArtifact(oversizedNote);
+    expect(rNote.ok).toBe(false);
+    if (!rNote.ok) expect(rNote.error.code).toBe("InvalidManifest");
+
+    const okNote = await signEd(alice, "alice", {
+      format: 1, kind: "note", bedstone_id: repo, policy_ref: sha, parents: [sha],
+      signed_at: T0, body: "x".repeat(MAX_BODY_LENGTH),
+    });
+    expect(validateSignedArtifact(okNote).ok).toBe(true);
+
+    const oversizedMsg = await signEd(alice, "alice", {
+      format: 1, kind: "commit", bedstone_id: repo, ref: "main", parents: [sha],
+      signed_at: T0, tree: {}, tree_digest: sha, message: "m".repeat(MAX_SHORT_TEXT_LENGTH + 1),
+    });
+    const rMsg = validateSignedArtifact(oversizedMsg);
+    expect(rMsg.ok).toBe(false);
+    if (!rMsg.ok) expect(rMsg.error.code).toBe("InvalidManifest");
+
+    const tooManyTags = await signEd(alice, "alice", {
+      format: 1, kind: "note", bedstone_id: repo, policy_ref: sha, parents: [sha],
+      signed_at: T0, body: "ok", tags: Array.from({ length: MAX_TAGS_COUNT + 1 }, (_, i) => `t${i}`),
+    });
+    const rTags = validateSignedArtifact(tooManyTags);
+    expect(rTags.ok).toBe(false);
+    if (!rTags.ok) expect(rTags.error.code).toBe("InvalidManifest");
   });
 });

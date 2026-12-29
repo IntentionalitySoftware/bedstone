@@ -33,6 +33,42 @@ import {
 
 const ROLE_SET = new Set<string>(ROLES);
 
+function resolvePolicyUpdateTarget(
+  state: import("@bedstone/core").VerifiedRepoState,
+  explicitRef: string | undefined,
+): {
+  readonly ref: string;
+  readonly parentDigest: string;
+  readonly parentPolicy: Policy;
+  readonly parentPolicyDigest: string;
+} {
+  let ref: string;
+  if (explicitRef !== undefined) {
+    ref = explicitRef;
+  } else {
+    const mainHead = state.refs["main"];
+    const mainPolicyDigest =
+      mainHead !== undefined ? state.policyDigestAtArtifact[mainHead] : undefined;
+    if (
+      mainHead !== undefined &&
+      mainPolicyDigest === state.activePolicyDigest
+    ) {
+      ref = "main";
+    } else if (state.refs["policy"] !== undefined) {
+      ref = "policy";
+    } else {
+      ref = "main";
+    }
+  }
+  const parentDigest = state.refs[ref] ?? state.activePolicyDigest;
+  return {
+    ref,
+    parentDigest,
+    parentPolicy: state.activePolicy,
+    parentPolicyDigest: state.activePolicyDigest,
+  };
+}
+
 function parseRoles(rawRoles: readonly string[]): { ok: true; roles: Role[] } | { ok: false; message: string } {
   if (rawRoles.length === 0) {
     return { ok: false, message: "At least one role is required (--roles stage,contributor)" };
@@ -153,10 +189,11 @@ export async function runPolicyCommand(
     if (!repoRes.ok) return repoRes;
     const repo = repoRes.value;
     const state = repo.state;
-    const ref = typeof values["ref"] === "string" ? values["ref"] : "main";
-    const parentDigest = state.refs[ref] ?? state.activePolicyDigest;
-    const parentPolicy = state.activePolicy;
-    const parentPolicyDigest = state.activePolicyDigest;
+    const { ref, parentDigest, parentPolicy, parentPolicyDigest } =
+      resolvePolicyUpdateTarget(
+        state,
+        typeof values["ref"] === "string" ? values["ref"] : undefined,
+      );
 
     const algorithm =
       values["algorithm"] === "webauthn-es256" ? "webauthn-es256" : "ed25519";
@@ -339,10 +376,11 @@ export async function runPolicyCommand(
     if (!repoRes.ok) return repoRes;
     const repo = repoRes.value;
     const state = repo.state;
-    const ref = typeof values["ref"] === "string" ? values["ref"] : "main";
-    const parentDigest = state.refs[ref] ?? state.activePolicyDigest;
-    const parentPolicy = state.activePolicy;
-    const parentPolicyDigest = state.activePolicyDigest;
+    const { ref, parentDigest, parentPolicy, parentPolicyDigest } =
+      resolvePolicyUpdateTarget(
+        state,
+        typeof values["ref"] === "string" ? values["ref"] : undefined,
+      );
     const existing = parentPolicy.signers[targetKeyId];
     if (!existing) {
       return err({
@@ -429,11 +467,11 @@ export async function runPolicyCommand(
   if (!repoRes.ok) return repoRes;
   const repo = repoRes.value;
   const state = repo.state;
-  const ref = typeof values["ref"] === "string" ? values["ref"] : "main";
-  const parentDigest = state.refs[ref] ?? state.inceptionDigest;
-  const parentPolicy = state.policyAtArtifact[parentDigest] ?? state.activePolicy;
-  const parentPolicyDigest =
-    state.policyDigestAtArtifact[parentDigest] ?? state.activePolicyDigest;
+  const { ref, parentDigest, parentPolicy, parentPolicyDigest } =
+    resolvePolicyUpdateTarget(
+      state,
+      typeof values["ref"] === "string" ? values["ref"] : undefined,
+    );
 
   const distinctVal =
     values["distinct-from-author"] === "true"

@@ -56,7 +56,7 @@ export async function runAlertsCommand(
 
     let bedstoneId: string;
     let alertMap: Readonly<Record<string, import("@bedstone/core").AlertProjection>>;
-    if (globals.remote) {
+    if (globals.remote && globals.expectedBedstoneId === undefined) {
       const st = await fetchRemoteStateWithoutTrees(globals.remote, io);
       if (st.status === "error") return err(st.error);
       if (st.status === "ok") {

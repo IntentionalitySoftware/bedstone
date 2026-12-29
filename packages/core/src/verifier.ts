@@ -752,6 +752,22 @@ async function verifyArtifactCore(
 
     let resolvedPolicyRef: string;
     if (artifact.kind === "policy") {
+      for (const parentDigest of artifact.parents) {
+        const parentEntry = ctx.getArtifact(parentDigest);
+        if (
+          !parentEntry ||
+          !COMMITTED_PARENT_KINDS.has(parentEntry.artifact.kind)
+        ) {
+          return err({
+            code: "BindingMismatch",
+            message: `Policy artifact parent "${parentDigest}" has unchained kind "${parentEntry?.artifact.kind ?? "unknown"}"; policy parents must be committed artifacts (inception, policy, commit, or promote)`,
+            artifactDigest,
+            field: "parents",
+            expected: "inception|policy|commit|promote",
+            actual: parentEntry?.artifact.kind ?? parentDigest,
+          });
+        }
+      }
       const parentPolicyDigest = ctx.getPolicyDigestAtArtifact(firstParent);
       if (!parentPolicyDigest) {
         return err({

@@ -21,6 +21,7 @@ import {
   signArtifactEd25519,
   utf8Encode,
   verifyArtifact,
+  verifyEd25519,
   verifyRepository,
   verifyWebAuthnAssertion,
   type InceptionManifestUnsigned,
@@ -365,5 +366,91 @@ describe("@bedstone/core Bun runtime parity & verification suite", () => {
     const badEd = cat(edSpki, new Uint8Array(4));
     expect(validateSignerPublicKey("ed25519", bytesToBase64Url(badEd), "pk").ok).toBe(false);
     expect((await importEd25519PublicKey(bytesToBase64Url(badEd))).ok).toBe(false);
+  });
+
+  it("R3-H-2: Bun 1.4.4 rejects all Ed25519 small-order torsion & non-canonical keys identically to Node 24 and workerd", async () => {
+    const fromHex = (hex: string) =>
+      Uint8Array.from(hex.match(/.{2}/g)!, (h) => Number.parseInt(h, 16));
+    const edSpkiPrefix = Uint8Array.from([
+      0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ]);
+    const wrapSpki = (raw32: Uint8Array) => {
+      const out = new Uint8Array(44);
+      out.set(edSpkiPrefix, 0);
+      out.set(raw32, 12);
+      return bytesToBase64Url(out);
+    };
+
+    const identity = fromHex("01" + "00".repeat(31));
+    const B = fromHex("5866666666666666666666666666666666666666666666666666666666666666");
+    const sigRB = new Uint8Array(64);
+    sigRB.set(B, 0);
+    sigRB[32] = 1;
+    const sigId = new Uint8Array(64);
+    sigId.set(identity, 0);
+
+    const vectors: ReadonlyArray<Uint8Array> = [
+      identity,
+      fromHex("00".repeat(32)),
+      fromHex("00".repeat(31) + "80"),
+      fromHex("ec" + "ff".repeat(30) + "7f"),
+      fromHex("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"),
+      fromHex("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa"),
+      fromHex("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"),
+      fromHex("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"),
+      fromHex("ed" + "ff".repeat(30) + "7f"),
+      fromHex("01" + "00".repeat(30) + "80"),
+    ];
+
+    for (const raw of vectors) {
+      const b64 = bytesToBase64Url(raw);
+      const spki = wrapSpki(raw);
+      const jwk = { kty: "OKP" as const, crv: "Ed25519" as const, x: b64 };
+      for (const k of [b64, spki, jwk] as const) {
+        const v = validateSignerPublicKey("ed25519", k, "public_key");
+        expect(v.ok).toBe(false);
+        if (!v.ok) expect(v.error.code).toBe("InvalidManifest");
+        const fp = canonicalPublicKeyFingerprint("ed25519", k);
+        expect(fp.ok).toBe(false);
+        if (!fp.ok) expect(fp.error.code).toBe("InvalidManifest");
+        const imp = await importEd25519PublicKey(k);
+        expect(imp.ok).toBe(false);
+        if (!imp.ok) expect(imp.error.code).toBe("InvalidManifest");
+        for (const sig of [sigRB, sigId]) {
+          const ver = await verifyEd25519(k, "any-digest", bytesToBase64Url(sig));
+          expect(ver.ok).toBe(false);
+          if (!ver.ok) expect(ver.error.code).toBe("InvalidManifest");
+        }
+      }
+    }
+
+    const forgedInc: SignedArtifact = {
+      format: 1,
+      kind: "inception",
+      signed_at: T0,
+      rp_id: "bedstone.dev",
+      allowed_origins: ["https://bedstone.dev"],
+      policy: {
+        signers: {
+          ghost: {
+            id: "ghost",
+            algorithm: "ed25519",
+            public_key: bytesToBase64Url(identity),
+            roles: ["promoter", "steward", "contributor"],
+          },
+        },
+        promotionQuorum: { k: 1 },
+      },
+      signatures: [
+        {
+          algorithm: "ed25519",
+          signer_id: "ghost",
+          signature: bytesToBase64Url(sigId),
+        },
+      ],
+    };
+    const verified = await verifyRepository({ artifacts: [forgedInc] }, { verifyBlobs: true });
+    expect(verified.ok).toBe(false);
+    if (!verified.ok) expect(verified.error.code).toBe("InvalidManifest");
   });
 });

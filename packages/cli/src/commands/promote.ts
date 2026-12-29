@@ -88,8 +88,7 @@ export async function runPromoteCommand(
     parents = [currentHead];
   }
 
-  let policyRef =
-    state.policyDigestAtArtifact[parents[0]!] ?? state.activePolicyDigest;
+  let policyRef = state.activePolicyDigest;
   if (typeof values["policy-ref"] === "string") {
     const resolvedPolicy = resolveArtifactDigestPrefix(
       state,

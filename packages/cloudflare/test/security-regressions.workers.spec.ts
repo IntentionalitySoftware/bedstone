@@ -10,7 +10,9 @@ import {
   formatBedstoneId,
   importEcdsaP256PublicKey,
   importEd25519PublicKey,
+  sha256Hex,
   validateSignerPublicKey,
+  verifyEd25519,
   verifyRepository,
   type AlertManifestUnsigned,
   type CommitManifestUnsigned,
@@ -22,6 +24,10 @@ import {
   type TicketDeltaManifestUnsigned,
 } from "@bedstone/core";
 import {
+  FTS_MAX_BODY_CHARS,
+  MAX_BLOB_REQUEST_BYTES,
+  MAX_JSON_REQUEST_BYTES,
+  MAX_SEARCH_QUERY_CHARS,
   formatR2BlobKey,
   issueCapabilityTokenEd25519,
   issueCapabilityTokenHs256,
@@ -2045,5 +2051,518 @@ describe("Security Review #3 Regressions (@bedstone/cloudflare, BEDS-17)", () =>
       expect(rpcPage.value.nextCursor).not.toBeNull();
       expect(rpcPage.value.limit).toBe(4);
     }
+  });
+
+  it("R3-H-2 (inverts POC-W-ED-SMALL): workerd rejects all Ed25519 small-order torsion and non-canonical keys in raw, SPKI, and JWK forms, blocking forged inception & takeover", async () => {
+    const fromHex = (hex: string) =>
+      Uint8Array.from(hex.match(/.{2}/g)!, (h) => Number.parseInt(h, 16));
+    const edSpkiPrefix = Uint8Array.from([
+      0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ]);
+    const wrapSpki = (raw32: Uint8Array) => {
+      const out = new Uint8Array(44);
+      out.set(edSpkiPrefix, 0);
+      out.set(raw32, 12);
+      return bytesToBase64Url(out);
+    };
+
+    const identity = fromHex("01" + "00".repeat(31));
+    const B = fromHex("5866666666666666666666666666666666666666666666666666666666666666");
+    const forgedRB = new Uint8Array(64);
+    forgedRB.set(B, 0);
+    forgedRB[32] = 1;
+    const forgedId = new Uint8Array(64);
+    forgedId.set(identity, 0);
+
+    const vectors: ReadonlyArray<Uint8Array> = [
+      identity,
+      fromHex("00".repeat(32)),
+      fromHex("00".repeat(31) + "80"),
+      fromHex("ec" + "ff".repeat(30) + "7f"),
+      fromHex("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"),
+      fromHex("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa"),
+      fromHex("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"),
+      fromHex("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"),
+      fromHex("ed" + "ff".repeat(30) + "7f"),
+      fromHex("01" + "00".repeat(30) + "80"),
+    ];
+
+    for (const raw of vectors) {
+      const b64 = bytesToBase64Url(raw);
+      const spki = wrapSpki(raw);
+      const jwk = { kty: "OKP" as const, crv: "Ed25519" as const, x: b64 };
+      for (const k of [b64, spki, jwk] as const) {
+        const v = validateSignerPublicKey("ed25519", k, "public_key");
+        expect(v.ok).toBe(false);
+        if (!v.ok) expect(v.error.code).toBe("InvalidManifest");
+        const fp = canonicalPublicKeyFingerprint("ed25519", k);
+        expect(fp.ok).toBe(false);
+        if (!fp.ok) expect(fp.error.code).toBe("InvalidManifest");
+        const imp = await importEd25519PublicKey(k);
+        expect(imp.ok).toBe(false);
+        if (!imp.ok) expect(imp.error.code).toBe("InvalidManifest");
+        for (const sig of [forgedRB, forgedId]) {
+          const ver = await verifyEd25519(k, "any-digest", bytesToBase64Url(sig));
+          expect(ver.ok).toBe(false);
+          if (!ver.ok) expect(ver.error.code).toBe("InvalidManifest");
+        }
+      }
+    }
+
+    // Forged inception via verifyRepository and DO RPC must both fail InvalidManifest
+    const ghostPolicy = {
+      signers: {
+        ghost: {
+          id: "ghost",
+          algorithm: "ed25519" as const,
+          public_key: bytesToBase64Url(identity),
+          roles: ["promoter", "steward", "contributor"] as Array<"promoter" | "steward" | "contributor">,
+        },
+      },
+      promotionQuorum: { k: 1 },
+    };
+    const incU: InceptionManifestUnsigned = {
+      format: 1,
+      kind: "inception",
+      signed_at: Date.now() - 10_000,
+      rp_id: "bedstone.dev",
+      allowed_origins: ["https://bedstone.dev"],
+      policy: ghostPolicy,
+    };
+    const forgedInc = {
+      ...incU,
+      signatures: [{ algorithm: "ed25519" as const, signer_id: "ghost", signature: bytesToBase64Url(forgedId) }],
+    };
+    const repoVerify = await verifyRepository({ artifacts: [forgedInc] }, { verifyBlobs: true });
+    expect(repoVerify.ok).toBe(false);
+    if (!repoVerify.ok) expect(repoVerify.error.code).toBe("InvalidManifest");
+
+    const dRes = await digestManifest(incU as unknown as Record<string, unknown>);
+    expect(dRes.ok).toBe(true);
+    if (!dRes.ok) return;
+    const ghostId = formatBedstoneId(dRes.value);
+    const ghostStub = env.BEDSTONE_DO.get(env.BEDSTONE_DO.idFromName("r3-h2-ghost-forged"));
+    const ghostToken = await mintTestToken(ghostId, ["promote"], { ttlMs: 60_000 });
+    const incRpc = await ghostStub.inception({ artifact: forgedInc, token: ghostToken });
+    expect(incRpc.ok).toBe(false);
+    if (!incRpc.ok) expect(incRpc.error.code).toBe("InvalidManifest");
+  });
+
+  it("R3-M-1 & R3-L-4 (inverts POC-W-SHADOW-REF & POC-W-M4 policy-stage-parent): rejects shadow policies on custom refs and policy artifacts parented by stages or notes", async () => {
+    const t0 = Date.now() - 20_000;
+    const repo = await setupRepo("r3-m1-l4-policy", t0, ["read", "stage", "append", "promote"], 600_000);
+
+    // M-1: shadow policy on custom ref -> InvalidManifest
+    const shadowU: PolicyManifestUnsigned = {
+      format: 1,
+      kind: "policy",
+      bedstone_id: repo.bedstoneId,
+      ref: "custom",
+      parents: [repo.incDigest],
+      policy_ref: repo.incDigest,
+      signed_at: t0 + 1000,
+      policy: {
+        signers: {
+          founder: {
+            id: "founder",
+            algorithm: "ed25519",
+            public_key: repo.founder.publicKeyBase64Url,
+            roles: ["promoter", "steward", "contributor"],
+          },
+        },
+        promotionQuorum: { k: 1 },
+      },
+      reason: "shadow policy on custom ref",
+    };
+    const shadow = { ...shadowU, signatures: [await mustSignEd25519(repo.founder, "founder", shadowU)] };
+    const shadowRes = await repo.stub.submitArtifact({ artifact: shadow, token: repo.token, nowMs: t0 + 1000 });
+    expect(shadowRes.ok).toBe(false);
+    if (!shadowRes.ok) expect(shadowRes.error.code).toBe("InvalidManifest");
+
+    // L-4: policy artifact parented by a stage or note -> BindingMismatch
+    const stageTree = await makeTreeWithBlobs({ "p.txt": "stage parent" });
+    const stageU: StageManifestUnsigned = {
+      format: 1,
+      kind: "stage",
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.incDigest,
+      stage_id: "s-pol-parent",
+      base_commit: repo.incDigest,
+      parents: [repo.incDigest],
+      signed_at: t0 + 1500,
+      tree: stageTree.tree,
+      tree_digest: stageTree.treeDigest,
+      summary: "stage parent",
+    };
+    const stage = { ...stageU, signatures: [await mustSignEd25519(repo.founder, "founder", stageU)] };
+    const stageRes = await repo.stub.submitArtifact({ artifact: stage, blobs: stageTree.blobs, token: repo.token, nowMs: t0 + 1500 });
+    expect(stageRes.ok).toBe(true);
+    if (!stageRes.ok) return;
+
+    const noteU: NoteManifestUnsigned = {
+      format: 1,
+      kind: "note",
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.incDigest,
+      parents: [repo.incDigest],
+      signed_at: t0 + 1600,
+      body: "note parent",
+    };
+    const noteArt = { ...noteU, signatures: [await mustSignEd25519(repo.founder, "founder", noteU)] };
+    const noteRes = await repo.stub.submitArtifact({ artifact: noteArt, token: repo.token, nowMs: t0 + 1600 });
+    expect(noteRes.ok).toBe(true);
+    if (!noteRes.ok) return;
+
+    for (const badParent of [stageRes.value.digest, noteRes.value.digest]) {
+      const polU: PolicyManifestUnsigned = {
+        ...shadowU,
+        ref: "policy",
+        parents: [badParent],
+        signed_at: t0 + 2000,
+        reason: "unchained parent",
+      };
+      const pol = { ...polU, signatures: [await mustSignEd25519(repo.founder, "founder", polU)] };
+      const polRes = await repo.stub.submitArtifact({ artifact: pol, token: repo.token, nowMs: t0 + 2000 });
+      expect(polRes.ok).toBe(false);
+      if (!polRes.ok) expect(polRes.error.code).toBe("BindingMismatch");
+    }
+  });
+
+  it("R3-M-5 & R3-L-2 (inverts POC-W-BODY): enforces pre-auth checks, HTTP 413 body caps, search query cap, FTS5 truncation, unreferenced blob filtering, and orphan PUT /blobs GC", async () => {
+    const repoKey = "r3-m5-l2-storage-dos";
+    const t0 = Date.now() - 20_000;
+    const repo = await setupRepo(repoKey, t0, ["read", "stage", "append", "promote"], 600_000);
+    const readToken = await mintTestToken(repo.bedstoneId, ["read"], { ttlMs: 600_000 });
+    const stageToken = await mintTestToken(repo.bedstoneId, ["stage"], { ttlMs: 600_000 });
+
+    // 1. Pre-auth guard on POST /artifacts rejects invalid token BEFORE JSON parse or base64 decode
+    const badAuthArt = await SELF.fetch(`https://bedstone.test/repos/${repoKey}/artifacts`, {
+      method: "POST",
+      headers: {
+        authorization: "Bearer definitely-invalid-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ manifest: {}, blobs: { ["a".repeat(64)]: "A".repeat(1024) } }),
+    });
+    expect(badAuthArt.status).toBe(400);
+    const badAuthArtBody = (await badAuthArt.json()) as { error: { code: string; path?: string } };
+    expect(badAuthArtBody.error.code).toBe("InvalidManifest");
+    expect(badAuthArtBody.error.path).toBe("capability_token");
+
+    // 2. Oversized Content-Length and oversized streamed bodies both return HTTP 413
+    const overJson = await repo.stub.fetch(
+      new Request("https://bedstone.do/artifacts", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${repo.token}`,
+          "content-type": "application/json",
+          "content-length": String(MAX_JSON_REQUEST_BYTES + 1),
+        },
+      }),
+    );
+    expect(overJson.status).toBe(413);
+    await overJson.text();
+
+    const overBlob = await repo.stub.fetch(
+      new Request("https://bedstone.do/blobs", {
+        method: "PUT",
+        headers: {
+          authorization: `Bearer ${stageToken}`,
+          "content-type": "application/octet-stream",
+          "content-length": String(MAX_BLOB_REQUEST_BYTES + 1),
+        },
+      }),
+    );
+    expect(overBlob.status).toBe(413);
+    await overBlob.text();
+
+    // Streamed body exceeding 16 MiB without Content-Length also returns HTTP 413
+    const chunk1MiB = new Uint8Array(1024 * 1024).fill(0x20);
+    let sentChunks = 0;
+    const oversizeStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sentChunks >= 17) {
+          controller.close();
+          return;
+        }
+        sentChunks++;
+        controller.enqueue(chunk1MiB);
+      },
+    });
+    const overStream = await repo.stub.fetch(
+      new Request("https://bedstone.do/artifacts", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${repo.token}`,
+          "content-type": "application/json",
+        },
+        body: oversizeStream,
+      }),
+    );
+    expect(overStream.status).toBe(413);
+    await overStream.text();
+
+    // 3. GET /search and RPC search reject queries > MAX_SEARCH_QUERY_CHARS with HTTP 400 / InvalidManifest
+    const longQ = "a".repeat(MAX_SEARCH_QUERY_CHARS + 1);
+    const httpSearch = await SELF.fetch(
+      `https://bedstone.test/repos/${repoKey}/search?q=${longQ}`,
+      { headers: { authorization: `Bearer ${readToken}` } },
+    );
+    expect(httpSearch.status).toBe(400);
+    await httpSearch.text();
+    const rpcSearch = await repo.stub.search({ query: longQ, token: readToken });
+    expect(rpcSearch.ok).toBe(false);
+    if (!rpcSearch.ok) expect(rpcSearch.error.code).toBe("InvalidManifest");
+
+    // 4. 1.1 MiB note body rejected with InvalidManifest; 100 KiB note accepted with FTS5 truncated to 65,536 chars and zero rebuild divergence
+    const hugeNoteU: NoteManifestUnsigned = {
+      format: 1,
+      kind: "note",
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.incDigest,
+      parents: [repo.incDigest],
+      signed_at: t0 + 1000,
+      body: "word ".repeat(220_000),
+    };
+    const hugeNote = { ...hugeNoteU, signatures: [await mustSignEd25519(repo.founder, "founder", hugeNoteU)] };
+    const hugeRes = await repo.stub.submitArtifact({ artifact: hugeNote, token: repo.token, nowMs: t0 + 1000 });
+    expect(hugeRes.ok).toBe(false);
+    if (!hugeRes.ok) expect(hugeRes.error.code).toBe("InvalidManifest");
+
+    const mediumBody = "term ".repeat(20_000); // 100,000 chars (> 65,536, < 512 KiB)
+    const medNoteU: NoteManifestUnsigned = {
+      format: 1,
+      kind: "note",
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.incDigest,
+      parents: [repo.incDigest],
+      signed_at: t0 + 1100,
+      body: mediumBody,
+    };
+    const medNote = { ...medNoteU, signatures: [await mustSignEd25519(repo.founder, "founder", medNoteU)] };
+    const medRes = await repo.stub.submitArtifact({ artifact: medNote, token: repo.token, nowMs: t0 + 1100 });
+    expect(medRes.ok).toBe(true);
+    const ftsLen = await runInDurableObject(repo.stub, (_i: unknown, state) => ({
+      notesLen: state.storage.sql.exec<{ n: number }>("SELECT MAX(length(body)) AS n FROM notes").toArray()[0]?.n ?? 0,
+      ftsLen: state.storage.sql.exec<{ n: number }>("SELECT MAX(length(body)) AS n FROM search_fts WHERE entity_kind = 'note'").toArray()[0]?.n ?? 0,
+    }));
+    expect(ftsLen.notesLen).toBe(mediumBody.length);
+    expect(ftsLen.ftsLen).toBe(FTS_MAX_BODY_CHARS);
+    const rebuildFts = await repo.stub.verifyAndRebuild({ token: repo.token });
+    expect(rebuildFts.ok).toBe(true);
+    if (rebuildFts.ok) expect(rebuildFts.value.divergenceDetected).toBe(false);
+
+    // 5. Unreferenced blobs supplied in submitArtifact({ blobs }) are NOT persisted to inline_blobs or R2
+    const orphanInline = new Uint8Array(1024).fill(0x42);
+    const orphanInlineSha = await sha256Hex(orphanInline);
+    const orphanR2 = new Uint8Array(70 * 1024).fill(0x44);
+    const orphanR2Sha = await sha256Hex(orphanR2);
+    const stageTree = await makeTreeWithBlobs({ "staged.txt": "referenced" });
+    const stageU: StageManifestUnsigned = {
+      format: 1,
+      kind: "stage",
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.incDigest,
+      stage_id: "orphan-filter",
+      base_commit: repo.incDigest,
+      parents: [repo.incDigest],
+      signed_at: t0 + 2000,
+      tree: stageTree.tree,
+      tree_digest: stageTree.treeDigest,
+      summary: "only persist referenced",
+    };
+    const stage = { ...stageU, signatures: [await mustSignEd25519(repo.founder, "founder", stageU)] };
+    const subOrphan = await repo.stub.submitArtifact({
+      artifact: stage,
+      blobs: { ...stageTree.blobs, [orphanInlineSha]: orphanInline, [orphanR2Sha]: orphanR2 },
+      token: repo.token,
+      nowMs: t0 + 2000,
+    });
+    expect(subOrphan.ok).toBe(true);
+    const orphanSqlCount = await runInDurableObject(
+      repo.stub,
+      (_i: unknown, state) =>
+        state.storage.sql
+          .exec<{ n: number }>("SELECT COUNT(*) AS n FROM inline_blobs WHERE sha256 = ?", orphanInlineSha)
+          .toArray()[0]?.n ?? 0,
+    );
+    expect(orphanSqlCount).toBe(0);
+    expect(await env.BEDSTONE_BLOBS.head(formatR2BlobKey(repo.bedstoneId, orphanR2Sha))).toBeNull();
+
+    // 6. Standalone PUT /blobs (R2 > 64 KiB + inline) uploaded with stage-only token are reclaimed by gcStages past grace period
+    const standaloneR2 = new Uint8Array(128 * 1024).fill(0x43);
+    const standaloneR2Sha = await sha256Hex(standaloneR2);
+    const putR2Res = await SELF.fetch(
+      `https://bedstone.test/repos/${repoKey}/blobs?sha256=${standaloneR2Sha}`,
+      {
+        method: "PUT",
+        headers: {
+          authorization: `Bearer ${stageToken}`,
+          "content-type": "application/octet-stream",
+        },
+        body: standaloneR2,
+      },
+    );
+    expect(putR2Res.status).toBe(201);
+    await putR2Res.text();
+
+    // Within grace period -> survives GC
+    const gcEarly = await repo.stub.gcStages({
+      token: repo.token,
+      nowMs: Date.now() + 10_000,
+      orphanBlobGraceMs: 60_000,
+    });
+    expect(gcEarly.ok).toBe(true);
+    if (gcEarly.ok) expect(gcEarly.value.deletedR2Blobs).not.toContain(standaloneR2Sha);
+
+    // Past grace period -> reclaimed cleanly from R2!
+    const gcLate = await repo.stub.gcStages({
+      token: repo.token,
+      nowMs: Date.now() + 120_000,
+      orphanBlobGraceMs: 60_000,
+    });
+    expect(gcLate.ok).toBe(true);
+    if (gcLate.ok) expect(gcLate.value.deletedR2Blobs).toContain(standaloneR2Sha);
+    const afterGc = await repo.stub.getBlob({ sha256: standaloneR2Sha, token: readToken });
+    expect(afterGc.ok && afterGc.value === null).toBe(true);
+  });
+
+  it("R3-L-1 (inverts POC-W-OUTBOX): outbox refuses null emitter by default, recovers from transient failures without wedging, and dead-letters poison pills after maxAttempts", async () => {
+    const t0 = Date.now() - 20_000;
+    const repo = await setupRepo("r3-l1-outbox-resilience", t0, ["read", "stage", "append", "promote"], 600_000);
+
+    for (let i = 1; i <= 3; i++) {
+      const nU: NoteManifestUnsigned = {
+        format: 1,
+        kind: "note",
+        bedstone_id: repo.bedstoneId,
+        policy_ref: repo.incDigest,
+        parents: [repo.incDigest],
+        signed_at: t0 + i * 1000,
+        body: `event ${i}`,
+      };
+      const n = { ...nU, signatures: [await mustSignEd25519(repo.founder, "founder", nU)] };
+      const res = await repo.stub.submitArtifact({ artifact: n, token: repo.token, nowMs: t0 + i * 1000 });
+      expect(res.ok).toBe(true);
+    }
+
+    // 1. Null emitter without acknowledgeWithoutSink returns explicit InvalidManifest and leaves all 4 rows pending
+    const nullDrain = await runInDurableObject(repo.stub, (instance: any) =>
+      instance.drainOutboxWithEmitter(null, { token: repo.token, nowMs: t0 + 10_000 }),
+    );
+    expect(nullDrain.ok).toBe(false);
+    if (!nullDrain.ok) expect(nullDrain.error.code).toBe("InvalidManifest");
+    const pendingAfterNull = await repo.stub.getPendingOutbox({ token: repo.token });
+    expect(pendingAfterNull.ok && pendingAfterNull.value.length).toBe(4);
+
+    // 2. Transient failure on "event 1" does NOT throw and does NOT wedge "event 2" or "event 3"
+    const seen: string[] = [];
+    let failOnce = true;
+    const firstDrain = await runInDurableObject(repo.stub, (instance: any) =>
+      instance.drainOutboxWithEmitter(
+        {
+          emit(ev: { summary: string }) {
+            if (ev.summary === "event 1" && failOnce) {
+              failOnce = false;
+              throw new Error("transient sink failure");
+            }
+            seen.push(ev.summary);
+          },
+        },
+        { token: repo.token, nowMs: t0 + 11_000 },
+      ),
+    );
+    expect(firstDrain.ok).toBe(true);
+    if (firstDrain.ok) {
+      expect(firstDrain.value.deliveredCount).toBe(3); // inception, event 2, event 3
+      expect(firstDrain.value.failedCount).toBe(1);
+      expect(firstDrain.value.deadLetteredCount).toBe(0);
+      expect(firstDrain.value.remainingCount).toBe(1);
+    }
+    expect(seen).toEqual(["inception rp=bedstone.dev", "event 2", "event 3"]);
+
+    // Retry delivers "event 1" cleanly
+    const retryDrain = await runInDurableObject(repo.stub, (instance: any) =>
+      instance.drainOutboxWithEmitter(
+        { emit(ev: { summary: string }) { seen.push(ev.summary); } },
+        { token: repo.token, nowMs: t0 + 12_000 },
+      ),
+    );
+    expect(retryDrain.ok).toBe(true);
+    if (retryDrain.ok) {
+      expect(retryDrain.value.deliveredCount).toBe(1);
+      expect(retryDrain.value.remainingCount).toBe(0);
+    }
+
+    // 3. Permanent poison pill ("poison") dead-letters after maxAttempts=3 while "healthy" still drains immediately
+    for (const label of ["poison", "healthy"]) {
+      const nU: NoteManifestUnsigned = {
+        format: 1,
+        kind: "note",
+        bedstone_id: repo.bedstoneId,
+        policy_ref: repo.incDigest,
+        parents: [repo.incDigest],
+        signed_at: t0 + (label === "poison" ? 13_000 : 14_000),
+        body: label,
+      };
+      const n = { ...nU, signatures: [await mustSignEd25519(repo.founder, "founder", nU)] };
+      expect((await repo.stub.submitArtifact({ artifact: n, token: repo.token, nowMs: nU.signed_at })).ok).toBe(true);
+    }
+
+    const healthySeen: string[] = [];
+    const runPoisonDrain = (nowMs: number) =>
+      runInDurableObject(repo.stub, (instance: any) =>
+        instance.drainOutboxWithEmitter(
+          {
+            emit(ev: { summary: string }) {
+              if (ev.summary === "poison") throw new Error("permanent consumer failure");
+              healthySeen.push(ev.summary);
+            },
+          },
+          { token: repo.token, nowMs, maxAttempts: 3 },
+        ),
+      );
+
+    const d1 = await runPoisonDrain(t0 + 20_000);
+    expect(d1.ok && d1.value.deliveredCount === 1 && d1.value.failedCount === 1 && d1.value.deadLetteredCount === 0 && d1.value.remainingCount === 1).toBe(true);
+    expect(healthySeen).toEqual(["healthy"]);
+
+    const d2 = await runPoisonDrain(t0 + 21_000);
+    expect(d2.ok && d2.value.failedCount === 1 && d2.value.deadLetteredCount === 0 && d2.value.remainingCount === 1).toBe(true);
+
+    const d3 = await runPoisonDrain(t0 + 22_000);
+    expect(d3.ok && d3.value.failedCount === 1 && d3.value.deadLetteredCount === 1 && d3.value.remainingCount === 0).toBe(true);
+
+    const deadRow = await runInDurableObject(repo.stub, (_i: unknown, state) =>
+      state.storage.sql
+        .exec<{ attempts: number; last_error: string | null; dead_lettered_at: number | null }>(
+          "SELECT attempts, last_error, dead_lettered_at FROM event_outbox WHERE summary = 'poison'",
+        )
+        .toArray()[0],
+    );
+    expect(deadRow?.attempts).toBe(3);
+    expect(deadRow?.last_error).toContain("permanent consumer failure");
+    expect(deadRow?.dead_lettered_at).toBe(t0 + 22_000);
+
+    // 4. Explicit acknowledgeWithoutSink: true works when intentionally requested
+    const ackNoteU: NoteManifestUnsigned = {
+      format: 1,
+      kind: "note",
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.incDigest,
+      parents: [repo.incDigest],
+      signed_at: t0 + 25_000,
+      body: "ack-only",
+    };
+    const ackNote = { ...ackNoteU, signatures: [await mustSignEd25519(repo.founder, "founder", ackNoteU)] };
+    expect((await repo.stub.submitArtifact({ artifact: ackNote, token: repo.token, nowMs: t0 + 25_000 })).ok).toBe(true);
+    const ackDrain = await runInDurableObject(repo.stub, (instance: any) =>
+      instance.drainOutboxWithEmitter(null, {
+        token: repo.token,
+        nowMs: t0 + 26_000,
+        acknowledgeWithoutSink: true,
+      }),
+    );
+    expect(ackDrain.ok && ackDrain.value.deliveredCount === 1 && ackDrain.value.remainingCount === 0).toBe(true);
   });
 });

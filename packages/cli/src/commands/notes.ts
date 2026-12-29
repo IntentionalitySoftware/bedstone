@@ -43,7 +43,7 @@ export async function runNotesCommand(
     let bedstoneId: string;
     let notes: import("@bedstone/core").NoteProjection[];
     let loadedState: import("@bedstone/core").VerifiedRepoState | null = null;
-    if (globals.remote) {
+    if (globals.remote && globals.expectedBedstoneId === undefined) {
       const st = await fetchRemoteStateWithoutTrees(globals.remote, io);
       if (st.status === "error") return err(st.error);
       if (st.status === "ok") {

@@ -137,12 +137,17 @@ export {
 } from "./crypto.js";
 
 export {
+  MAX_BODY_LENGTH,
+  MAX_IDENTIFIER_LENGTH,
+  MAX_SHORT_TEXT_LENGTH,
   MAX_STAGE_TTL_MS,
+  MAX_TAGS_COUNT,
   canonicalPublicKeyFingerprint,
   isValidOriginForRpId,
   isValidRpId,
   isValidSha256Hex,
   parseStrictCanonicalJson,
+  validateEd25519PublicKeyBytes,
   validateFileTree,
   validatePolicy,
   validateSignature,
