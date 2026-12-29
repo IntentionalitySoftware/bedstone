@@ -33,7 +33,7 @@ import {
   validateSignedArtifact,
 } from "./validators.js";
 
-const DEFAULT_PROTECTED_REFS = new Set(["main", "policy"]);
+const INTRINSIC_PROTECTED_REFS = new Set(["main", "policy"]);
 /** Default maximum allowed future skew for artifact.signed_at relative to live host clock (5 minutes). */
 export const DEFAULT_MAX_FUTURE_SKEW_MS = 300_000;
 const COMMITTED_PARENT_KINDS = new Set<ArtifactKind>([
@@ -44,10 +44,13 @@ const COMMITTED_PARENT_KINDS = new Set<ArtifactKind>([
 ]);
 
 function isProtectedRef(ref: string, policy: Policy): boolean {
+  if (INTRINSIC_PROTECTED_REFS.has(ref)) {
+    return true;
+  }
   if (policy.protectedRefs !== undefined) {
     return policy.protectedRefs.includes(ref);
   }
-  return DEFAULT_PROTECTED_REFS.has(ref);
+  return false;
 }
 
 function getOwn<T>(
@@ -208,10 +211,7 @@ function defaultRolesForKind(
       if (refRoles !== undefined) {
         return refRoles;
       }
-      const protectedSet = policy.protectedRefs
-        ? new Set(policy.protectedRefs)
-        : DEFAULT_PROTECTED_REFS;
-      const isProtected = ref !== undefined && protectedSet.has(ref);
+      const isProtected = ref !== undefined && isProtectedRef(ref, policy);
       return isProtected
         ? ["promoter"]
         : ["promoter", "steward", "contributor"];
@@ -730,8 +730,8 @@ async function verifyArtifactCore(
     // V1 — Resolve governing policy:
     // - Every policy artifact MUST descend from the single repository-wide active policy lineage
     //   and authorize against activePolicy (never a stale pre-update/pre-revocation branch policy).
-    // - Protected-ref commit/promote artifacts authorize against the repository-wide activePolicy.
-    // - Non-protected-ref commit/promote artifacts authorize against the policy active at parents[0].
+    // - ALL committed branch artifacts (commit, promote on ANY ref) authorize against the
+    //   repository-wide activePolicy so a revoked key can never bypass revocation on main or any side ref.
     // - Non-branch artifacts (stage, ticket_delta, note, alert, approval) verify against their mandatory pinned policy_ref.
     const activePolicy =
       ctx.activePolicy ?? ctx.getPolicyAtArtifact(ctx.activePolicyDigest);
@@ -812,28 +812,15 @@ async function verifyArtifactCore(
       resolvedPolicyRef = ctx.activePolicyDigest;
       effectivePolicy = activePolicy;
     } else if (isBranchArtifact) {
-      const protectedRef = isProtectedRef(artifact.ref, activePolicy);
-      const governingPolicy = protectedRef
-        ? activePolicy
-        : ctx.getPolicyAtArtifact(firstParent);
-      const governingPolicyDigest = protectedRef
-        ? ctx.activePolicyDigest
-        : ctx.getPolicyDigestAtArtifact(firstParent);
-      if (!governingPolicy || !governingPolicyDigest) {
-        return err({
-          code: "CorruptProjection",
-          message: `No active policy recorded for parent "${firstParent}"`,
-          field: "policyAtArtifact",
-        });
-      }
+      const governingPolicy = activePolicy;
+      const governingPolicyDigest = ctx.activePolicyDigest;
       if (
-        protectedRef &&
         activePolicyEntry &&
         artifact.signed_at < activePolicyEntry.artifact.signed_at
       ) {
         return err({
           code: "BindingMismatch",
-          message: `Causal monotonicity violated: protected-ref artifact signed_at (${artifact.signed_at}) < active policy "${ctx.activePolicyDigest}" signed_at (${activePolicyEntry.artifact.signed_at})`,
+          message: `Causal monotonicity violated: committed artifact signed_at (${artifact.signed_at}) < active policy "${ctx.activePolicyDigest}" signed_at (${activePolicyEntry.artifact.signed_at})`,
           artifactDigest,
           field: "signed_at",
           expected: `>=${activePolicyEntry.artifact.signed_at}`,
@@ -858,9 +845,7 @@ async function verifyArtifactCore(
         if (artifact.policy_ref !== governingPolicyDigest) {
           return err({
             code: "BindingMismatch",
-            message: protectedRef
-              ? `Protected-ref artifact policy_ref "${artifact.policy_ref}" does not match current active policy ("${governingPolicyDigest}")`
-              : `Committed artifact policy_ref "${artifact.policy_ref}" does not match policy active at first parent ("${governingPolicyDigest}")`,
+            message: `Committed artifact policy_ref "${artifact.policy_ref}" does not match current active policy ("${governingPolicyDigest}")`,
             artifactDigest,
             field: "policy_ref",
             expected: governingPolicyDigest,
@@ -1252,6 +1237,41 @@ async function verifyArtifactCore(
                 return err({
                   code: "BindingMismatch",
                   message: `Multi-parent merge promote under distinctFromAuthor=true cannot introduce entry "${filePath}" not present verbatim in the promoted stage or merge parents`,
+                  artifactDigest,
+                  field: "tree",
+                  actual: filePath,
+                });
+              }
+            }
+            const baseParentIdx = artifact.parents.indexOf(stage.baseCommit);
+            const baseTree = parentTrees[baseParentIdx]!;
+            const nonBaseParentTrees: FileTree[] = [];
+            for (let i = 0; i < artifact.parents.length; i++) {
+              if (artifact.parents[i] !== stage.baseCommit) {
+                nonBaseParentTrees.push(parentTrees[i]!);
+              }
+            }
+            const headTree = parentTrees[0]!;
+            const protectedPaths = new Set<string>([
+              ...Object.keys(headTree),
+              ...Object.keys(stage.tree),
+            ]);
+            for (const filePath of protectedPaths) {
+              if (getOwn(artifact.tree, filePath) !== undefined) {
+                continue;
+              }
+              const inBase = getOwn(baseTree, filePath) !== undefined;
+              const deletedInStage =
+                inBase && getOwn(stage.tree, filePath) === undefined;
+              const deletedInNonBaseParent =
+                inBase &&
+                nonBaseParentTrees.some(
+                  (pt) => getOwn(pt, filePath) === undefined,
+                );
+              if (!deletedInStage && !deletedInNonBaseParent) {
+                return err({
+                  code: "BindingMismatch",
+                  message: `Multi-parent merge promote under distinctFromAuthor=true cannot unilaterally delete "${filePath}" without deletion in the promoted stage or a merge parent`,
                   artifactDigest,
                   field: "tree",
                   actual: filePath,

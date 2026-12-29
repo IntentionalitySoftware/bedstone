@@ -749,6 +749,12 @@ export function validatePolicy(
       if (!rRes.ok) return rRes;
       refs.push(rRes.value);
     }
+    if (!refs.includes("main") || !refs.includes("policy")) {
+      return invalid(
+        'protectedRefs must always include intrinsic protected refs "main" and "policy"',
+        `${path}.protectedRefs`,
+      );
+    }
     protectedRefs = refs;
   }
 

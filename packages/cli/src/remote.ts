@@ -129,8 +129,64 @@ export type RemoteJsonOutcome<T> =
   | { readonly status: "route_unavailable" }
   | { readonly status: "error"; readonly error: BedstoneError };
 
-function normalizeBaseUrl(url: string): string {
-  return url.endsWith("/") ? url.slice(0, -1) : url;
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+
+export function resolveRemoteEndpoint(
+  baseUrl: string,
+  pathAndQuery: string,
+): Result<string, BedstoneError> {
+  if (baseUrl.includes("?") || baseUrl.includes("#")) {
+    return err({
+      code: "InvalidManifest",
+      message: `Remote base URL "${baseUrl}" must not contain query parameters or fragments`,
+    });
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    return err({
+      code: "InvalidManifest",
+      message: `Invalid remote URL "${baseUrl}"`,
+    });
+  }
+  if (parsed.protocol === "http:") {
+    if (!LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+      return err({
+        code: "InvalidManifest",
+        message: `Remote URL "${baseUrl}" must use https:// (http:// is permitted only for loopback hosts localhost, 127.0.0.1, or [::1])`,
+      });
+    }
+  } else if (parsed.protocol !== "https:") {
+    return err({
+      code: "InvalidManifest",
+      message: `Unsupported remote URL scheme "${parsed.protocol}" in "${baseUrl}" (only https:// and loopback http:// are allowed)`,
+    });
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    return err({
+      code: "InvalidManifest",
+      message: `Remote URL "${baseUrl}" must not contain embedded credentials`,
+    });
+  }
+  if (parsed.search !== "" || parsed.hash !== "") {
+    return err({
+      code: "InvalidManifest",
+      message: `Remote base URL "${baseUrl}" must not contain query parameters or fragments`,
+    });
+  }
+  const qIdx = pathAndQuery.indexOf("?");
+  const rawSubpath = qIdx === -1 ? pathAndQuery : pathAndQuery.slice(0, qIdx);
+  const rawQuery = qIdx === -1 ? "" : pathAndQuery.slice(qIdx);
+  const normalizedBasePath = parsed.pathname.endsWith("/")
+    ? parsed.pathname.slice(0, -1)
+    : parsed.pathname;
+  const normalizedSubpath = rawSubpath.startsWith("/") ? rawSubpath : `/${rawSubpath}`;
+  parsed.pathname = `${normalizedBasePath}${normalizedSubpath}`;
+  if (rawQuery.length > 0) {
+    parsed.search = rawQuery;
+  }
+  return ok(parsed.toString());
 }
 
 function buildHeaders(
@@ -198,7 +254,20 @@ async function fetchRemoteJson<T>(
     };
   }
 
-  const endpoint = `${normalizeBaseUrl(remote.url)}${pathAndQuery}`;
+  if (remote.token !== undefined && /[\r\n]/.test(remote.token)) {
+    return {
+      status: "error",
+      error: {
+        code: "InvalidManifest",
+        message: "Remote bearer token must not contain CR or LF characters",
+      },
+    };
+  }
+  const endpointRes = resolveRemoteEndpoint(remote.url, pathAndQuery);
+  if (!endpointRes.ok) {
+    return { status: "error", error: endpointRes.error };
+  }
+  const endpoint = endpointRes.value;
   let response: Response;
   try {
     response = await fetchFn(endpoint, {
@@ -418,7 +487,17 @@ export async function fetchAndVerifyRemoteRepo(
     });
   }
 
-  const endpoint = `${normalizeBaseUrl(remote.url)}/bundle`;
+  if (remote.token !== undefined && /[\r\n]/.test(remote.token)) {
+    return err({
+      code: "InvalidManifest",
+      message: "Remote bearer token must not contain CR or LF characters",
+    });
+  }
+  const endpointRes = resolveRemoteEndpoint(remote.url, "/bundle");
+  if (!endpointRes.ok) {
+    return endpointRes;
+  }
+  const endpoint = endpointRes.value;
   let response: Response;
   try {
     response = await fetchFn(endpoint, {
@@ -508,7 +587,17 @@ export async function submitRemoteArtifact(
     }
   }
 
-  const endpoint = `${normalizeBaseUrl(remote.url)}/artifacts`;
+  if (remote.token !== undefined && /[\r\n]/.test(remote.token)) {
+    return err({
+      code: "InvalidManifest",
+      message: "Remote bearer token must not contain CR or LF characters",
+    });
+  }
+  const endpointRes = resolveRemoteEndpoint(remote.url, "/artifacts");
+  if (!endpointRes.ok) {
+    return endpointRes;
+  }
+  const endpoint = endpointRes.value;
   let response: Response;
   try {
     response = await fetchFn(endpoint, {

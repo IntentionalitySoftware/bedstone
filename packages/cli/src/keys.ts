@@ -1,4 +1,5 @@
-import { chmod, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { lstat, mkdir, open, readFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import {
   base64UrlToBytes,
@@ -83,26 +84,79 @@ export async function saveLocalEd25519Key(
   options?: { readonly force?: boolean },
 ): Promise<Result<string, BedstoneError>> {
   const abs = resolve(keyPath);
-  if (!options?.force) {
-    try {
-      await stat(abs);
+  try {
+    const existing = await lstat(abs);
+    if (existing.isSymbolicLink()) {
+      return err({
+        code: "InvalidManifest",
+        message: `Refusing to write key file to symlink "${abs}"`,
+      });
+    }
+    if (existing.isDirectory()) {
+      return err({
+        code: "InvalidManifest",
+        message: `Refusing to write key file to directory "${abs}"`,
+      });
+    }
+    if (!options?.force) {
       return err({
         code: "InvalidManifest",
         message: `Key file already exists at "${abs}" (pass --force to overwrite)`,
       });
-    } catch {
-      // does not exist
+    }
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT") {
+      return err({
+        code: "InvalidManifest",
+        message: `Unable to inspect key output path "${abs}": ${e instanceof Error ? e.message : String(e)}`,
+      });
     }
   }
   await mkdir(dirname(abs), { recursive: true, mode: 0o700 });
-  await writeFile(abs, JSON.stringify(file, null, 2) + "\n", {
-    encoding: "utf8",
-    mode: 0o600,
-  });
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const flags =
+    fsConstants.O_WRONLY |
+    fsConstants.O_CREAT |
+    (options?.force ? fsConstants.O_TRUNC : fsConstants.O_EXCL) |
+    noFollow;
+  let handle: Awaited<ReturnType<typeof open>>;
   try {
-    await chmod(abs, 0o600);
-  } catch {
-    // best-effort on platforms without POSIX chmod
+    handle = await open(abs, flags, 0o600);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException | null)?.code;
+    if (code === "ELOOP") {
+      return err({
+        code: "InvalidManifest",
+        message: `Refusing to write key file to symlink "${abs}"`,
+      });
+    }
+    if (code === "EEXIST") {
+      return err({
+        code: "InvalidManifest",
+        message: `Key file already exists at "${abs}" (pass --force to overwrite)`,
+      });
+    }
+    if (code === "EISDIR") {
+      return err({
+        code: "InvalidManifest",
+        message: `Refusing to write key file to directory "${abs}"`,
+      });
+    }
+    return err({
+      code: "InvalidManifest",
+      message: `Unable to open key file "${abs}": ${e instanceof Error ? e.message : String(e)}`,
+    });
+  }
+  try {
+    await handle.writeFile(JSON.stringify(file, null, 2) + "\n", "utf8");
+    try {
+      await handle.chmod(0o600);
+    } catch {
+      // best-effort on platforms without POSIX chmod
+    }
+  } finally {
+    await handle.close();
   }
   return ok(abs);
 }

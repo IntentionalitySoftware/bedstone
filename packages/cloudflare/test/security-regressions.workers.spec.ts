@@ -1684,3 +1684,366 @@ describe("Security Review #2 Regressions (@bedstone/cloudflare, BEDS-11)", () =>
     expect(putJson.error?.message).toContain("not been initialized");
   });
 });
+
+describe("Security Review #3 Regressions (@bedstone/cloudflare, BEDS-17)", () => {
+  async function httpJson(
+    method: string,
+    repoKey: string,
+    path: string,
+    token: string | undefined,
+    body?: unknown,
+  ) {
+    const res = await SELF.fetch(`https://bedstone.test/repos/${repoKey}${path}`, {
+      method,
+      headers: {
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+        ...(body !== undefined ? { "content-type": "application/json" } : {}),
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    const text = await res.text();
+    let json: any = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      /* non-json */
+    }
+    return { status: res.status, json, text, headers: res.headers };
+  }
+
+  function b64Blobs(blobs: Record<string, Uint8Array>): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(blobs)) out[k] = bytesToBase64Url(v);
+    return out;
+  }
+
+  it("R3-H-1 (inverted POC-W-C1-PROTECTED-REFS): rejects protectedRefs removal and enforces activePolicy revocation on main and side refs over live HTTP", async () => {
+    const repoKey = "reg3-h1-protected-refs-http";
+    const t0 = Date.now() - 30_000;
+    const founder = await generateEd25519KeyPair();
+    const bob = await generateEd25519KeyPair();
+    const mallory = await generateEd25519KeyPair();
+    const entry = (
+      id: string,
+      pair: typeof founder,
+      roles: Array<"promoter" | "contributor">,
+      extra: object = {},
+    ) => ({
+      id,
+      algorithm: "ed25519" as const,
+      public_key: pair.publicKeyBase64Url,
+      roles,
+      ...extra,
+    });
+
+    const incU: InceptionManifestUnsigned = {
+      format: 1,
+      kind: "inception",
+      signed_at: t0,
+      rp_id: "bedstone.dev",
+      allowed_origins: ["https://bedstone.dev"],
+      policy: {
+        signers: {
+          founder: entry("founder", founder, ["promoter", "contributor"]),
+          bob: entry("bob", bob, ["contributor"]),
+          mallory: entry("mallory", mallory, ["promoter", "contributor"]),
+        },
+        promotionQuorum: { k: 1 },
+      },
+    };
+    const inc = { ...incU, signatures: [await mustSignEd25519(founder, "founder", incU)] };
+    const incD = await digestManifest(inc as unknown as Record<string, unknown>);
+    if (!incD.ok) throw new Error("digest");
+    const incDigest = incD.value;
+    const bedstoneId = formatBedstoneId(incDigest);
+    const stub = env.BEDSTONE_DO.get(env.BEDSTONE_DO.idFromName(repoKey));
+    const token = await mintTestToken(
+      bedstoneId,
+      ["read", "stage", "append", "promote"],
+      { ttlMs: 600_000, nowMs: t0 },
+    );
+    expect((await stub.inception({ artifact: inc, token, nowMs: t0 })).ok).toBe(true);
+
+    // Pre-revocation commits on main and on side ref "feature/x"
+    const oldTree = await makeTreeWithBlobs({ "README.md": "honest" });
+    const oldMainU: CommitManifestUnsigned = {
+      format: 1,
+      kind: "commit",
+      bedstone_id: bedstoneId,
+      ref: "main",
+      parents: [incDigest],
+      signed_at: t0 + 500,
+      tree: oldTree.tree,
+      tree_digest: oldTree.treeDigest,
+      message: "old main",
+    };
+    const oldMain = { ...oldMainU, signatures: [await mustSignEd25519(founder, "founder", oldMainU)] };
+    const oldMainRes = await stub.submitArtifact({
+      artifact: oldMain,
+      blobs: oldTree.blobs,
+      token,
+      nowMs: t0 + 500,
+    });
+    expect(oldMainRes.ok).toBe(true);
+    if (!oldMainRes.ok) return;
+
+    const oldSideU: CommitManifestUnsigned = {
+      format: 1,
+      kind: "commit",
+      bedstone_id: bedstoneId,
+      ref: "feature/x",
+      parents: [incDigest],
+      signed_at: t0 + 600,
+      tree: oldTree.tree,
+      tree_digest: oldTree.treeDigest,
+      message: "old side",
+    };
+    const oldSide = { ...oldSideU, signatures: [await mustSignEd25519(bob, "bob", oldSideU)] };
+    const oldSideRes = await stub.submitArtifact({
+      artifact: oldSide,
+      blobs: oldTree.blobs,
+      token,
+      nowMs: t0 + 600,
+    });
+    expect(oldSideRes.ok).toBe(true);
+    if (!oldSideRes.ok) return;
+
+    // 1. Policy updates omitting "main" or "policy" (or empty []) are rejected with HTTP 400 InvalidManifest
+    for (const badRefs of [[], ["policy"], ["main"]]) {
+      const badPolicyU: PolicyManifestUnsigned = {
+        format: 1,
+        kind: "policy",
+        bedstone_id: bedstoneId,
+        ref: "policy",
+        parents: [incDigest],
+        policy_ref: incDigest,
+        signed_at: t0 + 1000,
+        policy: {
+          protectedRefs: badRefs,
+          signers: {
+            founder: entry("founder", founder, ["promoter", "contributor"]),
+            bob: entry("bob", bob, ["contributor"]),
+            mallory: entry("mallory", mallory, ["promoter", "contributor"], {
+              revoked: true,
+              revokedAt: t0 + 1000,
+            }),
+          },
+          promotionQuorum: { k: 1 },
+        },
+      };
+      const badPolicy = {
+        ...badPolicyU,
+        signatures: [await mustSignEd25519(founder, "founder", badPolicyU)],
+      };
+      const res = await httpJson("POST", repoKey, "/artifacts", token, { manifest: badPolicy });
+      expect(res.status).toBe(400);
+      expect(res.json.error.code).toBe("InvalidManifest");
+    }
+
+    // 2. Valid policy update with custom ref "release" revoking Mallory succeeds (HTTP 201)
+    const validPolicyU: PolicyManifestUnsigned = {
+      format: 1,
+      kind: "policy",
+      bedstone_id: bedstoneId,
+      ref: "policy",
+      parents: [incDigest],
+      policy_ref: incDigest,
+      signed_at: t0 + 1000,
+      policy: {
+        protectedRefs: ["main", "policy", "release"],
+        signers: {
+          founder: entry("founder", founder, ["promoter", "contributor"]),
+          bob: entry("bob", bob, ["contributor"]),
+          mallory: entry("mallory", mallory, ["promoter", "contributor"], {
+            revoked: true,
+            revokedAt: t0 + 1000,
+          }),
+        },
+        promotionQuorum: { k: 1 },
+      },
+    };
+    const validPolicy = {
+      ...validPolicyU,
+      signatures: [await mustSignEd25519(founder, "founder", validPolicyU)],
+    };
+    const polRes = await httpJson("POST", repoKey, "/artifacts", token, { manifest: validPolicy });
+    expect(polRes.status).toBe(201);
+
+    // 3. Mallory attempts HTTP commit to main (stale policy_ref -> 403 BindingMismatch; omitted policy_ref -> 401 KeyRevoked)
+    const evilTree = await makeTreeWithBlobs({ "canon/backdoor.md": "revoked key" });
+    const evilMainStaleU: CommitManifestUnsigned = {
+      format: 1,
+      kind: "commit",
+      bedstone_id: bedstoneId,
+      ref: "main",
+      parents: [oldMainRes.value.digest],
+      policy_ref: incDigest,
+      signed_at: t0 + 2000,
+      tree: evilTree.tree,
+      tree_digest: evilTree.treeDigest,
+      message: "revocation bypass main",
+    };
+    const evilMainStale = {
+      ...evilMainStaleU,
+      signatures: [await mustSignEd25519(mallory, "mallory", evilMainStaleU)],
+    };
+    const resMainStale = await httpJson("POST", repoKey, "/artifacts", token, {
+      manifest: evilMainStale,
+      blobs: b64Blobs(evilTree.blobs),
+    });
+    expect(resMainStale.status).toBe(403);
+    expect(resMainStale.json.error.code).toBe("BindingMismatch");
+
+    // 4. Mallory attempts HTTP commit to unprotected side ref "feature/x" (omitting policy_ref) -> 401 KeyRevoked
+    const evilSideU: CommitManifestUnsigned = {
+      format: 1,
+      kind: "commit",
+      bedstone_id: bedstoneId,
+      ref: "feature/x",
+      parents: [oldSideRes.value.digest],
+      signed_at: t0 + 2000,
+      tree: evilTree.tree,
+      tree_digest: evilTree.treeDigest,
+      message: "revocation bypass side",
+    };
+    const evilSide = {
+      ...evilSideU,
+      signatures: [await mustSignEd25519(mallory, "mallory", evilSideU)],
+    };
+    const resSideRevoked = await httpJson("POST", repoKey, "/artifacts", token, {
+      manifest: evilSide,
+      blobs: b64Blobs(evilTree.blobs),
+    });
+    expect(resSideRevoked.status).toBe(401);
+    expect(resSideRevoked.json.error.code).toBe("KeyRevoked");
+
+    // 5. Honest active contributor Bob commits to "feature/x" -> HTTP 201 and verifyAndRebuild stays clean
+    const goodSideTree = await makeTreeWithBlobs({ "feature.md": "honest side commit" });
+    const goodSideU: CommitManifestUnsigned = {
+      format: 1,
+      kind: "commit",
+      bedstone_id: bedstoneId,
+      ref: "feature/x",
+      parents: [oldSideRes.value.digest],
+      signed_at: t0 + 2500,
+      tree: goodSideTree.tree,
+      tree_digest: goodSideTree.treeDigest,
+      message: "honest side commit",
+    };
+    const goodSide = { ...goodSideU, signatures: [await mustSignEd25519(bob, "bob", goodSideU)] };
+    const resGoodSide = await httpJson("POST", repoKey, "/artifacts", token, {
+      manifest: goodSide,
+      blobs: b64Blobs(goodSideTree.blobs),
+    });
+    expect(resGoodSide.status).toBe(201);
+
+    const rebuild = await stub.verifyAndRebuild({ token });
+    expect(rebuild.ok).toBe(true);
+    if (rebuild.ok) {
+      expect(rebuild.value.divergenceDetected).toBe(false);
+      expect(rebuild.value.state.refs["main"]).toBe(oldMainRes.value.digest);
+      expect(rebuild.value.state.refs["feature/x"]).toBe(resGoodSide.json.value.digest);
+    }
+  });
+
+  it("R3-L-3: GET /outbox enforces default limit, hard max cap (1000), and cursor pagination without breaking existing callers", async () => {
+    const repoKey = "reg3-l3-outbox-pagination";
+    const t0 = Date.now() - 60_000;
+    const repo = await setupRepo(repoKey, t0, ["read", "stage", "append", "promote"], 600_000);
+    const readToken = await mintTestToken(repo.bedstoneId, ["read"], {
+      ttlMs: 600_000,
+      nowMs: t0,
+    });
+
+    // Submit 12 notes -> 13 total pending outbox events (1 inception + 12 notes)
+    for (let i = 1; i <= 12; i++) {
+      const noteU: NoteManifestUnsigned = {
+        format: 1,
+        kind: "note",
+        bedstone_id: repo.bedstoneId,
+        policy_ref: repo.incDigest,
+        parents: [repo.incDigest],
+        signed_at: t0 + i * 100,
+        body: `outbox-note-${i}`,
+      };
+      const note = {
+        ...noteU,
+        signatures: [await mustSignEd25519(repo.founder, "founder", noteU)],
+      };
+      const res = await repo.stub.submitArtifact({
+        artifact: note,
+        token: repo.token,
+        nowMs: t0 + i * 100,
+      });
+      expect(res.ok).toBe(true);
+    }
+
+    // 1. Default GET /outbox returns all 13 events with default limit=100 and nextCursor=null
+    const defRes = await httpJson("GET", repoKey, "/outbox", readToken);
+    expect(defRes.status).toBe(200);
+    expect(defRes.json.ok).toBe(true);
+    expect(defRes.json.value).toHaveLength(13);
+    expect(defRes.json.limit).toBe(100);
+    expect(defRes.json.nextCursor).toBeNull();
+    expect(defRes.headers.get("x-bedstone-next-cursor")).toBeNull();
+
+    // 2. Paginate through all 13 events with limit=5 using cursor
+    const seenSeqs: number[] = [];
+    let cursor: number | null = null;
+    let pages = 0;
+    do {
+      const qs = cursor === null ? "?limit=5" : `?limit=5&cursor=${cursor}`;
+      const page = await httpJson("GET", repoKey, `/outbox${qs}`, readToken);
+      expect(page.status).toBe(200);
+      expect(page.json.ok).toBe(true);
+      expect(page.json.limit).toBe(5);
+      pages += 1;
+      for (const ev of page.json.value) {
+        seenSeqs.push(ev.seq);
+      }
+      cursor = page.json.nextCursor;
+      if (cursor !== null) {
+        expect(page.headers.get("x-bedstone-next-cursor")).toBe(String(cursor));
+      } else {
+        expect(page.headers.get("x-bedstone-next-cursor")).toBeNull();
+      }
+    } while (cursor !== null);
+
+    expect(pages).toBe(3);
+    expect(seenSeqs).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+
+    // 3. Hard-cap clamping: limit=999999 -> clamped to 1000; limit=0 -> clamped to 1
+    const maxClamped = await httpJson("GET", repoKey, "/outbox?limit=999999", readToken);
+    expect(maxClamped.status).toBe(200);
+    expect(maxClamped.json.limit).toBe(1000);
+    expect(maxClamped.json.value).toHaveLength(13);
+    expect(maxClamped.json.nextCursor).toBeNull();
+
+    const minClamped = await httpJson("GET", repoKey, "/outbox?limit=0", readToken);
+    expect(minClamped.status).toBe(200);
+    expect(minClamped.json.limit).toBe(1);
+    expect(minClamped.json.value).toHaveLength(1);
+    expect(minClamped.json.nextCursor).not.toBeNull();
+
+    // 4. Invalid query parameters return HTTP 400 InvalidManifest
+    for (const badQs of ["?cursor=-1", "?cursor=abc", "?limit=abc", "?limit=1.5"]) {
+      const bad = await httpJson("GET", repoKey, `/outbox${badQs}`, readToken);
+      expect(bad.status).toBe(400);
+      expect(bad.json.error.code).toBe("InvalidManifest");
+    }
+
+    // 5. RPC backwards compatibility (getPendingOutbox returns bounded array) & getPendingOutboxPage
+    const rpcCompat = await repo.stub.getPendingOutbox({ token: readToken, limit: 4 });
+    expect(rpcCompat.ok).toBe(true);
+    if (rpcCompat.ok) {
+      expect(rpcCompat.value).toHaveLength(4);
+    }
+    const rpcPage = await repo.stub.getPendingOutboxPage({ token: readToken, limit: 4 });
+    expect(rpcPage.ok).toBe(true);
+    if (rpcPage.ok) {
+      expect(rpcPage.value.events).toHaveLength(4);
+      expect(rpcPage.value.nextCursor).not.toBeNull();
+      expect(rpcPage.value.limit).toBe(4);
+    }
+  });
+});

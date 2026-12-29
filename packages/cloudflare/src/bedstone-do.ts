@@ -85,9 +85,12 @@ import {
   type GcStagesResult,
   type GetBlobRequest,
   type GetBlobResponse,
+  DEFAULT_PENDING_OUTBOX_LIMIT,
+  MAX_PENDING_OUTBOX_LIMIT,
   type GetFileRequest,
   type GetFileResponse,
   type GetHistoryRequest,
+  type GetPendingOutboxRequest,
   type GetStateRequest,
   type HistoryEntry,
   type HistoryResponse,
@@ -95,6 +98,7 @@ import {
   type ListedFileEntry,
   type ListFilesRequest,
   type ListFilesResponse,
+  type PendingOutboxPage,
   type PutBlobRequest,
   type PutBlobResponse,
   type ReadRequest,
@@ -109,7 +113,6 @@ import {
   type VerifyAndRebuildResult,
 } from "./types.js";
 
-const DEFAULT_PROTECTED_REFS = new Set(["main", "policy"]);
 const MAX_SAFE_ALARM_MS = Date.UTC(2180, 0, 1);
 const REF_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$/;
 const HEX_PREFIX_RE = /^[0-9a-f]{6,63}$/;
@@ -311,13 +314,6 @@ function extractArtifactMessage(artifact: SignedArtifact): string | undefined {
     default:
       return undefined;
   }
-}
-
-function isProtectedRef(ref: string, policy: Policy): boolean {
-  if (policy.protectedRefs !== undefined) {
-    return policy.protectedRefs.includes(ref);
-  }
-  return DEFAULT_PROTECTED_REFS.has(ref);
 }
 
 interface StoredArtifactRow {
@@ -1286,9 +1282,8 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
               const livePolicyRow = this.sql
                 .exec<{
                   active_policy_digest: string;
-                  active_policy_json: string;
                 }>(
-                  "SELECT active_policy_digest, active_policy_json FROM policy_state WHERE id = 1",
+                  "SELECT active_policy_digest FROM policy_state WHERE id = 1",
                 )
                 .toArray()[0];
               if (livePolicyRow) {
@@ -1314,29 +1309,17 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
                       actualParent: firstParent,
                     });
                   }
-                } else {
-                  let liveActivePolicy: Policy | null = null;
-                  try {
-                    liveActivePolicy = JSON.parse(
-                      livePolicyRow.active_policy_json,
-                    ) as Policy;
-                  } catch {
-                    liveActivePolicy = null;
-                  }
-                  if (
-                    liveActivePolicy !== null &&
-                    isProtectedRef(artifact.ref, liveActivePolicy) &&
-                    livePolicyRow.active_policy_digest !== artifactPolicyDigest
-                  ) {
-                    return err({
-                      code: "BindingMismatch",
-                      message: `Active policy moved concurrently to "${livePolicyRow.active_policy_digest}" while verifying protected-ref "${artifact.ref}" artifact`,
-                      artifactDigest,
-                      field: "policy_ref",
-                      expected: livePolicyRow.active_policy_digest,
-                      actual: artifactPolicyDigest,
-                    });
-                  }
+                } else if (
+                  livePolicyRow.active_policy_digest !== artifactPolicyDigest
+                ) {
+                  return err({
+                    code: "BindingMismatch",
+                    message: `Active policy moved concurrently to "${livePolicyRow.active_policy_digest}" while verifying committed ref "${artifact.ref}" artifact`,
+                    artifactDigest,
+                    field: "policy_ref",
+                    expected: livePolicyRow.active_policy_digest,
+                    actual: artifactPolicyDigest,
+                  });
                 }
               }
 
@@ -3055,10 +3038,10 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     });
   }
 
-  /** Reads undelivered Claim-Check events from `event_outbox`. */
-  async getPendingOutbox(
-    req: ReadRequest = {},
-  ): Promise<Result<readonly ClaimCheckEvent[], BedstoneError>> {
+  /** Reads a bounded, cursor-paginated page of undelivered Claim-Check events from `event_outbox`. */
+  async getPendingOutboxPage(
+    req: GetPendingOutboxRequest = {},
+  ): Promise<Result<PendingOutboxPage, BedstoneError>> {
     const bedstoneId = this.getInitializedBedstoneIdSync();
     const authRes = await this.authorize({
       token: req.token,
@@ -3067,12 +3050,47 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     });
     if (!authRes.ok) return authRes;
 
+    if (
+      req.cursor !== undefined &&
+      (!Number.isSafeInteger(req.cursor) || req.cursor < 0)
+    ) {
+      return err({
+        code: "InvalidManifest",
+        message: "Outbox cursor must be a non-negative integer",
+        path: "cursor",
+      });
+    }
+    const rawLimit =
+      req.limit !== undefined && Number.isFinite(req.limit)
+        ? Math.trunc(req.limit)
+        : DEFAULT_PENDING_OUTBOX_LIMIT;
+    const limit = Math.min(Math.max(rawLimit, 1), MAX_PENDING_OUTBOX_LIMIT);
+    const cursor = req.cursor ?? 0;
+
     const rows = this.sql
       .exec<OutboxRow>(
-        "SELECT id, bedstone_id, seq, digest, kind, ref, actor_key_id, summary, occurred_at, delivered_at FROM event_outbox WHERE delivered_at IS NULL ORDER BY id ASC",
+        "SELECT id, bedstone_id, seq, digest, kind, ref, actor_key_id, summary, occurred_at, delivered_at FROM event_outbox WHERE delivered_at IS NULL AND id > ? ORDER BY id ASC LIMIT ?",
+        cursor,
+        limit + 1,
       )
       .toArray();
-    return ok(rows.map(outboxRowToClaimCheck));
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const nextCursor = hasMore ? pageRows[pageRows.length - 1]!.id : null;
+    return ok({
+      events: pageRows.map(outboxRowToClaimCheck),
+      nextCursor,
+      limit,
+    });
+  }
+
+  /** Reads bounded undelivered Claim-Check events from `event_outbox`. */
+  async getPendingOutbox(
+    req: GetPendingOutboxRequest = {},
+  ): Promise<Result<readonly ClaimCheckEvent[], BedstoneError>> {
+    const pageRes = await this.getPendingOutboxPage(req);
+    if (!pageRes.ok) return pageRes;
+    return ok(pageRes.value.events);
   }
 
   /** Drains undelivered Claim-Check events via Queue binding or pluggable host callback. */
@@ -3818,7 +3836,54 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       }
 
       if (method === "GET" && pathname === "/outbox") {
-        return resultToHttpResponse(await this.getPendingOutbox({ token }));
+        const limitParam = url.searchParams.get("limit");
+        let limit: number | undefined;
+        if (limitParam !== null) {
+          if (!/^-?\d+$/.test(limitParam)) {
+            return resultToHttpResponse(
+              err({
+                code: "InvalidManifest",
+                message: "Outbox limit must be an integer",
+                path: "limit",
+              }),
+            );
+          }
+          limit = Number.parseInt(limitParam, 10);
+        }
+        const cursorParam = url.searchParams.get("cursor");
+        let cursor: number | undefined;
+        if (cursorParam !== null) {
+          if (!/^\d+$/.test(cursorParam)) {
+            return resultToHttpResponse(
+              err({
+                code: "InvalidManifest",
+                message: "Outbox cursor must be a non-negative integer",
+                path: "cursor",
+              }),
+            );
+          }
+          cursor = Number.parseInt(cursorParam, 10);
+        }
+        const pageRes = await this.getPendingOutboxPage({
+          ...(limit !== undefined ? { limit } : {}),
+          ...(cursor !== undefined ? { cursor } : {}),
+          token,
+        });
+        if (!pageRes.ok) {
+          return resultToHttpResponse(pageRes);
+        }
+        return jsonResponse(
+          {
+            ok: true,
+            value: pageRes.value.events,
+            nextCursor: pageRes.value.nextCursor,
+            limit: pageRes.value.limit,
+          },
+          200,
+          pageRes.value.nextCursor !== null
+            ? { "x-bedstone-next-cursor": String(pageRes.value.nextCursor) }
+            : undefined,
+        );
       }
 
       if (method === "GET" && pathname === "/bundle") {

@@ -1,8 +1,13 @@
-import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { runCli, type CliIo } from "../src/index.js";
+import {
+  fetchAndVerifyRemoteRepo,
+  runCli,
+  submitRemoteArtifact,
+  type CliIo,
+} from "../src/index.js";
 
 const tempDirs: string[] = [];
 
@@ -697,5 +702,116 @@ describe("@bedstone/cli adversarial & tamper tests", () => {
     );
     expect(verStrictHead.exitCode).toBe(1);
     expect(JSON.parse(verStrictHead.stdout).error.code).toBe("BindingMismatch");
+  });
+
+  it("R3-L-1 (inverted POC-CLI-KEY-SYMLINK): keygen --force rejects live and dangling output symlinks without modifying or chmodding target", async () => {
+    const root = await makeTempDir("bedstone-cli-r3-l1-");
+    const { io } = createOfflineIo(root);
+
+    // 1. Live symlink target
+    const target = join(root, "target.txt");
+    const link = join(root, "new-key.json");
+    await writeFile(target, "ORIGINAL_NON_KEY_DATA\n", "utf8");
+    await chmod(target, 0o644);
+    await symlink(target, link);
+
+    const resLive = await runCli(
+      ["keygen", "--key-id", "attacker-controlled", "--out", link, "--force", "--json"],
+      io,
+    );
+    expect(resLive.exitCode).toBe(1);
+    const liveJson = JSON.parse(resLive.stdout);
+    expect(liveJson.ok).toBe(false);
+    expect(liveJson.error.code).toBe("InvalidManifest");
+    expect(liveJson.error.message.toLowerCase()).toContain("symlink");
+
+    // Target bytes and permissions must remain untouched
+    expect(await readFile(target, "utf8")).toBe("ORIGINAL_NON_KEY_DATA\n");
+    expect((await stat(target)).mode & 0o777).toBe(0o644);
+
+    // 2. Dangling symlink target
+    const missingTarget = join(root, "does-not-exist.txt");
+    const danglingLink = join(root, "dangling-key.json");
+    await symlink(missingTarget, danglingLink);
+
+    const resDangling = await runCli(
+      ["keygen", "--key-id", "attacker-dangling", "--out", danglingLink, "--force", "--json"],
+      io,
+    );
+    expect(resDangling.exitCode).toBe(1);
+    expect(JSON.parse(resDangling.stdout).error.code).toBe("InvalidManifest");
+    await expect(stat(missingTarget)).rejects.toThrow();
+
+    // 3. Regular file overwrite with --force still works and preserves 0600 mode
+    const regularOut = join(root, "regular-key.json");
+    await writeFile(regularOut, "old", "utf8");
+    await chmod(regularOut, 0o644);
+    const resRegular = await runCli(
+      ["keygen", "--key-id", "legit-key", "--out", regularOut, "--force", "--json"],
+      io,
+    );
+    expect(resRegular.exitCode).toBe(0);
+    expect((await stat(regularOut)).mode & 0o777).toBe(0o600);
+  });
+
+  it("R3-L-2 (inverted POC-CLI-REMOTE): rejects unsafe remote URL schemes, non-loopback http, credentials, and query/fragment before fetch while building clean pathname endpoints", async () => {
+    const root = await makeTempDir("bedstone-cli-r3-l2-");
+    const capturedUrls: string[] = [];
+    const captureFetch: typeof fetch = async (url) => {
+      capturedUrls.push(String(url));
+      return new Response("not-a-bundle", { status: 500 });
+    };
+    const cliIo: CliIo = {
+      cwd: root,
+      env: {},
+      now: () => 1_767_000_000_000,
+      fetch: captureFetch,
+      readStdin: async () => "",
+    };
+
+    const rejectedUrls = [
+      "file:///etc/bedstone-remote",
+      "ftp://127.0.0.1/remote",
+      "http://example.com/repos/x",
+      "http://10.0.0.5:8787/repos/x",
+      "https://user:pass@bedstone.dev/repos/x",
+      "http://127.0.0.1:8787/repos/x?redirect=/other",
+      "https://bedstone.dev/repos/x?foo=bar",
+      "https://bedstone.dev/repos/x?",
+      "https://bedstone.dev/repos/x#frag",
+      "not a url",
+    ];
+
+    for (const url of rejectedUrls) {
+      const fetchRes = await fetchAndVerifyRemoteRepo({ url }, cliIo);
+      expect(fetchRes.ok).toBe(false);
+      if (!fetchRes.ok) expect(fetchRes.error.code).toBe("InvalidManifest");
+
+      const submitRes = await submitRemoteArtifact(
+        { url, token: "tok" },
+        {} as never,
+        undefined,
+        cliIo,
+      );
+      expect(submitRes.ok).toBe(false);
+      if (!submitRes.ok) expect(submitRes.error.code).toBe("InvalidManifest");
+    }
+    // Zero network requests must have been attempted for any rejected URL
+    expect(capturedUrls).toHaveLength(0);
+
+    // Valid HTTPS and loopback HTTP URLs construct exact clean pathname endpoints
+    const allowedCases: Array<[string, string, string]> = [
+      ["https://bedstone.dev/repos/x", "https://bedstone.dev/repos/x/bundle", "https://bedstone.dev/repos/x/artifacts"],
+      ["https://bedstone.dev/repos/x/", "https://bedstone.dev/repos/x/bundle", "https://bedstone.dev/repos/x/artifacts"],
+      ["http://localhost:8787/repos/x", "http://localhost:8787/repos/x/bundle", "http://localhost:8787/repos/x/artifacts"],
+      ["http://127.0.0.1:8787/repos/x", "http://127.0.0.1:8787/repos/x/bundle", "http://127.0.0.1:8787/repos/x/artifacts"],
+      ["http://[::1]:8787/repos/x", "http://[::1]:8787/repos/x/bundle", "http://[::1]:8787/repos/x/artifacts"],
+    ];
+    for (const [base, expectedBundle, expectedArtifacts] of allowedCases) {
+      capturedUrls.length = 0;
+      await fetchAndVerifyRemoteRepo({ url: base }, cliIo);
+      await submitRemoteArtifact({ url: base, token: "tok" }, {} as never, undefined, cliIo);
+      expect(capturedUrls).toEqual([expectedBundle, expectedArtifacts]);
+    }
   });
 });

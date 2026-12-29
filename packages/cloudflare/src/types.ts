@@ -25,6 +25,8 @@ export const LIST_FILES_MAX_INLINE_FILES = 256 as const;
 export const LIST_FILES_MAX_META_FILES = 1000 as const;
 /** Maximum cumulative raw inline payload bytes returned in a single GET /files?inline=true page (4 MiB). */
 export const LIST_FILES_MAX_INLINE_BYTES = 4 * 1024 * 1024;
+export const DEFAULT_PENDING_OUTBOX_LIMIT = 100 as const;
+export const MAX_PENDING_OUTBOX_LIMIT = 1000 as const;
 
 export const CAPABILITY_SCOPES = ["read", "stage", "append", "promote"] as const;
 export type CapabilityScope = (typeof CAPABILITY_SCOPES)[number];
@@ -333,6 +335,17 @@ export interface GcStagesResult {
   readonly deletedInlineBlobs: readonly string[];
   readonly deletedR2Blobs: readonly string[];
   readonly nextAlarmAt: number | null;
+}
+
+export interface GetPendingOutboxRequest extends AuthContext {
+  readonly limit?: number;
+  readonly cursor?: number;
+}
+
+export interface PendingOutboxPage {
+  readonly events: readonly ClaimCheckEvent[];
+  readonly nextCursor: number | null;
+  readonly limit: number;
 }
 
 export interface DrainOutboxRequest extends AuthContext {
