@@ -2,9 +2,11 @@ import {
   base64UrlToBytes,
   bytesToBase64Url,
   canonicalizeJcs,
+  constantTimeEqualString,
   err,
   importEd25519PublicKeyBase64Url,
   ok,
+  parseBedstoneId,
   utf8Decode,
   utf8Encode,
   type ArtifactKind,
@@ -97,10 +99,10 @@ function validateTokenPayload(
   }
 
   const bedstoneId = obj["bedstoneId"];
-  if (typeof bedstoneId !== "string" || bedstoneId.length === 0) {
+  if (typeof bedstoneId !== "string" || parseBedstoneId(bedstoneId) === null) {
     return err({
       code: "InvalidManifest",
-      message: "Capability token bedstoneId must be a non-empty string",
+      message: 'Capability token bedstoneId must be a valid "bedstone:<64-hex>" repository ID',
       path: "capability_token.bedstoneId",
     });
   }
@@ -158,11 +160,12 @@ function validateTokenPayload(
       typeof issuedAt !== "number" ||
       !Number.isFinite(issuedAt) ||
       !Number.isSafeInteger(issuedAt) ||
-      issuedAt < 0
+      issuedAt < 0 ||
+      issuedAt > expiresAt
     ) {
       return err({
         code: "InvalidManifest",
-        message: "Capability token issuedAt must be a non-negative safe integer epoch ms",
+        message: "Capability token issuedAt must be a non-negative safe integer <= expiresAt",
         path: "capability_token.issuedAt",
       });
     }
@@ -351,6 +354,19 @@ export async function verifyCapabilityToken(
   }
   const algorithm: CapabilityTokenAlgorithm = algRaw;
 
+  if (
+    config.allowedAlgorithms !== undefined &&
+    !config.allowedAlgorithms.includes(algorithm)
+  ) {
+    return err({
+      code: "BindingMismatch",
+      message: `Capability token algorithm "${algorithm}" is not permitted by verifier configuration`,
+      field: "capability_token.algorithm",
+      expected: config.allowedAlgorithms.join(","),
+      actual: algorithm,
+    });
+  }
+
   const payloadBytesRes = base64UrlToBytes(payloadB64u);
   if (!payloadBytesRes.ok) {
     return err({
@@ -395,9 +411,11 @@ export async function verifyCapabilityToken(
   const signingInput = utf8Encode(`${version}.${algorithm}.${payloadB64u}`);
 
   if (algorithm === "hs256") {
-    const resolved = config.resolveKey
-      ? await config.resolveKey(payload.keyId, "hs256")
-      : config.hmacSecret ?? null;
+    const resolved = config.resolveHmacKey
+      ? await config.resolveHmacKey(payload.keyId)
+      : config.resolveKey
+        ? await config.resolveKey(payload.keyId, "hs256")
+        : config.hmacSecret ?? null;
     if (resolved === null || resolved === undefined) {
       return err({
         code: "BindingMismatch",
@@ -411,14 +429,30 @@ export async function verifyCapabilityToken(
       if (!kRes.ok) return kRes;
       hmacKey = kRes.value;
     } else {
+      if (
+        resolved.type !== "secret" ||
+        resolved.algorithm.name !== "HMAC" ||
+        !resolved.usages.includes("verify")
+      ) {
+        return err({
+          code: "BindingMismatch",
+          message: "Resolved key for hs256 capability token must be an HMAC verify secret CryptoKey",
+          field: "capability_token.algorithm",
+        });
+      }
       hmacKey = resolved;
     }
-    const valid = await crypto.subtle.verify(
-      "HMAC",
-      hmacKey,
-      toArrayBuffer(sigBytesRes.value),
-      toArrayBuffer(signingInput),
-    );
+    let valid = false;
+    try {
+      valid = await crypto.subtle.verify(
+        "HMAC",
+        hmacKey,
+        toArrayBuffer(sigBytesRes.value),
+        toArrayBuffer(signingInput),
+      );
+    } catch {
+      valid = false;
+    }
     if (!valid) {
       return err({
         code: "BindingMismatch",
@@ -427,9 +461,11 @@ export async function verifyCapabilityToken(
       });
     }
   } else {
-    const resolved = config.resolveKey
-      ? await config.resolveKey(payload.keyId, "ed25519")
-      : config.ed25519PublicKey ?? null;
+    const resolved = config.resolveEd25519Key
+      ? await config.resolveEd25519Key(payload.keyId)
+      : config.resolveKey
+        ? await config.resolveKey(payload.keyId, "ed25519")
+        : config.ed25519PublicKey ?? null;
     if (resolved === null || resolved === undefined) {
       return err({
         code: "BindingMismatch",
@@ -447,6 +483,17 @@ export async function verifyCapabilityToken(
       if (!kRes.ok) return kRes;
       pubKey = kRes.value;
     } else {
+      if (
+        resolved.type !== "public" ||
+        resolved.algorithm.name !== "Ed25519" ||
+        !resolved.usages.includes("verify")
+      ) {
+        return err({
+          code: "BindingMismatch",
+          message: "Resolved key for ed25519 capability token must be an Ed25519 verify public CryptoKey",
+          field: "capability_token.algorithm",
+        });
+      }
       pubKey = resolved;
     }
     if (sigBytesRes.value.byteLength !== 64) {
@@ -456,12 +503,17 @@ export async function verifyCapabilityToken(
         field: "capability_token",
       });
     }
-    const valid = await crypto.subtle.verify(
-      "Ed25519",
-      pubKey,
-      toArrayBuffer(sigBytesRes.value),
-      toArrayBuffer(signingInput),
-    );
+    let valid = false;
+    try {
+      valid = await crypto.subtle.verify(
+        "Ed25519",
+        pubKey,
+        toArrayBuffer(sigBytesRes.value),
+        toArrayBuffer(signingInput),
+      );
+    } catch {
+      valid = false;
+    }
     if (!valid) {
       return err({
         code: "BindingMismatch",
@@ -484,7 +536,7 @@ export async function verifyCapabilityToken(
 
   if (
     requirements.expectedBedstoneId !== undefined &&
-    payload.bedstoneId !== requirements.expectedBedstoneId
+    !constantTimeEqualString(payload.bedstoneId, requirements.expectedBedstoneId)
   ) {
     return err({
       code: "BindingMismatch",

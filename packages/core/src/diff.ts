@@ -50,8 +50,8 @@ export function diffTrees(before: FileTree, after: FileTree): TreeDiff {
   let unchanged = 0;
 
   for (const path of sortedPaths) {
-    const prev = before[path];
-    const next = after[path];
+    const prev = Object.hasOwn(before, path) ? before[path] : undefined;
+    const next = Object.hasOwn(after, path) ? after[path] : undefined;
     if (prev === undefined && next !== undefined) {
       const entry: FileDiffEntry = { path, kind: "added", after: next };
       added.push(entry);

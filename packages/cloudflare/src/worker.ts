@@ -44,7 +44,24 @@ export function createBedstoneWorker(): BedstoneWorkerHandler {
         );
       }
 
-      const repoKey = decodeURIComponent(match[1]!);
+      let repoKey: string;
+      try {
+        repoKey = decodeURIComponent(match[1]!);
+      } catch {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error: {
+              code: "InvalidManifest",
+              message: "Invalid percent-encoding in repoKey",
+            },
+          }),
+          {
+            status: 400,
+            headers: { "content-type": "application/json; charset=utf-8" },
+          },
+        );
+      }
       const subPath = match[2]!;
       const stub = env.BEDSTONE_DO.get(env.BEDSTONE_DO.idFromName(repoKey));
 

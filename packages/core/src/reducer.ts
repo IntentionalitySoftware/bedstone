@@ -35,6 +35,24 @@ interface MutableProjection {
   approvals: ApprovalProjection[];
 }
 
+function getOwn<T>(
+  record: Readonly<Record<string, T>> | undefined,
+  key: string,
+): T | undefined {
+  return record !== undefined && Object.hasOwn(record, key)
+    ? record[key]
+    : undefined;
+}
+
+function setOwn<T>(record: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(record, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
 function freezeProjection(state: MutableProjection): RepoProjection {
   return {
     bedstoneId: state.bedstoneId,
@@ -72,14 +90,17 @@ function applyEntryMutable(
 
     case "policy": {
       const parentDigest = artifact.parents[0]!;
-      const parentTree = state.treeAtArtifact[parentDigest] ?? state.trees[artifact.ref] ?? {};
-      state.refs[artifact.ref] = digest;
-      state.trees[artifact.ref] = parentTree;
-      state.treeAtArtifact[digest] = parentTree;
-      state.policyAtArtifact[digest] = artifact.policy;
-      state.policyDigestAtArtifact[digest] = digest;
-      state.policyByRef[artifact.ref] = artifact.policy;
-      state.policyDigestByRef[artifact.ref] = digest;
+      const parentTree =
+        getOwn(state.treeAtArtifact, parentDigest) ??
+        getOwn(state.trees, artifact.ref) ??
+        {};
+      setOwn(state.refs, artifact.ref, digest);
+      setOwn(state.trees, artifact.ref, parentTree);
+      setOwn(state.treeAtArtifact, digest, parentTree);
+      setOwn(state.policyAtArtifact, digest, artifact.policy);
+      setOwn(state.policyDigestAtArtifact, digest, digest);
+      setOwn(state.policyByRef, artifact.ref, artifact.policy);
+      setOwn(state.policyDigestByRef, artifact.ref, digest);
       if (artifact.ref === "main" || artifact.ref === "policy") {
         state.activePolicy = artifact.policy;
         state.activePolicyDigest = digest;
@@ -89,8 +110,8 @@ function applyEntryMutable(
 
     case "commit": {
       const parentDigest = artifact.parents[0]!;
-      const parentPolicy = state.policyAtArtifact[parentDigest];
-      const parentPolicyDigest = state.policyDigestAtArtifact[parentDigest];
+      const parentPolicy = getOwn(state.policyAtArtifact, parentDigest);
+      const parentPolicyDigest = getOwn(state.policyDigestAtArtifact, parentDigest);
       if (!parentPolicy || !parentPolicyDigest) {
         return err({
           code: "CorruptProjection",
@@ -98,18 +119,18 @@ function applyEntryMutable(
           field: "policyAtArtifact",
         });
       }
-      state.refs[artifact.ref] = digest;
-      state.trees[artifact.ref] = artifact.tree;
-      state.treeAtArtifact[digest] = artifact.tree;
-      state.policyAtArtifact[digest] = parentPolicy;
-      state.policyDigestAtArtifact[digest] = parentPolicyDigest;
-      state.policyByRef[artifact.ref] = parentPolicy;
-      state.policyDigestByRef[artifact.ref] = parentPolicyDigest;
+      setOwn(state.refs, artifact.ref, digest);
+      setOwn(state.trees, artifact.ref, artifact.tree);
+      setOwn(state.treeAtArtifact, digest, artifact.tree);
+      setOwn(state.policyAtArtifact, digest, parentPolicy);
+      setOwn(state.policyDigestAtArtifact, digest, parentPolicyDigest);
+      setOwn(state.policyByRef, artifact.ref, parentPolicy);
+      setOwn(state.policyDigestByRef, artifact.ref, parentPolicyDigest);
       return ok(undefined);
     }
 
     case "stage": {
-      const pinnedPolicy = state.policyAtArtifact[artifact.policy_ref];
+      const pinnedPolicy = getOwn(state.policyAtArtifact, artifact.policy_ref);
       if (!pinnedPolicy) {
         return err({
           code: "CorruptProjection",
@@ -117,10 +138,10 @@ function applyEntryMutable(
           field: "policyAtArtifact",
         });
       }
-      state.policyAtArtifact[digest] = pinnedPolicy;
-      state.policyDigestAtArtifact[digest] = artifact.policy_ref;
-      state.treeAtArtifact[digest] = artifact.tree;
-      state.stages[digest] = {
+      setOwn(state.policyAtArtifact, digest, pinnedPolicy);
+      setOwn(state.policyDigestAtArtifact, digest, artifact.policy_ref);
+      setOwn(state.treeAtArtifact, digest, artifact.tree);
+      setOwn(state.stages, digest, {
         digest,
         stageId: artifact.stage_id,
         baseCommit: artifact.base_commit,
@@ -133,14 +154,14 @@ function applyEntryMutable(
         ...(artifact.ttl_ms !== undefined ? { ttlMs: artifact.ttl_ms } : {}),
         ...(artifact.target_ref !== undefined ? { targetRef: artifact.target_ref } : {}),
         status: "open",
-      };
+      });
       return ok(undefined);
     }
 
     case "promote": {
       const parentDigest = artifact.parents[0]!;
-      const parentPolicy = state.policyAtArtifact[parentDigest];
-      const parentPolicyDigest = state.policyDigestAtArtifact[parentDigest];
+      const parentPolicy = getOwn(state.policyAtArtifact, parentDigest);
+      const parentPolicyDigest = getOwn(state.policyDigestAtArtifact, parentDigest);
       if (!parentPolicy || !parentPolicyDigest) {
         return err({
           code: "CorruptProjection",
@@ -148,7 +169,7 @@ function applyEntryMutable(
           field: "policyAtArtifact",
         });
       }
-      const promotedStage = state.stages[artifact.stage_digest];
+      const promotedStage = getOwn(state.stages, artifact.stage_digest);
       if (!promotedStage) {
         return err({
           code: "CorruptProjection",
@@ -157,19 +178,19 @@ function applyEntryMutable(
         });
       }
       const resultingTree = artifact.tree ?? promotedStage.tree;
-      state.refs[artifact.ref] = digest;
-      state.trees[artifact.ref] = resultingTree;
-      state.treeAtArtifact[digest] = resultingTree;
-      state.policyAtArtifact[digest] = parentPolicy;
-      state.policyDigestAtArtifact[digest] = parentPolicyDigest;
-      state.policyByRef[artifact.ref] = parentPolicy;
-      state.policyDigestByRef[artifact.ref] = parentPolicyDigest;
+      setOwn(state.refs, artifact.ref, digest);
+      setOwn(state.trees, artifact.ref, resultingTree);
+      setOwn(state.treeAtArtifact, digest, resultingTree);
+      setOwn(state.policyAtArtifact, digest, parentPolicy);
+      setOwn(state.policyDigestAtArtifact, digest, parentPolicyDigest);
+      setOwn(state.policyByRef, artifact.ref, parentPolicy);
+      setOwn(state.policyDigestByRef, artifact.ref, parentPolicyDigest);
 
-      state.stages[artifact.stage_digest] = {
+      setOwn(state.stages, artifact.stage_digest, {
         ...promotedStage,
         status: "promoted",
         promotedByDigest: digest,
-      };
+      });
       for (const [sDigest, s] of Object.entries(state.stages)) {
         if (
           sDigest !== artifact.stage_digest &&
@@ -177,17 +198,17 @@ function applyEntryMutable(
           s.baseCommit === parentDigest &&
           (s.targetRef === undefined || s.targetRef === artifact.ref)
         ) {
-          state.stages[sDigest] = {
+          setOwn(state.stages, sDigest, {
             ...s,
             status: "superseded",
-          };
+          });
         }
       }
       return ok(undefined);
     }
 
     case "ticket_delta": {
-      const pinnedPolicy = state.policyAtArtifact[artifact.policy_ref];
+      const pinnedPolicy = getOwn(state.policyAtArtifact, artifact.policy_ref);
       if (!pinnedPolicy) {
         return err({
           code: "CorruptProjection",
@@ -195,15 +216,15 @@ function applyEntryMutable(
           field: "policyAtArtifact",
         });
       }
-      state.policyAtArtifact[digest] = pinnedPolicy;
-      state.policyDigestAtArtifact[digest] = artifact.policy_ref;
-      const existing = state.tickets[artifact.ticket_id];
+      setOwn(state.policyAtArtifact, digest, pinnedPolicy);
+      setOwn(state.policyDigestAtArtifact, digest, artifact.policy_ref);
+      const existing = getOwn(state.tickets, artifact.ticket_id);
       const mergedFields: Record<string, TicketFieldValue> = existing
         ? { ...existing.fields }
         : {};
       if (artifact.fields) {
         for (const [k, v] of Object.entries(artifact.fields)) {
-          mergedFields[k] = v;
+          setOwn(mergedFields, k, v);
         }
       }
       const linkedSet = new Set<string>(existing ? existing.linkedDigests : []);
@@ -221,7 +242,7 @@ function applyEntryMutable(
           signedAt: artifact.signed_at,
         });
       }
-      state.tickets[artifact.ticket_id] = {
+      setOwn(state.tickets, artifact.ticket_id, {
         ticketId: artifact.ticket_id,
         title: artifact.title ?? existing?.title ?? artifact.ticket_id,
         status: artifact.status ?? existing?.status ?? "open",
@@ -231,12 +252,12 @@ function applyEntryMutable(
         deltas: [...(existing?.deltas ?? []), digest],
         createdAt: existing?.createdAt ?? artifact.signed_at,
         updatedAt: artifact.signed_at,
-      };
+      });
       return ok(undefined);
     }
 
     case "note": {
-      const pinnedPolicy = state.policyAtArtifact[artifact.policy_ref];
+      const pinnedPolicy = getOwn(state.policyAtArtifact, artifact.policy_ref);
       if (!pinnedPolicy) {
         return err({
           code: "CorruptProjection",
@@ -244,8 +265,8 @@ function applyEntryMutable(
           field: "policyAtArtifact",
         });
       }
-      state.policyAtArtifact[digest] = pinnedPolicy;
-      state.policyDigestAtArtifact[digest] = artifact.policy_ref;
+      setOwn(state.policyAtArtifact, digest, pinnedPolicy);
+      setOwn(state.policyDigestAtArtifact, digest, artifact.policy_ref);
       state.notes.push({
         digest,
         policyRef: artifact.policy_ref,
@@ -260,7 +281,7 @@ function applyEntryMutable(
     }
 
     case "alert": {
-      const pinnedPolicy = state.policyAtArtifact[artifact.policy_ref];
+      const pinnedPolicy = getOwn(state.policyAtArtifact, artifact.policy_ref);
       if (!pinnedPolicy) {
         return err({
           code: "CorruptProjection",
@@ -268,9 +289,9 @@ function applyEntryMutable(
           field: "policyAtArtifact",
         });
       }
-      state.policyAtArtifact[digest] = pinnedPolicy;
-      state.policyDigestAtArtifact[digest] = artifact.policy_ref;
-      state.alerts[digest] = {
+      setOwn(state.policyAtArtifact, digest, pinnedPolicy);
+      setOwn(state.policyDigestAtArtifact, digest, artifact.policy_ref);
+      setOwn(state.alerts, digest, {
         digest,
         policyRef: artifact.policy_ref,
         severity: artifact.severity,
@@ -286,22 +307,22 @@ function applyEntryMutable(
         resolved: false,
         authorIds: [...verifiedSigners],
         signedAt: artifact.signed_at,
-      };
+      });
       if (artifact.resolves_alert !== undefined) {
-        const targetAlert = state.alerts[artifact.resolves_alert];
+        const targetAlert = getOwn(state.alerts, artifact.resolves_alert);
         if (targetAlert) {
-          state.alerts[artifact.resolves_alert] = {
+          setOwn(state.alerts, artifact.resolves_alert, {
             ...targetAlert,
             resolved: true,
             resolvedByDigest: digest,
-          };
+          });
         }
       }
       return ok(undefined);
     }
 
     case "approval": {
-      const pinnedPolicy = state.policyAtArtifact[artifact.policy_ref];
+      const pinnedPolicy = getOwn(state.policyAtArtifact, artifact.policy_ref);
       if (!pinnedPolicy) {
         return err({
           code: "CorruptProjection",
@@ -309,8 +330,8 @@ function applyEntryMutable(
           field: "policyAtArtifact",
         });
       }
-      state.policyAtArtifact[digest] = pinnedPolicy;
-      state.policyDigestAtArtifact[digest] = artifact.policy_ref;
+      setOwn(state.policyAtArtifact, digest, pinnedPolicy);
+      setOwn(state.policyDigestAtArtifact, digest, artifact.policy_ref);
       state.approvals.push({
         digest,
         policyRef: artifact.policy_ref,

@@ -19,9 +19,65 @@ import {
   type VerifiedArtifactEntry,
   type VerifiedRepoState,
 } from "./types.js";
-import { parseStrictCanonicalJson, validateSignedArtifact } from "./validators.js";
+import {
+  canonicalPublicKeyFingerprint,
+  parseStrictCanonicalJson,
+  validateSignedArtifact,
+} from "./validators.js";
 
 const DEFAULT_PROTECTED_REFS = new Set(["main", "policy"]);
+const COMMITTED_PARENT_KINDS = new Set<ArtifactKind>([
+  "inception",
+  "policy",
+  "commit",
+  "promote",
+]);
+
+function getOwn<T>(
+  record: Readonly<Record<string, T>> | undefined,
+  key: string,
+): T | undefined {
+  return record !== undefined && Object.hasOwn(record, key)
+    ? record[key]
+    : undefined;
+}
+
+function matchesPathRulePrefix(filePath: string, prefix: string): boolean {
+  if (prefix.endsWith("/")) {
+    return filePath.startsWith(prefix);
+  }
+  return filePath === prefix || filePath.startsWith(prefix + "/");
+}
+
+function resolveTreeAtArtifact(
+  state: VerifiedRepoState,
+  digest: string,
+): FileTree {
+  let current: string | undefined = digest;
+  const visited = new Set<string>();
+  while (current !== undefined && !visited.has(current)) {
+    visited.add(current);
+    const entry: VerifiedArtifactEntry | undefined = getOwn(
+      state.artifactByDigest,
+      current,
+    );
+    if (!entry) return {};
+    const art: SignedArtifact = entry.artifact;
+    if (art.kind === "inception") return art.initial_tree ?? {};
+    if (art.kind === "commit" || art.kind === "stage") return art.tree;
+    if (art.kind === "promote") {
+      if (art.tree !== undefined) return art.tree;
+      const st = getOwn(state.stages, art.stage_digest);
+      return st ? st.tree : {};
+    }
+    if (art.kind === "policy") {
+      current = art.parents[0];
+      continue;
+    }
+    return {};
+  }
+  return {};
+}
 
 function defaultRolesForKind(
   kind: ArtifactKind,
@@ -37,8 +93,10 @@ function defaultRolesForKind(
     case "promote":
       return policy.promotionQuorum.roles ?? ["promoter"];
     case "commit": {
-      if (ref !== undefined && policy.commitRolesByRef?.[ref] !== undefined) {
-        return policy.commitRolesByRef[ref]!;
+      const refRoles =
+        ref !== undefined ? getOwn(policy.commitRolesByRef, ref) : undefined;
+      if (refRoles !== undefined) {
+        return refRoles;
       }
       const protectedSet = policy.protectedRefs
         ? new Set(policy.protectedRefs)
@@ -49,17 +107,36 @@ function defaultRolesForKind(
         : ["promoter", "steward", "contributor"];
     }
     case "stage":
-      return policy.kindRoles?.stage ?? ["stage", "contributor", "steward", "promoter"];
+      return (
+        getOwn(policy.kindRoles, "stage") ?? [
+          "stage",
+          "contributor",
+          "steward",
+          "promoter",
+        ]
+      );
     case "ticket_delta":
       return (
-        policy.kindRoles?.ticket_delta ?? ["contributor", "steward", "promoter"]
+        getOwn(policy.kindRoles, "ticket_delta") ?? [
+          "contributor",
+          "steward",
+          "promoter",
+        ]
       );
     case "note":
-      return policy.kindRoles?.note ?? ["contributor", "steward", "promoter"];
+      return (
+        getOwn(policy.kindRoles, "note") ?? [
+          "contributor",
+          "steward",
+          "promoter",
+        ]
+      );
     case "alert":
-      return policy.kindRoles?.alert ?? ["observer", "steward", "promoter"];
+      return (
+        getOwn(policy.kindRoles, "alert") ?? ["observer", "steward", "promoter"]
+      );
     case "approval":
-      return policy.kindRoles?.approval ?? ["approver", "promoter"];
+      return getOwn(policy.kindRoles, "approval") ?? ["approver", "promoter"];
   }
 }
 
@@ -128,8 +205,8 @@ function checkPolicySelfAuthorization(
   };
 
   for (const sig of artifact.signatures) {
-    const prev = parentPolicy.signers[sig.signer_id];
-    const next = artifact.policy.signers[sig.signer_id];
+    const prev = getOwn(parentPolicy.signers, sig.signer_id);
+    const next = getOwn(artifact.policy.signers, sig.signer_id);
 
     const prevHasRole =
       prev !== undefined && hasAnyRole(prev.roles, requiredRoles);
@@ -300,7 +377,17 @@ export async function verifyArtifact(
   let requiredQuorumK = 1;
   let distinctFromAuthor = false;
   let stageAuthorIds: readonly string[] = [];
-  let changedPathsForCommit: readonly string[] = [];
+  const stageAuthorKeyFingerprints = new Set<string>();
+  let changedPathsForTreeMutation: readonly string[] = [];
+
+  if (prevState !== null && Object.hasOwn(prevState.artifactByDigest, artifactDigest)) {
+    return err({
+      code: "BindingMismatch",
+      message: `Duplicate artifact digest "${artifactDigest}" already exists in repository`,
+      artifactDigest,
+      field: "digest",
+    });
+  }
 
   if (artifact.kind === "inception") {
     if (prevState !== null) {
@@ -432,7 +519,7 @@ export async function verifyArtifact(
 
     // V3 — All referenced parents must exist in this repository & V4 causal monotonicity
     for (const parentDigest of artifact.parents) {
-      const parentEntry = prevState.artifactByDigest[parentDigest];
+      const parentEntry = getOwn(prevState.artifactByDigest, parentDigest);
       if (!parentEntry) {
         return err({
           code: "BindingMismatch",
@@ -466,8 +553,8 @@ export async function verifyArtifact(
 
     let resolvedPolicyRef: string;
     if (isBranchArtifact) {
-      const parentPolicy = prevState.policyAtArtifact[firstParent];
-      const parentPolicyDigest = prevState.policyDigestAtArtifact[firstParent];
+      const parentPolicy = getOwn(prevState.policyAtArtifact, firstParent);
+      const parentPolicyDigest = getOwn(prevState.policyDigestAtArtifact, firstParent);
       if (!parentPolicy || !parentPolicyDigest) {
         return err({
           code: "CorruptProjection",
@@ -476,7 +563,7 @@ export async function verifyArtifact(
         });
       }
       if (artifact.policy_ref !== undefined) {
-        const refEntry = prevState.artifactByDigest[artifact.policy_ref];
+        const refEntry = getOwn(prevState.artifactByDigest, artifact.policy_ref);
         if (
           !refEntry ||
           (refEntry.artifact.kind !== "inception" &&
@@ -504,7 +591,7 @@ export async function verifyArtifact(
       resolvedPolicyRef = parentPolicyDigest;
       effectivePolicy = parentPolicy;
     } else {
-      const refEntry = prevState.artifactByDigest[artifact.policy_ref];
+      const refEntry = getOwn(prevState.artifactByDigest, artifact.policy_ref);
       if (!refEntry) {
         return err({
           code: "BindingMismatch",
@@ -537,7 +624,7 @@ export async function verifyArtifact(
           actual: String(artifact.signed_at),
         });
       }
-      const pinnedPolicy = prevState.policyAtArtifact[artifact.policy_ref];
+      const pinnedPolicy = getOwn(prevState.policyAtArtifact, artifact.policy_ref);
       if (!pinnedPolicy) {
         return err({
           code: "CorruptProjection",
@@ -588,7 +675,7 @@ export async function verifyArtifact(
     // Kind-specific cryptographic binding, CAS, and blob checks
     switch (artifact.kind) {
       case "policy": {
-        const currentHead = prevState.refs[artifact.ref];
+        const currentHead = getOwn(prevState.refs, artifact.ref);
         if (currentHead !== undefined && currentHead !== firstParent) {
           return err({
             code: "HeadMismatch",
@@ -628,7 +715,7 @@ export async function verifyArtifact(
             actual: artifact.tree_digest,
           });
         }
-        const currentHead = prevState.refs[artifact.ref];
+        const currentHead = getOwn(prevState.refs, artifact.ref);
         if (currentHead !== undefined && currentHead !== firstParent) {
           return err({
             code: "HeadMismatch",
@@ -642,8 +729,10 @@ export async function verifyArtifact(
         const blobCheck = await verifyTreeBlobs(artifact.tree, ports, requireBlobs);
         if (!blobCheck.ok) return blobCheck;
 
-        const parentTree = prevState.trees[artifact.ref] ?? {};
-        changedPathsForCommit = diffTrees(parentTree, artifact.tree).entries.map(
+        const parentTree =
+          getOwn(prevState.trees, artifact.ref) ??
+          resolveTreeAtArtifact(prevState, firstParent);
+        changedPathsForTreeMutation = diffTrees(parentTree, artifact.tree).entries.map(
           (e) => e.path,
         );
         requiredRoles = defaultRolesForKind("commit", effectivePolicy, artifact.ref);
@@ -683,7 +772,7 @@ export async function verifyArtifact(
       }
 
       case "promote": {
-        const stage = prevState.stages[artifact.stage_digest];
+        const stage = getOwn(prevState.stages, artifact.stage_digest);
         if (!stage) {
           return err({
             code: "BindingMismatch",
@@ -714,7 +803,19 @@ export async function verifyArtifact(
             actual: artifact.ref,
           });
         }
-        const currentHead = prevState.refs[artifact.ref];
+        for (const parentDigest of artifact.parents) {
+          const parentEntry = getOwn(prevState.artifactByDigest, parentDigest);
+          if (!parentEntry || !COMMITTED_PARENT_KINDS.has(parentEntry.artifact.kind)) {
+            return err({
+              code: "BindingMismatch",
+              message: `Promote parent "${parentDigest}" must be a committed inception, policy, commit, or promote artifact`,
+              artifactDigest,
+              field: "parents",
+              actual: parentEntry?.artifact.kind ?? parentDigest,
+            });
+          }
+        }
+        const currentHead = getOwn(prevState.refs, artifact.ref);
         if (currentHead !== undefined && currentHead !== firstParent) {
           return err({
             code: "HeadMismatch",
@@ -725,23 +826,82 @@ export async function verifyArtifact(
             actualParent: firstParent,
           });
         }
-        if (artifact.parents.length === 1 && stage.baseCommit !== firstParent) {
-          return err({
-            code: "HeadMismatch",
-            message: `Stage base_commit "${stage.baseCommit}" does not match current ref head "${firstParent}"`,
-            artifactDigest,
-            ref: artifact.ref,
-            expectedHead: firstParent,
-            actualParent: stage.baseCommit,
-          });
-        }
-        if (artifact.tree !== undefined) {
+        if (artifact.parents.length === 1) {
+          if (stage.baseCommit !== firstParent) {
+            return err({
+              code: "HeadMismatch",
+              message: `Stage base_commit "${stage.baseCommit}" does not match current ref head "${firstParent}"`,
+              artifactDigest,
+              ref: artifact.ref,
+              expectedHead: firstParent,
+              actualParent: stage.baseCommit,
+            });
+          }
+          if (artifact.tree !== undefined) {
+            const tdRes = await computeTreeDigest(artifact.tree, ports.crypto);
+            if (!tdRes.ok) return tdRes;
+            if (tdRes.value !== artifact.tree_digest) {
+              return err({
+                code: "BindingMismatch",
+                message: "Promote tree_digest does not match canonical hash of tree",
+                artifactDigest,
+                field: "tree_digest",
+                expected: tdRes.value,
+                actual: artifact.tree_digest,
+              });
+            }
+            if (artifact.tree_digest !== stage.treeDigest) {
+              return err({
+                code: "BindingMismatch",
+                message: "Promote tree_digest does not match promoted stage tree_digest",
+                artifactDigest,
+                field: "tree_digest",
+                expected: stage.treeDigest,
+                actual: artifact.tree_digest,
+              });
+            }
+            const blobCheck = await verifyTreeBlobs(artifact.tree, ports, requireBlobs);
+            if (!blobCheck.ok) return blobCheck;
+          } else {
+            if (artifact.tree_digest !== stage.treeDigest) {
+              return err({
+                code: "BindingMismatch",
+                message: "Promote tree_digest does not match promoted stage tree_digest",
+                artifactDigest,
+                field: "tree_digest",
+                expected: stage.treeDigest,
+                actual: artifact.tree_digest,
+              });
+            }
+            const blobCheck = await verifyTreeBlobs(stage.tree, ports, requireBlobs);
+            if (!blobCheck.ok) return blobCheck;
+          }
+        } else {
+          if (!artifact.parents.includes(stage.baseCommit)) {
+            return err({
+              code: "HeadMismatch",
+              message: `Stage base_commit "${stage.baseCommit}" must match one of the merge promote parents`,
+              artifactDigest,
+              ref: artifact.ref,
+              expectedHead: firstParent,
+              actualParent: stage.baseCommit,
+            });
+          }
+          if (artifact.tree === undefined) {
+            return err({
+              code: "BindingMismatch",
+              message:
+                "Multi-parent merge promote must explicitly supply merged tree matching tree_digest",
+              artifactDigest,
+              field: "tree",
+            });
+          }
           const tdRes = await computeTreeDigest(artifact.tree, ports.crypto);
           if (!tdRes.ok) return tdRes;
           if (tdRes.value !== artifact.tree_digest) {
             return err({
               code: "BindingMismatch",
-              message: "Promote tree_digest does not match canonical hash of tree",
+              message: "Promote tree_digest does not match canonical hash of merged tree",
               artifactDigest,
               field: "tree_digest",
               expected: tdRes.value,
@@ -750,26 +910,42 @@ export async function verifyArtifact(
           }
           const blobCheck = await verifyTreeBlobs(artifact.tree, ports, requireBlobs);
           if (!blobCheck.ok) return blobCheck;
-        } else {
-          const blobCheck = await verifyTreeBlobs(stage.tree, ports, requireBlobs);
-          if (!blobCheck.ok) return blobCheck;
         }
-        if (artifact.parents.length === 1 && artifact.tree_digest !== stage.treeDigest) {
-          return err({
-            code: "BindingMismatch",
-            message: "Promote tree_digest does not match promoted stage tree_digest",
-            artifactDigest,
-            field: "tree_digest",
-            expected: stage.treeDigest,
-            actual: artifact.tree_digest,
-          });
-        }
+
+        const resultingTree = artifact.tree ?? stage.tree;
+        const parentTree =
+          getOwn(prevState.trees, artifact.ref) ??
+          resolveTreeAtArtifact(prevState, firstParent);
+        changedPathsForTreeMutation = diffTrees(parentTree, resultingTree).entries.map(
+          (e) => e.path,
+        );
 
         const quorum = effectivePolicy.promotionQuorum;
         requiredRoles = quorum.roles ?? ["promoter"];
         requiredQuorumK = quorum.k;
         distinctFromAuthor = quorum.distinctFromAuthor === true;
         stageAuthorIds = stage.authorIds;
+        if (distinctFromAuthor) {
+          const stagePolicy = getOwn(prevState.policyAtArtifact, stage.policyRef);
+          for (const authorId of stage.authorIds) {
+            const authorInStagePolicy = getOwn(stagePolicy?.signers, authorId);
+            if (authorInStagePolicy) {
+              const fp = canonicalPublicKeyFingerprint(
+                authorInStagePolicy.algorithm,
+                authorInStagePolicy.public_key,
+              );
+              if (fp.ok) stageAuthorKeyFingerprints.add(fp.value);
+            }
+            const authorInEffectivePolicy = getOwn(effectivePolicy.signers, authorId);
+            if (authorInEffectivePolicy) {
+              const fp = canonicalPublicKeyFingerprint(
+                authorInEffectivePolicy.algorithm,
+                authorInEffectivePolicy.public_key,
+              );
+              if (fp.ok) stageAuthorKeyFingerprints.add(fp.value);
+            }
+          }
+        }
         break;
       }
 
@@ -786,9 +962,10 @@ export async function verifyArtifact(
 
   // 5. Verify signatures (V4 key windows & revocation, Role checks, V5 WebAuthn, Ed25519)
   const verifiedSigners = new Set<string>();
+  const verifiedSignerKeys = new Map<string, string>();
 
   for (const sig of artifact.signatures) {
-    const signer = effectivePolicy.signers[sig.signer_id];
+    const signer = getOwn(effectivePolicy.signers, sig.signer_id);
     if (!signer) {
       return err({
         code: "InsufficientRole",
@@ -855,18 +1032,15 @@ export async function verifyArtifact(
       });
     }
 
-    // Path rules check for direct commits
+    // Path rules check for tree-mutating branch artifacts (commit and promote)
     if (
-      artifact.kind === "commit" &&
+      (artifact.kind === "commit" || artifact.kind === "promote") &&
       effectivePolicy.pathRules !== undefined &&
-      changedPathsForCommit.length > 0
+      changedPathsForTreeMutation.length > 0
     ) {
-      for (const changedPath of changedPathsForCommit) {
+      for (const changedPath of changedPathsForTreeMutation) {
         for (const rule of effectivePolicy.pathRules) {
-          if (
-            changedPath === rule.prefix ||
-            changedPath.startsWith(rule.prefix)
-          ) {
+          if (matchesPathRulePrefix(changedPath, rule.prefix)) {
             if (!hasAnyRole(signer.roles, rule.allowedRoles)) {
               return err({
                 code: "InsufficientRole",
@@ -875,7 +1049,7 @@ export async function verifyArtifact(
                 signerId: sig.signer_id,
                 signerRoles: signer.roles,
                 requiredRoles: rule.allowedRoles,
-                kind: "commit",
+                kind: artifact.kind,
                 ref: artifact.ref,
               });
             }
@@ -950,29 +1124,41 @@ export async function verifyArtifact(
       }
     }
 
-    verifiedSigners.add(sig.signer_id);
-  }
-
-  // 6. V6 — Quorum distinctness & distinctFromAuthor enforcement
-  const eligibleSigners = new Set<string>(verifiedSigners);
-  let excludedAuthor = false;
-  if (distinctFromAuthor && stageAuthorIds.length > 0) {
-    for (const authorId of stageAuthorIds) {
-      if (eligibleSigners.delete(authorId)) {
-        excludedAuthor = true;
-      }
+    const signerKeyFp = canonicalPublicKeyFingerprint(
+      signer.algorithm,
+      signer.public_key,
+    );
+    if (!signerKeyFp.ok) {
+      return signerKeyFp;
     }
+    verifiedSigners.add(sig.signer_id);
+    verifiedSignerKeys.set(sig.signer_id, signerKeyFp.value);
   }
 
-  if (eligibleSigners.size < requiredQuorumK) {
+  // 6. V6 — Quorum distinctness (by both signer_id and canonical key fingerprint) & distinctFromAuthor enforcement
+  const stageAuthorIdSet = new Set<string>(stageAuthorIds);
+  const eligibleKeyFingerprints = new Set<string>();
+  let excludedAuthor = false;
+  for (const [signerId, keyFp] of verifiedSignerKeys.entries()) {
+    if (
+      distinctFromAuthor &&
+      (stageAuthorIdSet.has(signerId) || stageAuthorKeyFingerprints.has(keyFp))
+    ) {
+      excludedAuthor = true;
+      continue;
+    }
+    eligibleKeyFingerprints.add(keyFp);
+  }
+
+  if (eligibleKeyFingerprints.size < requiredQuorumK) {
     return err({
       code: "QuorumNotMet",
       message: excludedAuthor
-        ? `Promotion quorum requires ${requiredQuorumK} distinct signer(s) excluding stage author; got ${eligibleSigners.size}`
-        : `Quorum requires ${requiredQuorumK} distinct authorized signer(s); got ${eligibleSigners.size}`,
+        ? `Promotion quorum requires ${requiredQuorumK} distinct signer(s) excluding stage author; got ${eligibleKeyFingerprints.size}`
+        : `Quorum requires ${requiredQuorumK} distinct authorized signer(s); got ${eligibleKeyFingerprints.size}`,
       artifactDigest,
       required: requiredQuorumK,
-      achieved: eligibleSigners.size,
+      achieved: eligibleKeyFingerprints.size,
       reason: excludedAuthor
         ? "distinctFromAuthor"
         : artifact.signatures.length >= requiredQuorumK

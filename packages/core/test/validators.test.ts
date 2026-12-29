@@ -14,7 +14,7 @@ import {
 
 const DUMMY_SHA = "a".repeat(64);
 const DUMMY_REPO = `bedstone:${DUMMY_SHA}`;
-const DUMMY_ED_PUB = "A".repeat(43); // 32 zero bytes in base64url
+const DUMMY_ED_PUB = "B".repeat(42) + "A"; // distinct valid 32-byte raw key in base64url
 const DUMMY_EC_JWK = {
   kty: "EC",
   crv: "P-256",

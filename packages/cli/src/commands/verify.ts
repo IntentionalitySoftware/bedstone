@@ -24,6 +24,7 @@ export async function runVerifyCommand(
   const parsed = parseCommandArgs(args, {
     "expected-id": { type: "string" },
     "enforce-clock": { type: "boolean" },
+    "require-active-policy-head": { type: "boolean" },
   });
   if (!parsed.ok) return parsed;
 
@@ -44,12 +45,15 @@ export async function runVerifyCommand(
       ? values["expected-id"]
       : undefined;
   const enforceClockWindow = values["enforce-clock"] === true;
+  const requireActivePolicyHead =
+    values["require-active-policy-head"] === true;
 
   const loadedRes = await loadAndVerifyTarget(target, globals.dir, io, {
     expectedBedstoneId,
     verifyOptions: {
-      mode: enforceClockWindow ? "live" : "offline",
+      mode: "offline",
       enforceClockWindow,
+      requireActivePolicyHead,
       ...(enforceClockWindow ? { ports: { clock: createFixedClock(io.now()) } } : {}),
     },
   });

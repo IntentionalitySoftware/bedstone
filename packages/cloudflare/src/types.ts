@@ -36,7 +36,17 @@ export interface CapabilityTokenVerifierConfig {
   readonly hmacSecret?: string | Uint8Array;
   /** Base64url-encoded 32-byte raw or SPKI DER Ed25519 public key (or CryptoKey) for ed25519 capability tokens. */
   readonly ed25519PublicKey?: string | CryptoKey;
-  /** Optional key lookup by keyId for multi-key Ed25519 or HMAC verification. */
+  /** Optional explicit allowlist of accepted token algorithms (prevents cross-algorithm confusion). */
+  readonly allowedAlgorithms?: readonly CapabilityTokenAlgorithm[];
+  /** Algorithm-specific key lookup for HMAC-SHA256 tokens (preferred over generic resolveKey). */
+  readonly resolveHmacKey?: (
+    keyId: string,
+  ) => Promise<string | Uint8Array | CryptoKey | null> | string | Uint8Array | CryptoKey | null;
+  /** Algorithm-specific key lookup for Ed25519 tokens (preferred over generic resolveKey). */
+  readonly resolveEd25519Key?: (
+    keyId: string,
+  ) => Promise<string | Uint8Array | CryptoKey | null> | string | Uint8Array | CryptoKey | null;
+  /** Optional key lookup by keyId for multi-key Ed25519 or HMAC verification. Implementations MUST branch strictly on algorithm. */
   readonly resolveKey?: (
     keyId: string,
     algorithm: CapabilityTokenAlgorithm,

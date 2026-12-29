@@ -136,6 +136,7 @@ export {
 } from "./crypto.js";
 
 export {
+  canonicalPublicKeyFingerprint,
   isValidOriginForRpId,
   isValidRpId,
   isValidSha256Hex,

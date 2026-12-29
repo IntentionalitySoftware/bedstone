@@ -140,6 +140,7 @@ export async function* encodeBundleStream(
   yield ok(headerJcs.value + "\n");
 
   const validatedArtifacts: SignedArtifact[] = [];
+  const seenArtifactDigests = new Set<string>();
   for (let i = 0; i < input.artifacts.length; i++) {
     const valRes = validateSignedArtifact(input.artifacts[i]);
     if (!valRes.ok) {
@@ -159,6 +160,16 @@ export async function* encodeBundleStream(
       yield digestRes;
       return;
     }
+    if (seenArtifactDigests.has(digestRes.value)) {
+      yield err({
+        code: "BindingMismatch",
+        message: `Duplicate artifact digest "${digestRes.value}" cannot be encoded into bundle`,
+        artifactDigest: digestRes.value,
+        field: "digest",
+      });
+      return;
+    }
+    seenArtifactDigests.add(digestRes.value);
     const record: BundleArtifactRecord = {
       type: "artifact",
       digest: digestRes.value,
@@ -341,6 +352,7 @@ export async function decodeBundle(
   let header: BundleHeaderRecord | null = null;
   const artifacts: SignedArtifact[] = [];
   const records: DecodedArtifactRecord[] = [];
+  const seenArtifactDigests = new Set<string>();
   const blobMap = new Map<string, Uint8Array>();
 
   let lineNo = 0;
@@ -444,6 +456,15 @@ export async function decodeBundle(
           });
         }
       }
+      if (seenArtifactDigests.has(computedDigestRes.value)) {
+        return err({
+          code: "BindingMismatch",
+          message: `Duplicate artifact digest "${computedDigestRes.value}" at bundle line ${lineNo}`,
+          artifactDigest: computedDigestRes.value,
+          field: "digest",
+        });
+      }
+      seenArtifactDigests.add(computedDigestRes.value);
       const rawManifestJcs = canonicalizeJcs(valRes.value);
       if (!rawManifestJcs.ok) {
         return rawManifestJcs;

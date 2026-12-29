@@ -1,5 +1,6 @@
 import {
   canonicalizeJcs,
+  compareUtf16CodeUnits,
   err,
   ok,
   verifyProjectionIntegrity,
@@ -33,6 +34,15 @@ import type {
 
 const FTS_MAX_TEXT_DECODE_BYTES = 262_144;
 const FTS_MAX_BODY_CHARS = 65_536;
+
+function setOwn<T>(record: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(record, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
 
 export interface FtsRow {
   readonly entity_kind: SearchEntityKind;
@@ -911,22 +921,22 @@ export function readDerivedProjectionSync(
   for (const r of sql
     .exec<{ ref: string; head_digest: string }>("SELECT ref, head_digest FROM refs")
     .toArray()) {
-    refs[r.ref] = r.head_digest;
-    trees[r.ref] = {};
+    setOwn(refs, r.ref, r.head_digest);
+    setOwn(trees, r.ref, {});
   }
   for (const f of sql
     .exec<{ ref: string; path: string; sha256: string; size: number; mode: string }>(
       "SELECT ref, path, sha256, size, mode FROM files",
     )
     .toArray()) {
-    if (!trees[f.ref]) {
-      trees[f.ref] = {};
+    if (!Object.hasOwn(trees, f.ref)) {
+      setOwn(trees, f.ref, {});
     }
-    trees[f.ref]![f.path] = {
+    setOwn(trees[f.ref]!, f.path, {
       sha256: f.sha256,
       size: f.size,
       mode: f.mode,
-    };
+    });
   }
   projection["refs"] = refs;
   projection["trees"] = trees;
@@ -988,7 +998,7 @@ export function readDerivedProjectionSync(
         updated_at: number;
       }>("SELECT * FROM tickets")
       .toArray()) {
-      tickets[t.ticket_id] = {
+      setOwn(tickets, t.ticket_id, {
         ticketId: t.ticket_id,
         title: t.title,
         status: t.status as TicketStatus,
@@ -998,7 +1008,7 @@ export function readDerivedProjectionSync(
         deltas: JSON.parse(t.deltas_json) as string[],
         createdAt: t.created_at,
         updatedAt: t.updated_at,
-      };
+      });
     }
     projection["tickets"] = tickets;
   } catch {
@@ -1171,15 +1181,19 @@ export function detectProjectionDivergenceSync(
       "SELECT entity_kind, entity_id, ref, title, body FROM search_fts ORDER BY entity_kind, ref, entity_id, title, body",
     )
     .toArray();
+  const ftsSortKey = (row: {
+    entity_kind: string;
+    ref: string;
+    entity_id: string;
+    title: string;
+    body: string;
+  }): string =>
+    `${row.entity_kind}\u0000${row.ref}\u0000${row.entity_id}\u0000${row.title}\u0000${row.body}`;
   const sortedExpectedFts = [...expectedFts].sort((a, b) =>
-    `${a.entity_kind} ${a.ref} ${a.entity_id} ${a.title} ${a.body}`.localeCompare(
-      `${b.entity_kind} ${b.ref} ${b.entity_id} ${b.title} ${b.body}`,
-    ),
+    compareUtf16CodeUnits(ftsSortKey(a), ftsSortKey(b)),
   );
   const sortedActualFts = [...actualFtsRows].sort((a, b) =>
-    `${a.entity_kind} ${a.ref} ${a.entity_id} ${a.title} ${a.body}`.localeCompare(
-      `${b.entity_kind} ${b.ref} ${b.entity_id} ${b.title} ${b.body}`,
-    ),
+    compareUtf16CodeUnits(ftsSortKey(a), ftsSortKey(b)),
   );
   const expJcs = canonicalizeJcs(sortedExpectedFts);
   const actJcs = canonicalizeJcs(sortedActualFts);

@@ -552,4 +552,150 @@ describe("@bedstone/cli adversarial & tamper tests", () => {
     expect(lateStage.exitCode).toBe(1);
     expect(JSON.parse(lateStage.stdout).error.code).toBe("KeyExpired");
   });
+
+  it("L-9: bedstone verify --enforce-clock checks key windows without turning on live requireActivePolicyHead for historical bundles", async () => {
+    const root = await makeTempDir("bedstone-cli-l9-");
+    const repoDir = join(root, "repo");
+    const BASE_TIME = 1_767_500_000_000;
+    let currentTime = BASE_TIME;
+    const baseIo = createOfflineIo(root, BASE_TIME).io;
+    const io: Partial<CliIo> = {
+      ...baseIo,
+      now: () => currentTime,
+    };
+
+    const initRes = await runCli(
+      [
+        "init",
+        "--dir",
+        repoDir,
+        "--rp-id",
+        "bedstone.dev",
+        "--allowed-origin",
+        "https://bedstone.dev",
+        "--key-id",
+        "founder",
+        "--json",
+      ],
+      io,
+    );
+    expect(initRes.exitCode).toBe(0);
+    const inceptionDigest: string = JSON.parse(initRes.stdout).inceptionDigest;
+
+    // Advance active policy head to P1 by admitting an ephemeral key expiring at BASE_TIME + 60_000
+    currentTime = BASE_TIME + 1_000;
+    const notAfter = BASE_TIME + 60_000;
+    expect(
+      (
+        await runCli(
+          [
+            "policy",
+            "admit",
+            "--dir",
+            repoDir,
+            "--key-id",
+            "temp-note-writer",
+            "--roles",
+            "contributor",
+            "--not-before",
+            String(BASE_TIME),
+            "--not-after",
+            String(notAfter),
+            "--generate",
+            "--key",
+            "founder",
+            "--json",
+          ],
+          io,
+        )
+      ).exitCode,
+    ).toBe(0);
+
+    // Append a valid historical note explicitly pinned to older inception policy (P0) after P1 became active
+    currentTime = BASE_TIME + 2_000;
+    expect(
+      (
+        await runCli(
+          [
+            "notes",
+            "add",
+            "--dir",
+            repoDir,
+            "--body",
+            "historical note pinned to inception policy",
+            "--policy-ref",
+            inceptionDigest,
+            "--key",
+            "founder",
+            "--json",
+          ],
+          io,
+        )
+      ).exitCode,
+    ).toBe(0);
+
+    // Append a second note signed by temp-note-writer under P1
+    currentTime = BASE_TIME + 3_000;
+    expect(
+      (
+        await runCli(
+          [
+            "notes",
+            "add",
+            "--dir",
+            repoDir,
+            "--body",
+            "note under policy P1",
+            "--key",
+            "temp-note-writer",
+            "--json",
+          ],
+          io,
+        )
+      ).exitCode,
+    ).toBe(0);
+
+    const bundlePath = join(root, "hist.ndjson");
+    expect(
+      (
+        await runCli(
+          ["export", "--dir", repoDir, "--out", bundlePath, "--json"],
+          io,
+        )
+      ).exitCode,
+    ).toBe(0);
+
+    // Within temp-note-writer's validity window, --enforce-clock MUST SUCCEED even though note 1 is pinned to P0!
+    currentTime = BASE_TIME + 10_000;
+    const verClockOk = await runCli(
+      ["verify", bundlePath, "--enforce-clock", "--json"],
+      io,
+    );
+    expect(verClockOk.exitCode).toBe(0);
+    expect(JSON.parse(verClockOk.stdout).verified).toBe(true);
+
+    // Past temp-note-writer's notAfter, --enforce-clock MUST REJECT with KeyExpired
+    currentTime = notAfter + 10_000;
+    const verClockExpired = await runCli(
+      ["verify", bundlePath, "--enforce-clock", "--json"],
+      io,
+    );
+    expect(verClockExpired.exitCode).toBe(1);
+    expect(JSON.parse(verClockExpired.stdout).error.code).toBe("KeyExpired");
+
+    // Opt-in --require-active-policy-head rejects historical P0 note with BindingMismatch
+    currentTime = BASE_TIME + 10_000;
+    const verStrictHead = await runCli(
+      [
+        "verify",
+        bundlePath,
+        "--enforce-clock",
+        "--require-active-policy-head",
+        "--json",
+      ],
+      io,
+    );
+    expect(verStrictHead.exitCode).toBe(1);
+    expect(JSON.parse(verStrictHead.stdout).error.code).toBe("BindingMismatch");
+  });
 });

@@ -1,4 +1,4 @@
-import { base64UrlToBytes, canonicalizeJcs } from "./jcs.js";
+import { base64UrlToBytes, bytesToHex, canonicalizeJcs } from "./jcs.js";
 import { err, ok, type BedstoneError, type Result } from "./result.js";
 import {
   ALERT_SEVERITIES,
@@ -41,6 +41,36 @@ const ALG_SET = new Set<string>(KEY_ALGORITHMS);
 const TICKET_STATUS_SET = new Set<string>(TICKET_STATUSES);
 const ALERT_SEVERITY_SET = new Set<string>(ALERT_SEVERITIES);
 const APPROVAL_DECISION_SET = new Set<string>(APPROVAL_DECISIONS);
+const RESERVED_PROTO_KEYS = new Set<string>([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+const ED25519_SPKI_PREFIX = new Uint8Array([
+  0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+]);
+const P256_SPKI_PREFIX = new Uint8Array([
+  0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+  0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+]);
+
+function hasBytePrefix(bytes: Uint8Array, prefix: Uint8Array): boolean {
+  if (bytes.byteLength < prefix.byteLength) return false;
+  for (let i = 0; i < prefix.byteLength; i++) {
+    if (bytes[i] !== prefix[i]) return false;
+  }
+  return true;
+}
+
+function setOwn<T>(target: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
 
 function invalid(message: string, path: string): Result<never, BedstoneError> {
   return err({ code: "InvalidManifest", message, path });
@@ -210,7 +240,8 @@ function requireRefName(
     !REF_NAME_RE.test(val) ||
     val.includes("..") ||
     val.includes("//") ||
-    val.endsWith("/")
+    val.endsWith("/") ||
+    RESERVED_PROTO_KEYS.has(val)
   ) {
     return invalid("Invalid ref name", path);
   }
@@ -268,7 +299,7 @@ function isValidTreePath(filePath: string): boolean {
   }
   const segments = filePath.split("/");
   for (const seg of segments) {
-    if (seg.length === 0 || seg === "." || seg === "..") {
+    if (seg.length === 0 || seg === "." || seg === ".." || seg === "__proto__") {
       return false;
     }
   }
@@ -303,11 +334,11 @@ export function validateFileTree(
     if (typeof entryVal["mode"] !== "string" || !FILE_MODE_RE.test(entryVal["mode"])) {
       return invalid("File mode must be a 6-digit octal string (e.g. 100644)", `${entryPath}.mode`);
     }
-    out[filePath] = {
+    setOwn(out, filePath, {
       sha256: shaRes.value,
       size: sizeRes.value,
       mode: entryVal["mode"],
-    };
+    });
   }
   return ok(out);
 }
@@ -406,6 +437,93 @@ export function validateSignerPublicKey(
   }
 
   return invalid("public_key must be a base64url string or JWK object", path);
+}
+
+/**
+ * Computes a deterministic canonical fingerprint of a signer's raw public key material,
+ * unifying raw base64url, JWK, and ASN.1 SPKI DER encodings of the same underlying key.
+ */
+export function canonicalPublicKeyFingerprint(
+  algorithm: KeyAlgorithm,
+  publicKey: SignerPublicKey,
+  path = "public_key",
+): Result<string, BedstoneError> {
+  if (algorithm === "ed25519") {
+    if (typeof publicKey === "string") {
+      const bytesRes = base64UrlToBytes(publicKey);
+      if (!bytesRes.ok) {
+        return invalid("Invalid base64url Ed25519 public_key", path);
+      }
+      const bytes = bytesRes.value;
+      if (bytes.byteLength === 32) {
+        return ok(`ed25519:${bytesToHex(bytes)}`);
+      }
+      if (bytes.byteLength === 44) {
+        if (hasBytePrefix(bytes, ED25519_SPKI_PREFIX)) {
+          return ok(`ed25519:${bytesToHex(bytes.subarray(12, 44))}`);
+        }
+        return ok(`ed25519:spki:${bytesToHex(bytes)}`);
+      }
+      return invalid("Invalid Ed25519 public_key byte length", path);
+    }
+    const xRes = base64UrlToBytes(publicKey.x);
+    if (!xRes.ok || xRes.value.byteLength !== 32) {
+      return invalid("Invalid Ed25519 JWK x coordinate", `${path}.x`);
+    }
+    return ok(`ed25519:${bytesToHex(xRes.value)}`);
+  }
+
+  if (typeof publicKey === "string") {
+    const bytesRes = base64UrlToBytes(publicKey);
+    if (!bytesRes.ok) {
+      return invalid("Invalid base64url ECDSA P-256 public_key", path);
+    }
+    const bytes = bytesRes.value;
+    if (bytes.byteLength === 65 && bytes[0] === 0x04) {
+      return ok(`webauthn-es256:${bytesToHex(bytes)}`);
+    }
+    if (
+      bytes.byteLength === 91 &&
+      hasBytePrefix(bytes, P256_SPKI_PREFIX) &&
+      bytes[26] === 0x04
+    ) {
+      return ok(`webauthn-es256:${bytesToHex(bytes.subarray(26, 91))}`);
+    }
+    if (
+      bytes.byteLength >= 80 &&
+      bytes.byteLength <= 120 &&
+      bytes[0] === 0x30
+    ) {
+      const bitStringOffset = bytes.byteLength - 68;
+      if (
+        bitStringOffset > 0 &&
+        bytes[bitStringOffset] === 0x03 &&
+        bytes[bitStringOffset + 1] === 0x42 &&
+        bytes[bitStringOffset + 2] === 0x00 &&
+        bytes[bitStringOffset + 3] === 0x04
+      ) {
+        return ok(
+          `webauthn-es256:${bytesToHex(bytes.subarray(bitStringOffset + 3))}`,
+        );
+      }
+      return ok(`webauthn-es256:spki:${bytesToHex(bytes)}`);
+    }
+    return invalid("Invalid ECDSA P-256 public_key format", path);
+  }
+
+  const xRes = base64UrlToBytes(publicKey.x);
+  if (!xRes.ok || xRes.value.byteLength !== 32) {
+    return invalid("Invalid ECDSA P-256 JWK x coordinate", `${path}.x`);
+  }
+  const yRes = base64UrlToBytes((publicKey as EcdsaP256PublicKeyJwk).y);
+  if (!yRes.ok || yRes.value.byteLength !== 32) {
+    return invalid("Invalid ECDSA P-256 JWK y coordinate", `${path}.y`);
+  }
+  const raw65 = new Uint8Array(65);
+  raw65[0] = 0x04;
+  raw65.set(xRes.value, 1);
+  raw65.set(yRes.value, 33);
+  return ok(`webauthn-es256:${bytesToHex(raw65)}`);
 }
 
 const SIGNER_KEYS = new Set([
@@ -594,13 +712,30 @@ export function validatePolicy(
     return invalid("policy.signers must contain at least one signer", `${path}.signers`);
   }
   const signers: Record<string, SignerEntry> = {};
+  const activeKeyFingerprints = new Map<string, string>();
   for (const [id, entry] of signerEntries) {
-    if (id.length === 0) {
-      return invalid("Signer ID cannot be empty", `${path}.signers`);
+    if (id.length === 0 || RESERVED_PROTO_KEYS.has(id)) {
+      return invalid(`Invalid signer ID "${id}"`, `${path}.signers`);
     }
     const sRes = validateSignerEntry(id, entry, `${path}.signers["${id}"]`);
     if (!sRes.ok) return sRes;
-    signers[id] = sRes.value;
+    const fpRes = canonicalPublicKeyFingerprint(
+      sRes.value.algorithm,
+      sRes.value.public_key,
+      `${path}.signers["${id}"].public_key`,
+    );
+    if (!fpRes.ok) return fpRes;
+    if (sRes.value.revoked !== true) {
+      const existingSignerId = activeKeyFingerprints.get(fpRes.value);
+      if (existingSignerId !== undefined) {
+        return invalid(
+          `Duplicate active public key registered under distinct signer IDs "${existingSignerId}" and "${id}"`,
+          `${path}.signers["${id}"].public_key`,
+        );
+      }
+      activeKeyFingerprints.set(fpRes.value, id);
+    }
+    setOwn(signers, id, sRes.value);
   }
 
   const promoQuorumRes = validateQuorumRule(
@@ -641,7 +776,7 @@ export function validatePolicy(
       if (!refCheck.ok) return refCheck;
       const rolesRes = requireRoleArray(rolesVal, `${path}.commitRolesByRef["${ref}"]`, true);
       if (!rolesRes.ok) return rolesRes;
-      map[ref] = rolesRes.value;
+      setOwn(map, ref, rolesRes.value);
     }
     commitRolesByRef = map;
   }
@@ -785,10 +920,10 @@ function validateStringRecord(
   }
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(val)) {
-    if (k.length === 0 || typeof v !== "string") {
-      return invalid("Entries must have non-empty string keys and string values", `${path}["${k}"]`);
+    if (k.length === 0 || RESERVED_PROTO_KEYS.has(k) || typeof v !== "string") {
+      return invalid("Entries must have valid non-empty string keys and string values", `${path}["${k}"]`);
     }
-    out[k] = v;
+    setOwn(out, k, v);
   }
   return ok(out);
 }
@@ -802,8 +937,8 @@ function validateTicketFields(
   }
   const out: Record<string, TicketFieldValue> = {};
   for (const [k, v] of Object.entries(val)) {
-    if (k.length === 0) {
-      return invalid("Field key cannot be empty", path);
+    if (k.length === 0 || RESERVED_PROTO_KEYS.has(k)) {
+      return invalid(`Invalid field key "${k}"`, path);
     }
     if (
       v !== null &&
@@ -816,7 +951,7 @@ function validateTicketFields(
         `${path}["${k}"]`,
       );
     }
-    out[k] = v;
+    setOwn(out, k, v);
   }
   return ok(out);
 }
@@ -1269,6 +1404,9 @@ function validateManifestBody(
       if (!parentsRes.ok) return parentsRes;
       const ticketIdRes = requireNonEmptyString(val["ticket_id"], "$.ticket_id");
       if (!ticketIdRes.ok) return ticketIdRes;
+      if (RESERVED_PROTO_KEYS.has(ticketIdRes.value)) {
+        return invalid(`Invalid ticket_id "${ticketIdRes.value}"`, "$.ticket_id");
+      }
 
       let title: string | undefined;
       if (val["title"] !== undefined) {

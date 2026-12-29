@@ -386,11 +386,16 @@ export async function digestManifest(
     });
   }
   let target: Record<string, unknown> = manifest;
-  if ("signatures" in manifest) {
+  if (Object.hasOwn(manifest, "signatures")) {
     const copy: Record<string, unknown> = {};
     for (const [key, val] of Object.entries(manifest)) {
       if (key !== "signatures") {
-        copy[key] = val;
+        Object.defineProperty(copy, key, {
+          value: val,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
       }
     }
     target = copy;
