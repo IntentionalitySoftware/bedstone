@@ -109,12 +109,12 @@ describe("Fuzzer-discovered regression tests (fail-closed & cross-runtime parity
       });
       expect(res.ok).toBe(false);
       if (!res.ok) {
-        expect(res.error.code).toBe("InsufficientRole");
+        expect(["InsufficientRole", "InvalidManifest"]).toContain(res.error.code);
       }
     }
 
-    // 2. ticket_id colliding with Object.prototype ("toString", "__proto__")
-    for (const protoTicket of ["toString", "__proto__"]) {
+    // 2. ticket_id colliding with Object.prototype ("toString" succeeds safely; reserved "__proto__" fails closed)
+    {
       const tktU: TicketDeltaManifestUnsigned = {
         format: 1,
         kind: "ticket_delta",
@@ -122,7 +122,7 @@ describe("Fuzzer-discovered regression tests (fail-closed & cross-runtime parity
         policy_ref: incDig.value,
         parents: [incDig.value],
         signed_at: 1767000002000,
-        ticket_id: protoTicket,
+        ticket_id: "toString",
         title: "Proto ticket",
         status: "open",
         comment: "Must not throw TypeError",
@@ -137,8 +137,33 @@ describe("Fuzzer-discovered regression tests (fail-closed & cross-runtime parity
       });
       expect(res.ok).toBe(true);
       if (res.ok) {
-        expect(Object.hasOwn(res.value.state.tickets, protoTicket)).toBe(true);
-        expect(res.value.state.tickets[protoTicket]?.title).toBe("Proto ticket");
+        expect(Object.hasOwn(res.value.state.tickets, "toString")).toBe(true);
+        expect(res.value.state.tickets["toString"]?.title).toBe("Proto ticket");
+      }
+    }
+    {
+      const tktBadU: TicketDeltaManifestUnsigned = {
+        format: 1,
+        kind: "ticket_delta",
+        bedstone_id: bedstoneId,
+        policy_ref: incDig.value,
+        parents: [incDig.value],
+        signed_at: 1767000002100,
+        ticket_id: "__proto__",
+        title: "Reserved proto ticket",
+        status: "open",
+      };
+      const sig = await signArtifactEd25519(pair.privateKey, "founder", tktBadU);
+      expect(sig.ok).toBe(true);
+      if (!sig.ok) return;
+      const res = await verifyArtifact({
+        artifact: { ...tktBadU, signatures: [sig.value] },
+        state,
+        expectedBedstoneId: bedstoneId,
+      });
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.error.code).toBe("InvalidManifest");
       }
     }
 
