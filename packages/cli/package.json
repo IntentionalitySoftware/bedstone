@@ -1,0 +1,33 @@
+{
+  "name": "@bedstone/cli",
+  "version": "0.0.1",
+  "description": "Offline-first Unix CLI for Bedstone cryptographic artifact repositories with --json output, local Ed25519 signing, and zero-network bundle verification.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "bin": {
+    "bedstone": "./dist/bin.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dependencies": {
+    "@bedstone/core": "workspace:*"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node -e \"import('node:fs').then(fs => fs.chmodSync('dist/bin.js', 0o755))\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  }
+}

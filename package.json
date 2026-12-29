@@ -8,9 +8,10 @@
   },
   "scripts": {
     "build": "pnpm -r build",
-    "typecheck": "pnpm -r typecheck",
+    "typecheck": "pnpm --filter @bedstone/core build && pnpm -r typecheck",
     "test": "vitest run",
-    "test:bun": "bun test packages/core/test/parity.bun.test.ts && node packages/core/scripts/cross-runtime-parity.mjs"
+    "test:cli": "vitest run packages/cli/test",
+    "test:bun": "bun test packages/core/test/parity.bun.test.ts && node packages/core/scripts/cross-runtime-parity.mjs && node packages/cli/scripts/cli-parity.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

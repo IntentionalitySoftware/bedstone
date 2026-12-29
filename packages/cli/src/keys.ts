@@ -1,0 +1,258 @@
+import { chmod, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import {
+  base64UrlToBytes,
+  bytesToBase64Url,
+  err,
+  generateEd25519KeyPair,
+  ok,
+  validateSignature,
+  type ArtifactSignature,
+  type BedstoneError,
+  type Result,
+} from "@bedstone/core";
+
+export interface LocalEd25519KeyFile {
+  readonly format: 1;
+  readonly id: string;
+  readonly algorithm: "ed25519";
+  readonly public_key: string;
+  readonly private_key_pkcs8: string;
+}
+
+export interface LoadedEd25519Key {
+  readonly id: string;
+  readonly publicKeyBase64Url: string;
+  readonly publicKey: CryptoKey;
+  readonly privateKey: CryptoKey;
+  readonly path?: string;
+}
+
+const KEY_ID_SAFE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:@-]{0,127}$/;
+
+export function isValidKeyId(keyId: string): boolean {
+  return KEY_ID_SAFE_RE.test(keyId) && !keyId.includes("..");
+}
+
+export function sanitizeKeyFileName(keyId: string): string {
+  return keyId.replace(/[^a-zA-Z0-9._-]/g, "_") + ".json";
+}
+
+export async function createLocalEd25519Key(
+  keyId: string,
+): Promise<Result<{ key: LoadedEd25519Key; file: LocalEd25519KeyFile }, BedstoneError>> {
+  if (!isValidKeyId(keyId)) {
+    return err({
+      code: "InvalidManifest",
+      message: `Invalid key ID "${keyId}" (must start with alphanumeric and contain only [a-zA-Z0-9._:@-])`,
+    });
+  }
+  const pair = await generateEd25519KeyPair();
+  const pkcs8 = new Uint8Array(
+    await globalThis.crypto.subtle.exportKey("pkcs8", pair.privateKey),
+  );
+  const file: LocalEd25519KeyFile = {
+    format: 1,
+    id: keyId,
+    algorithm: "ed25519",
+    public_key: pair.publicKeyBase64Url,
+    private_key_pkcs8: bytesToBase64Url(pkcs8),
+  };
+  return ok({
+    key: {
+      id: keyId,
+      publicKeyBase64Url: pair.publicKeyBase64Url,
+      publicKey: pair.publicKey,
+      privateKey: pair.privateKey,
+    },
+    file,
+  });
+}
+
+export async function saveLocalEd25519Key(
+  keyPath: string,
+  file: LocalEd25519KeyFile,
+  options?: { readonly force?: boolean },
+): Promise<Result<string, BedstoneError>> {
+  const abs = resolve(keyPath);
+  if (!options?.force) {
+    try {
+      await stat(abs);
+      return err({
+        code: "InvalidManifest",
+        message: `Key file already exists at "${abs}" (pass --force to overwrite)`,
+      });
+    } catch {
+      // does not exist
+    }
+  }
+  await mkdir(dirname(abs), { recursive: true, mode: 0o700 });
+  await writeFile(abs, JSON.stringify(file, null, 2) + "\n", {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  try {
+    await chmod(abs, 0o600);
+  } catch {
+    // best-effort on platforms without POSIX chmod
+  }
+  return ok(abs);
+}
+
+async function parseKeyFileBytes(
+  raw: string,
+  filePath: string,
+): Promise<Result<LoadedEd25519Key, BedstoneError>> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return err({
+      code: "InvalidManifest",
+      message: `Invalid JSON in key file "${filePath}"`,
+    });
+  }
+  if (
+    parsed === null ||
+    typeof parsed !== "object" ||
+    Array.isArray(parsed)
+  ) {
+    return err({
+      code: "InvalidManifest",
+      message: `Key file "${filePath}" must contain a JSON object`,
+    });
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (
+    obj["format"] !== 1 ||
+    obj["algorithm"] !== "ed25519" ||
+    typeof obj["id"] !== "string" ||
+    obj["id"].length === 0 ||
+    typeof obj["public_key"] !== "string" ||
+    typeof obj["private_key_pkcs8"] !== "string"
+  ) {
+    return err({
+      code: "InvalidManifest",
+      message: `Invalid Ed25519 key file schema in "${filePath}"`,
+    });
+  }
+  const pubBytesRes = base64UrlToBytes(obj["public_key"]);
+  if (!pubBytesRes.ok) {
+    return pubBytesRes;
+  }
+  const privBytesRes = base64UrlToBytes(obj["private_key_pkcs8"]);
+  if (!privBytesRes.ok) {
+    return privBytesRes;
+  }
+  try {
+    const publicKey = await globalThis.crypto.subtle.importKey(
+      "raw",
+      pubBytesRes.value.buffer.slice(
+        pubBytesRes.value.byteOffset,
+        pubBytesRes.value.byteOffset + pubBytesRes.value.byteLength,
+      ) as ArrayBuffer,
+      "Ed25519",
+      true,
+      ["verify"],
+    );
+    const privateKey = await globalThis.crypto.subtle.importKey(
+      "pkcs8",
+      privBytesRes.value.buffer.slice(
+        privBytesRes.value.byteOffset,
+        privBytesRes.value.byteOffset + privBytesRes.value.byteLength,
+      ) as ArrayBuffer,
+      "Ed25519",
+      true,
+      ["sign"],
+    );
+    return ok({
+      id: obj["id"],
+      publicKeyBase64Url: obj["public_key"],
+      publicKey,
+      privateKey,
+      path: filePath,
+    });
+  } catch {
+    return err({
+      code: "InvalidManifest",
+      message: `Failed to import Ed25519 key material from "${filePath}"`,
+    });
+  }
+}
+
+export async function loadLocalEd25519Key(
+  spec: string,
+  keysDir: string | null,
+  cwd: string,
+): Promise<Result<LoadedEd25519Key, BedstoneError>> {
+  const candidates: string[] = [];
+  if (isAbsolute(spec)) {
+    candidates.push(spec);
+  } else {
+    if (spec.includes("/") || spec.endsWith(".json")) {
+      candidates.push(resolve(cwd, spec));
+    }
+    if (keysDir !== null) {
+      candidates.push(join(keysDir, sanitizeKeyFileName(spec)));
+      if (!spec.endsWith(".json")) {
+        candidates.push(join(keysDir, `${spec}.json`));
+      } else {
+        candidates.push(join(keysDir, spec));
+      }
+    }
+    if (!spec.includes("/") && !spec.endsWith(".json")) {
+      candidates.push(resolve(cwd, `${spec}.json`));
+    }
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const raw = await readFile(candidate, "utf8");
+      return await parseKeyFileBytes(raw, candidate);
+    } catch {
+      // try next candidate
+    }
+  }
+
+  return err({
+    code: "InvalidManifest",
+    message: `Ed25519 signing key "${spec}" not found`,
+  });
+}
+
+export async function loadSignatureFiles(
+  paths: readonly string[],
+  cwd: string,
+): Promise<Result<ArtifactSignature[], BedstoneError>> {
+  const signatures: ArtifactSignature[] = [];
+  for (const rawPath of paths) {
+    const abs = resolve(cwd, rawPath);
+    let content: string;
+    try {
+      content = await readFile(abs, "utf8");
+    } catch {
+      return err({
+        code: "InvalidManifest",
+        message: `Unable to read signature file "${abs}"`,
+      });
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(content);
+    } catch {
+      return err({
+        code: "InvalidManifest",
+        message: `Invalid JSON in signature file "${abs}"`,
+      });
+    }
+    const items = Array.isArray(parsed) ? parsed : [parsed];
+    for (let i = 0; i < items.length; i++) {
+      const val = validateSignature(items[i], `signatures[${i}]`);
+      if (!val.ok) {
+        return val;
+      }
+      signatures.push(val.value);
+    }
+  }
+  return ok(signatures);
+}

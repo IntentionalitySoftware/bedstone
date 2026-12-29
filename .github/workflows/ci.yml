@@ -33,13 +33,19 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Verify @bedstone/core has zero runtime dependencies
+      - name: Verify zero external runtime dependencies (@bedstone/core and @bedstone/cli)
         run: |
           node -e '
-            const pkg = JSON.parse(require("node:fs").readFileSync("packages/core/package.json", "utf8"));
-            const deps = pkg.dependencies ? Object.keys(pkg.dependencies) : [];
-            if (deps.length > 0) {
-              console.error("@bedstone/core must have zero runtime dependencies, found:", deps);
+            const fs = require("node:fs");
+            const coreDeps = Object.keys(JSON.parse(fs.readFileSync("packages/core/package.json", "utf8")).dependencies || {});
+            if (coreDeps.length > 0) {
+              console.error("@bedstone/core must have zero runtime dependencies, found:", coreDeps);
+              process.exit(1);
+            }
+            const cliDeps = Object.keys(JSON.parse(fs.readFileSync("packages/cli/package.json", "utf8")).dependencies || {});
+            const unexpected = cliDeps.filter((d) => d !== "@bedstone/core");
+            if (unexpected.length > 0) {
+              console.error("@bedstone/cli must have zero external runtime dependencies, found:", unexpected);
               process.exit(1);
             }
           '

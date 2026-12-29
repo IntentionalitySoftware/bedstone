@@ -1,0 +1,461 @@
+import { join } from "node:path";
+import {
+  err,
+  FORMAT_VERSION,
+  ok,
+  ROLES,
+  type Policy,
+  type PolicyManifestUnsigned,
+  type Role,
+  type SignerEntry,
+} from "@bedstone/core";
+import { summarizePolicy, type CliIo } from "../io.js";
+import {
+  createLocalEd25519Key,
+  loadLocalEd25519Key,
+  sanitizeKeyFileName,
+  saveLocalEd25519Key,
+} from "../keys.js";
+import {
+  loadRepoForRead,
+  loadRepoForWrite,
+  mergeGlobalOptions,
+  parseCommaOrRepeatList,
+  parseCommandArgs,
+  parseIntFlag,
+  parseStringList,
+  signAndCommitArtifact,
+  type CommandResult,
+  type GlobalOptions,
+} from "./common.js";
+
+const ROLE_SET = new Set<string>(ROLES);
+
+function parseRoles(rawRoles: readonly string[]): { ok: true; roles: Role[] } | { ok: false; message: string } {
+  if (rawRoles.length === 0) {
+    return { ok: false, message: "At least one role is required (--roles stage,contributor)" };
+  }
+  const seen = new Set<Role>();
+  const out: Role[] = [];
+  for (const r of rawRoles) {
+    if (!ROLE_SET.has(r)) {
+      return {
+        ok: false,
+        message: `Unknown role "${r}" (expected: ${ROLES.join(", ")})`,
+      };
+    }
+    const role = r as Role;
+    if (!seen.has(role)) {
+      seen.add(role);
+      out.push(role);
+    }
+  }
+  return { ok: true, roles: out };
+}
+
+export async function runPolicyCommand(
+  args: readonly string[],
+  baseGlobals: GlobalOptions,
+  io: CliIo,
+): Promise<CommandResult> {
+  const first = args[0];
+  let sub = "show";
+  let rest = args;
+  if (
+    first === "show" ||
+    first === "admit" ||
+    first === "revoke" ||
+    first === "quorum"
+  ) {
+    sub = first;
+    rest = args.slice(1);
+  }
+
+  if (sub === "show") {
+    const parsed = parseCommandArgs(rest, {
+      ref: { type: "string" },
+    });
+    if (!parsed.ok) return parsed;
+    const { values } = parsed.value;
+    const globals = mergeGlobalOptions(baseGlobals, values, io);
+    const loaded = await loadRepoForRead(globals, io);
+    if (!loaded.ok) return loaded;
+    const { state } = loaded.value;
+    const ref = typeof values["ref"] === "string" ? values["ref"] : undefined;
+    const policy = ref ? (state.policyByRef[ref] ?? state.activePolicy) : state.activePolicy;
+    const summary = summarizePolicy(policy);
+
+    const data = {
+      bedstoneId: state.bedstoneId,
+      ...(ref ? { ref } : {}),
+      policy: summary,
+    };
+    const human = [
+      `Policy for ${state.bedstoneId}${ref ? ` (ref=${ref})` : ""}`,
+      `  promotionQuorum: k=${summary.promotionQuorum.k}${summary.promotionQuorum.distinctFromAuthor ? " distinctFromAuthor=true" : ""}`,
+      `  deviceBoundOnly: ${summary.deviceBoundOnly}`,
+      `  signers (${summary.activeSignerCount} active / ${summary.signerCount} total):`,
+      ...summary.signers.map(
+        (s) =>
+          `    ${s.id} (${s.algorithm}) [${s.roles.join(", ")}]${s.revoked ? " REVOKED" : ""}${s.notAfter !== undefined ? ` expires=${s.notAfter}` : ""}`,
+      ),
+    ].join("\n");
+    return ok({ data, human });
+  }
+
+  if (sub === "admit") {
+    const parsed = parseCommandArgs(rest, {
+      "key-id": { type: "string" },
+      roles: { type: "string", multiple: true },
+      "public-key": { type: "string" },
+      "key-file": { type: "string" },
+      algorithm: { type: "string" },
+      generate: { type: "boolean" },
+      "not-before": { type: "string" },
+      "not-after": { type: "string" },
+      reason: { type: "string" },
+      ref: { type: "string" },
+      key: { type: "string", multiple: true },
+      "signature-file": { type: "string", multiple: true },
+      "created-at": { type: "string" },
+    });
+    if (!parsed.ok) return parsed;
+    const { values, positionals } = parsed.value;
+    const globals = mergeGlobalOptions(baseGlobals, values, io);
+
+    const targetKeyId =
+      typeof values["key-id"] === "string" ? values["key-id"] : positionals[0];
+    if (!targetKeyId) {
+      return err({
+        code: "InvalidManifest",
+        message: "policy admit requires --key-id <id>",
+      });
+    }
+
+    const rolesParsed = parseRoles(parseCommaOrRepeatList(values["roles"]));
+    if (!rolesParsed.ok) {
+      return err({ code: "InvalidManifest", message: rolesParsed.message });
+    }
+
+    const notBeforeRes = parseIntFlag(values["not-before"], "not-before", 0);
+    if (!notBeforeRes.ok) return notBeforeRes;
+    const notAfterRes = parseIntFlag(values["not-after"], "not-after", 0);
+    if (!notAfterRes.ok) return notAfterRes;
+    const createdAtRes = parseIntFlag(values["created-at"], "created-at", 0);
+    if (!createdAtRes.ok) return createdAtRes;
+
+    const repoRes = await loadRepoForWrite(globals, io);
+    if (!repoRes.ok) return repoRes;
+    const repo = repoRes.value;
+    const state = repo.state;
+    const ref = typeof values["ref"] === "string" ? values["ref"] : "main";
+    const parentDigest = state.refs[ref] ?? state.inceptionDigest;
+    const parentPolicy = state.policyAtArtifact[parentDigest] ?? state.activePolicy;
+
+    const algorithm =
+      values["algorithm"] === "webauthn-es256" ? "webauthn-es256" : "ed25519";
+
+    let publicKey: string;
+    let pendingGeneratedKey: {
+      path: string;
+      file: Parameters<typeof saveLocalEd25519Key>[1];
+    } | null = null;
+    let generatedKeyPath: string | undefined;
+
+    if (typeof values["public-key"] === "string") {
+      publicKey = values["public-key"];
+    } else if (typeof values["key-file"] === "string") {
+      const loaded = await loadLocalEd25519Key(
+        values["key-file"],
+        repo.storePaths?.keysDir ?? null,
+        io.cwd,
+      );
+      if (!loaded.ok) return loaded;
+      publicKey = loaded.value.publicKeyBase64Url;
+    } else if (values["generate"] === true) {
+      if (!repo.storePaths) {
+        return err({
+          code: "InvalidManifest",
+          message: "--generate requires a local repository store (use bedstone keygen --out first for --remote)",
+        });
+      }
+      const created = await createLocalEd25519Key(targetKeyId);
+      if (!created.ok) return created;
+      publicKey = created.value.key.publicKeyBase64Url;
+      pendingGeneratedKey = {
+        path: join(repo.storePaths.keysDir, sanitizeKeyFileName(targetKeyId)),
+        file: created.value.file,
+      };
+    } else {
+      // Auto-resolve from .bedstone/keys/<key-id>.json if it exists
+      const loaded = await loadLocalEd25519Key(
+        targetKeyId,
+        repo.storePaths?.keysDir ?? null,
+        io.cwd,
+      );
+      if (!loaded.ok) {
+        return err({
+          code: "InvalidManifest",
+          message: `No public key found for "${targetKeyId}" (pass --public-key, --key-file, --generate, or run "bedstone keygen ${targetKeyId}" first)`,
+        });
+      }
+      publicKey = loaded.value.publicKeyBase64Url;
+    }
+
+    const signerEntry: SignerEntry = {
+      id: targetKeyId,
+      algorithm,
+      public_key: publicKey,
+      roles: rolesParsed.roles,
+      ...(notBeforeRes.value !== undefined ? { notBefore: notBeforeRes.value } : {}),
+      ...(notAfterRes.value !== undefined ? { notAfter: notAfterRes.value } : {}),
+    };
+
+    const nextPolicy: Policy = {
+      ...parentPolicy,
+      signers: {
+        ...parentPolicy.signers,
+        [targetKeyId]: signerEntry,
+      },
+    };
+
+    const reason =
+      typeof values["reason"] === "string"
+        ? values["reason"]
+        : `Admit signer ${targetKeyId} [${rolesParsed.roles.join(",")}]`;
+
+    const unsigned: PolicyManifestUnsigned = {
+      format: FORMAT_VERSION,
+      kind: "policy",
+      bedstone_id: state.bedstoneId,
+      ref,
+      parents: [parentDigest],
+      created_at: createdAtRes.value ?? io.now(),
+      policy: nextPolicy,
+      reason,
+    };
+
+    const committed = await signAndCommitArtifact({
+      unsigned,
+      keySpecs: parseCommaOrRepeatList(values["key"]),
+      signatureFiles: parseStringList(values["signature-file"]),
+      repo,
+      globals,
+      io,
+    });
+    if (!committed.ok) return committed;
+
+    if (pendingGeneratedKey) {
+      const saved = await saveLocalEd25519Key(
+        pendingGeneratedKey.path,
+        pendingGeneratedKey.file,
+        { force: false },
+      );
+      if (!saved.ok) return saved;
+      generatedKeyPath = saved.value;
+    }
+
+    const data = {
+      bedstoneId: state.bedstoneId,
+      digest: committed.value.digest,
+      ref,
+      admittedKeyId: targetKeyId,
+      publicKey,
+      roles: rolesParsed.roles,
+      ...(generatedKeyPath ? { keyPath: generatedKeyPath } : {}),
+      signers: committed.value.signers,
+      policy: summarizePolicy(committed.value.state.activePolicy),
+    };
+    const human = `Admitted signer "${targetKeyId}" [${rolesParsed.roles.join(", ")}] via policy artifact ${committed.value.digest}`;
+    return ok({ data, human });
+  }
+
+  if (sub === "revoke") {
+    const parsed = parseCommandArgs(rest, {
+      "key-id": { type: "string" },
+      "revoked-at": { type: "string" },
+      reason: { type: "string" },
+      ref: { type: "string" },
+      key: { type: "string", multiple: true },
+      "signature-file": { type: "string", multiple: true },
+      "created-at": { type: "string" },
+    });
+    if (!parsed.ok) return parsed;
+    const { values, positionals } = parsed.value;
+    const globals = mergeGlobalOptions(baseGlobals, values, io);
+
+    const targetKeyId =
+      typeof values["key-id"] === "string" ? values["key-id"] : positionals[0];
+    if (!targetKeyId) {
+      return err({
+        code: "InvalidManifest",
+        message: "policy revoke requires --key-id <id>",
+      });
+    }
+
+    const revokedAtRes = parseIntFlag(values["revoked-at"], "revoked-at", 0);
+    if (!revokedAtRes.ok) return revokedAtRes;
+    const createdAtRes = parseIntFlag(values["created-at"], "created-at", 0);
+    if (!createdAtRes.ok) return createdAtRes;
+
+    const repoRes = await loadRepoForWrite(globals, io);
+    if (!repoRes.ok) return repoRes;
+    const repo = repoRes.value;
+    const state = repo.state;
+    const ref = typeof values["ref"] === "string" ? values["ref"] : "main";
+    const parentDigest = state.refs[ref] ?? state.inceptionDigest;
+    const parentPolicy = state.policyAtArtifact[parentDigest] ?? state.activePolicy;
+    const existing = parentPolicy.signers[targetKeyId];
+    if (!existing) {
+      return err({
+        code: "BindingMismatch",
+        message: `Signer "${targetKeyId}" does not exist in active policy`,
+        actual: targetKeyId,
+      });
+    }
+
+    const createdAt = createdAtRes.value ?? io.now();
+    const nextPolicy: Policy = {
+      ...parentPolicy,
+      signers: {
+        ...parentPolicy.signers,
+        [targetKeyId]: {
+          ...existing,
+          revoked: true,
+          revokedAt: revokedAtRes.value ?? createdAt,
+        },
+      },
+    };
+
+    const unsigned: PolicyManifestUnsigned = {
+      format: FORMAT_VERSION,
+      kind: "policy",
+      bedstone_id: state.bedstoneId,
+      ref,
+      parents: [parentDigest],
+      created_at: createdAt,
+      policy: nextPolicy,
+      reason:
+        typeof values["reason"] === "string"
+          ? values["reason"]
+          : `Revoke signer ${targetKeyId}`,
+    };
+
+    const committed = await signAndCommitArtifact({
+      unsigned,
+      keySpecs: parseCommaOrRepeatList(values["key"]),
+      signatureFiles: parseStringList(values["signature-file"]),
+      repo,
+      globals,
+      io,
+    });
+    if (!committed.ok) return committed;
+
+    const data = {
+      bedstoneId: state.bedstoneId,
+      digest: committed.value.digest,
+      ref,
+      revokedKeyId: targetKeyId,
+      signers: committed.value.signers,
+      policy: summarizePolicy(committed.value.state.activePolicy),
+    };
+    const human = `Revoked signer "${targetKeyId}" via policy artifact ${committed.value.digest}`;
+    return ok({ data, human });
+  }
+
+  // quorum
+  const parsed = parseCommandArgs(rest, {
+    k: { type: "string" },
+    "policy-k": { type: "string" },
+    "distinct-from-author": { type: "string" },
+    "device-bound-only": { type: "string" },
+    reason: { type: "string" },
+    ref: { type: "string" },
+    key: { type: "string", multiple: true },
+    "signature-file": { type: "string", multiple: true },
+    "created-at": { type: "string" },
+  });
+  if (!parsed.ok) return parsed;
+  const { values } = parsed.value;
+  const globals = mergeGlobalOptions(baseGlobals, values, io);
+
+  const kRes = parseIntFlag(values["k"], "k", 1);
+  if (!kRes.ok) return kRes;
+  const policyKRes = parseIntFlag(values["policy-k"], "policy-k", 1);
+  if (!policyKRes.ok) return policyKRes;
+  const createdAtRes = parseIntFlag(values["created-at"], "created-at", 0);
+  if (!createdAtRes.ok) return createdAtRes;
+
+  const repoRes = await loadRepoForWrite(globals, io);
+  if (!repoRes.ok) return repoRes;
+  const repo = repoRes.value;
+  const state = repo.state;
+  const ref = typeof values["ref"] === "string" ? values["ref"] : "main";
+  const parentDigest = state.refs[ref] ?? state.inceptionDigest;
+  const parentPolicy = state.policyAtArtifact[parentDigest] ?? state.activePolicy;
+
+  const distinctVal =
+    values["distinct-from-author"] === "true"
+      ? true
+      : values["distinct-from-author"] === "false"
+        ? false
+        : parentPolicy.promotionQuorum.distinctFromAuthor;
+  const deviceBoundVal =
+    values["device-bound-only"] === "true"
+      ? true
+      : values["device-bound-only"] === "false"
+        ? false
+        : parentPolicy.deviceBoundOnly;
+
+  const nextPolicy: Policy = {
+    ...parentPolicy,
+    promotionQuorum: {
+      ...parentPolicy.promotionQuorum,
+      k: kRes.value ?? parentPolicy.promotionQuorum.k,
+      ...(distinctVal !== undefined ? { distinctFromAuthor: distinctVal } : {}),
+    },
+    ...(policyKRes.value !== undefined
+      ? {
+          policyQuorum: {
+            ...(parentPolicy.policyQuorum ?? {}),
+            k: policyKRes.value,
+          },
+        }
+      : {}),
+    ...(deviceBoundVal !== undefined ? { deviceBoundOnly: deviceBoundVal } : {}),
+  };
+
+  const unsigned: PolicyManifestUnsigned = {
+    format: FORMAT_VERSION,
+    kind: "policy",
+    bedstone_id: state.bedstoneId,
+    ref,
+    parents: [parentDigest],
+    created_at: createdAtRes.value ?? io.now(),
+    policy: nextPolicy,
+    reason:
+      typeof values["reason"] === "string"
+        ? values["reason"]
+        : `Update quorum policy (k=${nextPolicy.promotionQuorum.k})`,
+  };
+
+  const committed = await signAndCommitArtifact({
+    unsigned,
+    keySpecs: parseCommaOrRepeatList(values["key"]),
+    signatureFiles: parseStringList(values["signature-file"]),
+    repo,
+    globals,
+    io,
+  });
+  if (!committed.ok) return committed;
+
+  const data = {
+    bedstoneId: state.bedstoneId,
+    digest: committed.value.digest,
+    ref,
+    signers: committed.value.signers,
+    policy: summarizePolicy(committed.value.state.activePolicy),
+  };
+  const human = `Updated policy quorum (k=${nextPolicy.promotionQuorum.k}) via ${committed.value.digest}`;
+  return ok({ data, human });
+}

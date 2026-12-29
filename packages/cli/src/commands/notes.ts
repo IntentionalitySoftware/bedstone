@@ -1,0 +1,195 @@
+import {
+  err,
+  FORMAT_VERSION,
+  ok,
+  type NoteManifestUnsigned,
+} from "@bedstone/core";
+import { resolveArtifactDigestPrefix, type CliIo } from "../io.js";
+import {
+  loadRepoForRead,
+  loadRepoForWrite,
+  mergeGlobalOptions,
+  parseCommaOrRepeatList,
+  parseCommandArgs,
+  parseIntFlag,
+  parseStringList,
+  signAndCommitArtifact,
+  type CommandResult,
+  type GlobalOptions,
+} from "./common.js";
+
+export async function runNotesCommand(
+  args: readonly string[],
+  baseGlobals: GlobalOptions,
+  io: CliIo,
+): Promise<CommandResult> {
+  const first = args[0];
+  let sub = "list";
+  let rest = args;
+  if (first === "list" || first === "show" || first === "add") {
+    sub = first;
+    rest = args.slice(1);
+  }
+
+  if (sub === "list") {
+    const parsed = parseCommandArgs(rest, {
+      tag: { type: "string" },
+      target: { type: "string" },
+    });
+    if (!parsed.ok) return parsed;
+    const { values } = parsed.value;
+    const globals = mergeGlobalOptions(baseGlobals, values, io);
+    const loaded = await loadRepoForRead(globals, io);
+    if (!loaded.ok) return loaded;
+    const { state } = loaded.value;
+
+    let notes = [...state.notes];
+    if (typeof values["tag"] === "string") {
+      const tag = values["tag"];
+      notes = notes.filter((n) => n.tags.includes(tag));
+    }
+    if (typeof values["target"] === "string") {
+      const resolved = resolveArtifactDigestPrefix(state, values["target"]);
+      const targetDigest = resolved.ok ? resolved.digest : values["target"];
+      notes = notes.filter((n) => n.targetDigests.includes(targetDigest));
+    }
+
+    const data = {
+      bedstoneId: state.bedstoneId,
+      count: notes.length,
+      notes,
+    };
+    const human =
+      notes.length === 0
+        ? "(no notes)"
+        : notes
+            .map(
+              (n) =>
+                `${n.digest.slice(0, 12)} ${n.title ? `[${n.title}] ` : ""}${n.body}${n.tags.length ? ` (#${n.tags.join(", #")})` : ""}`,
+            )
+            .join("\n");
+    return ok({ data, human });
+  }
+
+  if (sub === "show") {
+    const parsed = parseCommandArgs(rest, {});
+    if (!parsed.ok) return parsed;
+    const { values, positionals } = parsed.value;
+    const globals = mergeGlobalOptions(baseGlobals, values, io);
+    const query = positionals[0];
+    if (!query) {
+      return err({
+        code: "InvalidManifest",
+        message: "notes show requires a <note_digest>",
+      });
+    }
+    const loaded = await loadRepoForRead(globals, io);
+    if (!loaded.ok) return loaded;
+    const resolved = resolveArtifactDigestPrefix(loaded.value.state, query);
+    if (!resolved.ok) return err(resolved.error);
+    const note = loaded.value.state.notes.find((n) => n.digest === resolved.digest);
+    if (!note) {
+      return err({
+        code: "BindingMismatch",
+        message: `Note "${query}" not found`,
+        actual: query,
+      });
+    }
+    const data = {
+      bedstoneId: loaded.value.state.bedstoneId,
+      note,
+    };
+    const human = [
+      `Note ${note.digest}`,
+      ...(note.title ? [`  title:   ${note.title}`] : []),
+      `  authors: ${note.authorIds.join(", ")}`,
+      ...(note.tags.length > 0 ? [`  tags:    ${note.tags.join(", ")}`] : []),
+      ...(note.targetDigests.length > 0
+        ? [`  targets: ${note.targetDigests.join(", ")}`]
+        : []),
+      `  body:    ${note.body}`,
+    ].join("\n");
+    return ok({ data, human });
+  }
+
+  // add
+  const parsed = parseCommandArgs(rest, {
+    title: { type: "string" },
+    body: { type: "string", short: "m" },
+    tag: { type: "string", multiple: true },
+    target: { type: "string", multiple: true },
+    key: { type: "string", multiple: true },
+    "signature-file": { type: "string", multiple: true },
+    parent: { type: "string" },
+    "created-at": { type: "string" },
+  });
+  if (!parsed.ok) return parsed;
+  const { values, positionals } = parsed.value;
+  const globals = mergeGlobalOptions(baseGlobals, values, io);
+
+  const body =
+    typeof values["body"] === "string" ? values["body"] : positionals[0];
+  if (!body || body.length === 0) {
+    return err({
+      code: "InvalidManifest",
+      message: "notes add requires --body <text> (or positional text)",
+    });
+  }
+  const title = typeof values["title"] === "string" ? values["title"] : undefined;
+  const tags = parseCommaOrRepeatList(values["tag"]);
+  const createdAtRes = parseIntFlag(values["created-at"], "created-at", 0);
+  if (!createdAtRes.ok) return createdAtRes;
+
+  const repoRes = await loadRepoForWrite(globals, io);
+  if (!repoRes.ok) return repoRes;
+  const repo = repoRes.value;
+  const state = repo.state;
+
+  const targetDigests: string[] = [];
+  for (const t of parseCommaOrRepeatList(values["target"])) {
+    const resolved = resolveArtifactDigestPrefix(state, t);
+    if (!resolved.ok) return err(resolved.error);
+    targetDigests.push(resolved.digest);
+  }
+
+  let parentDigest = state.refs["main"] ?? state.inceptionDigest;
+  if (typeof values["parent"] === "string") {
+    const resolved = resolveArtifactDigestPrefix(state, values["parent"]);
+    if (!resolved.ok) return err(resolved.error);
+    parentDigest = resolved.digest;
+  }
+
+  const unsigned: NoteManifestUnsigned = {
+    format: FORMAT_VERSION,
+    kind: "note",
+    bedstone_id: state.bedstoneId,
+    parents: [parentDigest],
+    created_at: createdAtRes.value ?? io.now(),
+    ...(title !== undefined ? { title } : {}),
+    body,
+    ...(targetDigests.length > 0 ? { target_digests: targetDigests } : {}),
+    ...(tags.length > 0 ? { tags } : {}),
+  };
+
+  const committed = await signAndCommitArtifact({
+    unsigned,
+    keySpecs: parseCommaOrRepeatList(values["key"]),
+    signatureFiles: parseStringList(values["signature-file"]),
+    repo,
+    globals,
+    io,
+  });
+  if (!committed.ok) return committed;
+
+  const note = committed.value.state.notes.find(
+    (n) => n.digest === committed.value.digest,
+  )!;
+  const data = {
+    bedstoneId: state.bedstoneId,
+    digest: committed.value.digest,
+    signers: committed.value.signers,
+    note,
+  };
+  const human = `Appended note ${committed.value.digest}${title ? ` ("${title}")` : ""}`;
+  return ok({ data, human });
+}
