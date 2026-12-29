@@ -87,6 +87,16 @@ import {
   type VerifyAndRebuildResult,
 } from "./types.js";
 
+const DEFAULT_PROTECTED_REFS = new Set(["main", "policy"]);
+const MAX_SAFE_ALARM_MS = Date.UTC(2180, 0, 1);
+
+function isProtectedRef(ref: string, policy: Policy): boolean {
+  if (policy.protectedRefs !== undefined) {
+    return policy.protectedRefs.includes(ref);
+  }
+  return DEFAULT_PROTECTED_REFS.has(ref);
+}
+
 interface StoredArtifactRow {
   readonly seq: number;
   readonly digest: string;
@@ -536,9 +546,10 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         rp_id: string;
         allowed_origins_json: string;
         inception_digest: string;
+        active_policy_json: string;
         active_policy_digest: string;
       }>(
-        `SELECT bedstone_id, rp_id, allowed_origins_json, inception_digest, active_policy_digest
+        `SELECT bedstone_id, rp_id, allowed_origins_json, inception_digest, active_policy_json, active_policy_digest
          FROM policy_state WHERE id = 1`,
       )
       .toArray()[0];
@@ -567,6 +578,16 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         code: "CorruptProjection",
         message: "Corrupted allowed_origins_json in policy_state; run verifyAndRebuild()",
         field: "allowedOrigins",
+      });
+    }
+    let activePolicy: Policy;
+    try {
+      activePolicy = JSON.parse(ps.active_policy_json) as Policy;
+    } catch {
+      return err({
+        code: "CorruptProjection",
+        message: "Corrupted active_policy_json in policy_state; run verifyAndRebuild()",
+        field: "activePolicy",
       });
     }
 
@@ -620,6 +641,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       bedstoneId: ps.bedstone_id,
       rpId: ps.rp_id,
       allowedOrigins,
+      activePolicy,
       activePolicyDigest: ps.active_policy_digest,
       inceptionDigest: ps.inception_digest,
       hasArtifact: (digest) => {
@@ -710,7 +732,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
   private async scheduleNextStageAlarm(nowMs?: number): Promise<number | null> {
     const openStages = this.sql
       .exec<{ digest: string; expiry: number }>(
-        "SELECT digest, (created_at + ttl_ms) AS expiry FROM stages WHERE status = 'open' AND ttl_ms IS NOT NULL",
+        "SELECT digest, (MIN(created_at, COALESCE(ingested_at, created_at)) + ttl_ms) AS expiry FROM stages WHERE status = 'open' AND ttl_ms IS NOT NULL",
       )
       .toArray();
     if (openStages.length === 0) {
@@ -734,10 +756,11 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         nowMs ?? this.clockPort.now(),
         this.clockPort.now(),
       );
-      const scheduledAt =
+      const rawScheduledAt =
         nextExpiry <= effectiveNow
           ? Math.max(nextExpiry, effectiveNow + 1000)
           : nextExpiry;
+      const scheduledAt = Math.min(rawScheduledAt, MAX_SAFE_ALARM_MS);
       await this.ctx.storage.setAlarm(scheduledAt);
       return scheduledAt;
     }
@@ -814,23 +837,26 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
 
       const overlayBlobs = new Map<string, Uint8Array>();
       const inlineBlobsToCommit = new Map<string, Uint8Array>();
+      const r2BlobsToCommit = new Map<string, Uint8Array>();
       if (req.blobs) {
         for (const [claimedSha, rawBytes] of Object.entries(req.blobs)) {
           const bytes =
             rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
-          const putRes = await storeBlob({
-            sql: this.sql,
-            bucket: this.env.BEDSTONE_BLOBS,
-            bytes,
-            bedstoneId: targetBedstoneId,
-            expectedSha256: claimedSha,
-            crypto: this.cryptoPort,
-            deferInlineWrite: true,
-          });
-          if (!putRes.ok) return putRes;
-          overlayBlobs.set(putRes.value.sha256, bytes);
-          if (putRes.value.storage === "inline") {
-            inlineBlobsToCommit.set(putRes.value.sha256, bytes);
+          const actualSha = await sha256Hex(bytes, this.cryptoPort);
+          if (claimedSha !== actualSha) {
+            return err({
+              code: "DigestMismatch",
+              message: "Blob SHA-256 does not match expected sha256",
+              expected: claimedSha,
+              actual: actualSha,
+              target: `blob:${claimedSha}`,
+            });
+          }
+          overlayBlobs.set(actualSha, bytes);
+          if (bytes.byteLength <= INLINE_BLOB_MAX_BYTES) {
+            inlineBlobsToCommit.set(actualSha, bytes);
+          } else {
+            r2BlobsToCommit.set(actualSha, bytes);
           }
         }
       }
@@ -861,6 +887,40 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         : undefined;
       const priorVerifiedCount = this.verifiedBlobSizes.size;
 
+      // L-3: Validate existence of any cached blobs referenced by this artifact before skipping reads.
+      if (stepVerifiedBlobs && stepVerifiedBlobs.size > 0) {
+        const referencedForCheck = collectArtifactTreeBlobHashes(artifact);
+        if (
+          artifact.kind === "promote" &&
+          artifact.tree === undefined &&
+          sqlCtx !== null
+        ) {
+          const st = sqlCtx.getStage(artifact.stage_digest);
+          if (st) {
+            for (const entry of Object.values(st.tree)) {
+              referencedForCheck.add(entry.sha256);
+            }
+          }
+        }
+        for (const sha of referencedForCheck) {
+          if (overlayBlobs.has(sha)) continue;
+          const cachedSize = stepVerifiedBlobs.get(sha);
+          if (cachedSize === undefined) continue;
+          if (cachedSize > INLINE_BLOB_MAX_BYTES) {
+            const head = await this.env.BEDSTONE_BLOBS.head(
+              formatR2BlobKey(targetBedstoneId, sha),
+            );
+            if (head === null || head.size !== cachedSize) {
+              this.verifiedBlobSizes.delete(sha);
+              stepVerifiedBlobs.delete(sha);
+            }
+          } else if (!hasInlineBlobSync(this.sql, sha)) {
+            this.verifiedBlobSizes.delete(sha);
+            stepVerifiedBlobs.delete(sha);
+          }
+        }
+      }
+
       const liveClockEnabled = req.enforceClockWindow !== false;
       const requireActivePolicyHead = req.requireActivePolicyHead ?? true;
       const verifyRes = await verifyArtifactIncremental(
@@ -886,6 +946,9 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         },
       );
       if (!verifyRes.ok) {
+        if (verifyRes.error.code === "DigestMismatch") {
+          this.verifiedBlobSizes.clear();
+        }
         return verifyRes;
       }
 
@@ -897,6 +960,21 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         resultingTree,
         resultingTreeDigest,
       } = verifyRes.value;
+
+      // L-4: Persist >64 KiB R2 blobs only AFTER cryptographic verification succeeds.
+      for (const [sha, bytes] of r2BlobsToCommit.entries()) {
+        const putRes = await storeBlob({
+          sql: this.sql,
+          bucket: this.env.BEDSTONE_BLOBS,
+          bytes,
+          bedstoneId: verifiedBedstoneId,
+          expectedSha256: sha,
+          precomputedSha256: sha,
+          crypto: this.cryptoPort,
+          deferInlineWrite: true,
+        });
+        if (!putRes.ok) return putRes;
+      }
 
       const txResult = this.ctx.storage.transactionSync(
         (): Result<SubmitArtifactResponse, BedstoneError> => {
@@ -982,6 +1060,63 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
               artifact.kind === "promote"
             ) {
               const firstParent = artifact.parents[0]!;
+              const livePolicyRow = this.sql
+                .exec<{
+                  active_policy_digest: string;
+                  active_policy_json: string;
+                }>(
+                  "SELECT active_policy_digest, active_policy_json FROM policy_state WHERE id = 1",
+                )
+                .toArray()[0];
+              if (livePolicyRow) {
+                if (artifact.kind === "policy") {
+                  const parentPolicyRow = this.sql
+                    .exec<{ policy_digest: string }>(
+                      "SELECT policy_digest FROM artifact_policies WHERE artifact_digest = ? LIMIT 1",
+                      firstParent,
+                    )
+                    .toArray()[0];
+                  if (
+                    livePolicyRow.active_policy_digest !==
+                      sqlCtx?.activePolicyDigest ||
+                    parentPolicyRow?.policy_digest !==
+                      livePolicyRow.active_policy_digest
+                  ) {
+                    return err({
+                      code: "HeadMismatch",
+                      message: `Active policy lineage moved concurrently to "${livePolicyRow.active_policy_digest}", cannot advance policy from "${firstParent}"`,
+                      artifactDigest,
+                      ref: artifact.ref,
+                      expectedHead: livePolicyRow.active_policy_digest,
+                      actualParent: firstParent,
+                    });
+                  }
+                } else {
+                  let liveActivePolicy: Policy | null = null;
+                  try {
+                    liveActivePolicy = JSON.parse(
+                      livePolicyRow.active_policy_json,
+                    ) as Policy;
+                  } catch {
+                    liveActivePolicy = null;
+                  }
+                  if (
+                    liveActivePolicy !== null &&
+                    isProtectedRef(artifact.ref, liveActivePolicy) &&
+                    livePolicyRow.active_policy_digest !== artifactPolicyDigest
+                  ) {
+                    return err({
+                      code: "BindingMismatch",
+                      message: `Active policy moved concurrently to "${livePolicyRow.active_policy_digest}" while verifying protected-ref "${artifact.ref}" artifact`,
+                      artifactDigest,
+                      field: "policy_ref",
+                      expected: livePolicyRow.active_policy_digest,
+                      actual: artifactPolicyDigest,
+                    });
+                  }
+                }
+              }
+
               const headRow = this.sql
                 .exec<{ head_digest: string }>(
                   "SELECT head_digest FROM refs WHERE ref = ?",
@@ -1046,17 +1181,36 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             }
           }
 
+          // M-5: Re-verify every referenced inline blob (<= 64 KiB) is present inside commit transaction.
+          if (resultingTree !== undefined) {
+            for (const [path, fileEntry] of Object.entries(resultingTree)) {
+              if (
+                fileEntry.size <= INLINE_BLOB_MAX_BYTES &&
+                !inlineBlobsToCommit.has(fileEntry.sha256) &&
+                !hasInlineBlobSync(this.sql, fileEntry.sha256)
+              ) {
+                return err({
+                  code: "DigestMismatch",
+                  message: `Missing inline blob for path "${path}" (expected sha256 ${fileEntry.sha256}) at commit time`,
+                  expected: fileEntry.sha256,
+                  target: `blob:${path}`,
+                });
+              }
+            }
+          }
+
           for (const [sha, bytes] of inlineBlobsToCommit.entries()) {
             writeInlineBlobSync(this.sql, sha, bytes);
           }
 
+          const ingestNowMs = clock.now();
           this.sql.exec(
             "INSERT INTO artifacts (digest, kind, parent_digests, raw_json, created_at) VALUES (?, ?, ?, ?, ?)",
             artifactDigest,
             artifact.kind,
             JSON.stringify(artifact.kind === "inception" ? [] : artifact.parents),
             canonicalJson,
-            clock.now(),
+            ingestNowMs,
           );
           const seq =
             this.sql
@@ -1131,11 +1285,18 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
               bedstoneId: verifiedBedstoneId,
               artifactPolicy,
               artifactPolicyDigest,
+              ingestedAt: ingestNowMs,
               ...(treeUpdate ? { treeUpdate } : {}),
               ...(inceptionState ? { inceptionState } : {}),
             },
             overlayBlobs,
           );
+
+          if (artifact.kind !== "inception") {
+            this.sql.exec(
+              "UPDATE policy_state SET expected_artifact_count = expected_artifact_count + 1 WHERE id = 1",
+            );
+          }
 
           const event = buildClaimCheckEvent({
             bedstoneId: verifiedBedstoneId,
@@ -1182,7 +1343,11 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       }
 
       if (artifact.kind === "stage" && artifact.ttl_ms !== undefined) {
-        await this.scheduleNextStageAlarm(clock.now());
+        try {
+          await this.scheduleNextStageAlarm(clock.now());
+        } catch {
+          // Post-commit alarm scheduling error must never fail an already-committed artifact
+        }
       }
 
       return txResult;
@@ -1196,12 +1361,18 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     req: PutBlobRequest,
   ): Promise<Result<PutBlobResponse, BedstoneError>> {
     const existingBedstoneId = this.getInitializedBedstoneIdSync();
-    const targetBedstoneId = existingBedstoneId ?? req.bedstoneId ?? null;
+    if (existingBedstoneId === null) {
+      return err({
+        code: "InvalidManifest",
+        message: "Repository has not been initialized with an inception artifact",
+      });
+    }
+    const targetBedstoneId = existingBedstoneId;
 
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: ["stage", "append", "promote"],
-      expectedBedstoneId: targetBedstoneId ?? undefined,
+      expectedBedstoneId: targetBedstoneId,
     });
     if (!authRes.ok) return authRes;
 
@@ -1260,8 +1431,14 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       sha256: req.sha256,
       crypto: this.cryptoPort,
     });
-    if (!fetched.ok) return fetched;
-    if (fetched.value === null) return ok(null);
+    if (!fetched.ok) {
+      this.verifiedBlobSizes.clear();
+      return fetched;
+    }
+    if (fetched.value === null) {
+      this.verifiedBlobSizes.delete(req.sha256);
+      return ok(null);
+    }
 
     return ok({
       sha256: req.sha256,
@@ -1325,8 +1502,12 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       sha256: row.sha256,
       crypto: this.cryptoPort,
     });
-    if (!blobRes.ok) return blobRes;
+    if (!blobRes.ok) {
+      this.verifiedBlobSizes.clear();
+      return blobRes;
+    }
     if (blobRes.value === null) {
+      this.verifiedBlobSizes.delete(row.sha256);
       return err({
         code: "DigestMismatch",
         message: `Missing blob ${row.sha256} for file "${req.path}" on ref "${ref}"`,
@@ -1335,6 +1516,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       });
     }
     if (blobRes.value.bytes.byteLength !== row.size) {
+      this.verifiedBlobSizes.delete(row.sha256);
       return err({
         code: "DigestMismatch",
         message: `Size mismatch for file "${req.path}": expected ${row.size}, got ${blobRes.value.bytes.byteLength}`,
@@ -1395,6 +1577,22 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         });
       }
 
+      const expectedCountRow = this.sql
+        .exec<{ expected_artifact_count: number }>(
+          "SELECT expected_artifact_count FROM policy_state WHERE id = 1",
+        )
+        .toArray()[0];
+      if (
+        expectedCountRow !== undefined &&
+        rows.length < expectedCountRow.expected_artifact_count
+      ) {
+        return err({
+          code: "CorruptProjection",
+          message: `Authoritative artifact log has ${rows.length} row(s), fewer than expected_artifact_count ${expectedCountRow.expected_artifact_count}; unauthorized artifact row deletion detected`,
+          field: "artifacts",
+        });
+      }
+
       const expectedBedstoneId = formatBedstoneId(rows[0]!.digest);
       if (initialBedstoneId === undefined) {
         const reAuth = await this.authorize({
@@ -1443,11 +1641,18 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         },
       );
       if (!verifiedRes.ok) {
+        this.verifiedBlobSizes.clear();
         return verifiedRes;
       }
 
       const verifiedState = verifiedRes.value;
       const emptyOverlay = new Map<string, Uint8Array>();
+      const stageIngestedAt = new Map<string, number>();
+      for (const r of rows) {
+        if (r.kind === "stage") {
+          stageIngestedAt.set(r.digest, r.created_at);
+        }
+      }
 
       const txOutcome = this.ctx.storage.transactionSync(() => {
         const currentLog = this.sql
@@ -1462,18 +1667,45 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
               r.seq === rows[idx]!.seq && r.digest === rows[idx]!.digest,
           );
         if (!logUnchanged) {
-          return { stale: true as const };
+          return { status: "stale" as const };
+        }
+        const liveExpectedRow = this.sql
+          .exec<{ expected_artifact_count: number }>(
+            "SELECT expected_artifact_count FROM policy_state WHERE id = 1",
+          )
+          .toArray()[0];
+        if (
+          liveExpectedRow !== undefined &&
+          currentLog.length < liveExpectedRow.expected_artifact_count
+        ) {
+          return {
+            status: "corrupt" as const,
+            error: {
+              code: "CorruptProjection" as const,
+              message: `Authoritative artifact log has ${currentLog.length} row(s), fewer than expected_artifact_count ${liveExpectedRow.expected_artifact_count}; unauthorized artifact row deletion detected`,
+              field: "artifacts",
+            },
+          };
         }
         const divergent = detectProjectionDivergenceSync(
           this.sql,
           verifiedState,
           emptyOverlay,
         );
-        rebuildDerivedProjectionsSync(this.sql, verifiedState, emptyOverlay);
-        return { stale: false as const, divergentFields: divergent };
+        rebuildDerivedProjectionsSync(
+          this.sql,
+          verifiedState,
+          emptyOverlay,
+          stageIngestedAt,
+        );
+        return { status: "ok" as const, divergentFields: divergent };
       });
 
-      if (!txOutcome.stale) {
+      if (txOutcome.status === "corrupt") {
+        return err(txOutcome.error);
+      }
+
+      if (txOutcome.status === "ok") {
         return ok({
           bedstoneId: verifiedState.bedstoneId,
           artifactCount: verifiedState.artifacts.length,
@@ -1543,9 +1775,12 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           digest: string;
           tree_json: string;
           created_at: number;
+          ingested_at: number;
           ttl_ms: number | null;
           status: string;
-        }>("SELECT digest, tree_json, created_at, ttl_ms, status FROM stages")
+        }>(
+          "SELECT digest, tree_json, created_at, COALESCE(ingested_at, created_at) AS ingested_at, ttl_ms, status FROM stages",
+        )
         .toArray();
 
       const rejectedRows = this.sql
@@ -1562,7 +1797,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         const isExpired =
           s.status === "open" &&
           s.ttl_ms !== null &&
-          s.created_at + s.ttl_ms <= nowMs;
+          Math.min(s.created_at, s.ingested_at) + s.ttl_ms <= nowMs;
         const isRejected = s.status === "open" && rejectedTargets.has(s.digest);
         if (isSuperseded || isExpired || isRejected) {
           eligibleStageDigests.add(s.digest);
@@ -1581,6 +1816,14 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       const allArtifacts = this.readAllArtifactRowsSync();
       const protectedDigests = new Set<string>();
       const parsedArtifactsByDigest = new Map<string, SignedArtifact>();
+      const protectionQueue: string[] = [];
+
+      const markProtected = (digest: string) => {
+        if (!protectedDigests.has(digest)) {
+          protectedDigests.add(digest);
+          protectionQueue.push(digest);
+        }
+      };
 
       for (const row of allArtifacts) {
         const parsed = JSON.parse(row.raw_json) as SignedArtifact;
@@ -1588,11 +1831,32 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         if (eligibleStageDigests.has(row.digest)) continue;
         if (parsed.kind !== "inception") {
           for (const p of parsed.parents) {
-            protectedDigests.add(p);
+            markProtected(p);
           }
         }
+        if (parsed.kind === "stage") {
+          markProtected(parsed.base_commit);
+        }
         if (parsed.kind === "promote") {
-          protectedDigests.add(parsed.stage_digest);
+          markProtected(parsed.stage_digest);
+        }
+      }
+
+      // H-1: Fixed-point closure so any eligible stage that survives protects its own parents/base_commit.
+      while (protectionQueue.length > 0) {
+        const d = protectionQueue.pop()!;
+        const art = parsedArtifactsByDigest.get(d);
+        if (!art) continue;
+        if (art.kind !== "inception") {
+          for (const p of art.parents) {
+            markProtected(p);
+          }
+        }
+        if (art.kind === "stage") {
+          markProtected(art.base_commit);
+        }
+        if (art.kind === "promote") {
+          markProtected(art.stage_digest);
         }
       }
 
@@ -1642,6 +1906,12 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       for (const [sha, size] of candidateBlobs.entries()) {
         if (stillReferencedBlobs.has(sha)) continue;
         if (hasInlineBlobSync(this.sql, sha)) {
+          if (
+            (this.inFlightBlobs.get(sha) ?? 0) > 0 ||
+            this.gcProtectedBlobs.has(sha)
+          ) {
+            continue;
+          }
           this.sql.exec("DELETE FROM inline_blobs WHERE sha256 = ?", sha);
           deletedInlineBlobs.push(sha);
         } else if (size > INLINE_BLOB_MAX_BYTES) {
@@ -1663,6 +1933,11 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           digest,
         );
       }
+
+      this.sql.exec(
+        "UPDATE policy_state SET expected_artifact_count = MAX(0, expected_artifact_count - ?) WHERE id = 1",
+        deletedStages.length,
+      );
 
       return {
         bedstoneId,
@@ -1724,7 +1999,12 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       }
     }
 
-    const nextAlarmAt = await this.scheduleNextStageAlarm(nowMs);
+    let nextAlarmAt: number | null = null;
+    try {
+      nextAlarmAt = await this.scheduleNextStageAlarm(nowMs);
+    } catch {
+      nextAlarmAt = null;
+    }
 
     return ok({
       deletedStages: plan.deletedStages,
@@ -1977,8 +2257,14 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     }
 
     const releasePins = this.pinInFlightBlobs(referencedBlobHashes);
+    if (this.activeGcCount > 0) {
+      for (const sha of referencedBlobHashes) {
+        this.gcProtectedBlobs.add(sha);
+      }
+    }
     let pinsTransferred = false;
     try {
+      await this.awaitActiveR2Deletes(referencedBlobHashes);
       const encoder = new TextEncoder();
 
       // Pass 1: O(1)-RAM streaming integrity & SHA-256 computation via DigestStream
@@ -2043,6 +2329,15 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         async pull(controller) {
           try {
             const next = await gen.next();
+            if (missingPass2.sha !== null) {
+              releaseOnce();
+              controller.error(
+                new Error(
+                  `Missing referenced blob ${missingPass2.sha} during bundle export`,
+                ),
+              );
+              return;
+            }
             if (next.done) {
               releaseOnce();
               controller.close();

@@ -603,7 +603,7 @@ async function runSingleStatefulHistory(params: {
         message: `Direct commit ${step} on ${ref}`,
       };
       const signatures = onMain
-        ? await signPromoters(commitU as unknown as Record<string, unknown>, 1)
+        ? await signPromoters(commitU as unknown as Record<string, unknown>, quorumK)
         : [await mustSignEd25519(steward, "steward-1", commitU)];
       const commitArt: SignedArtifact = { ...commitU, signatures };
       const rpc = await postEvalJson<Result<{ seq: number; digest: string }, BedstoneError>>(

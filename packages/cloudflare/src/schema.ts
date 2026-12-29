@@ -51,6 +51,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     summary TEXT NOT NULL,
     author_ids_json TEXT NOT NULL,
     created_at INTEGER NOT NULL,
+    ingested_at INTEGER,
     ttl_ms INTEGER,
     target_ref TEXT,
     status TEXT NOT NULL,
@@ -120,7 +121,8 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     active_policy_json TEXT NOT NULL,
     active_policy_digest TEXT NOT NULL,
     policy_by_ref_json TEXT NOT NULL,
-    policy_digest_by_ref_json TEXT NOT NULL
+    policy_digest_by_ref_json TEXT NOT NULL,
+    expected_artifact_count INTEGER NOT NULL DEFAULT 0
   )`,
 
   // Derived projection: deduplicated policy snapshots keyed by inception/policy artifact digest
@@ -168,6 +170,28 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
 export function initializeSchema(sql: SqlStorage): void {
   for (const stmt of SCHEMA_STATEMENTS) {
     sql.exec(stmt);
+  }
+  const stageCols = sql
+    .exec<{ name: string }>("PRAGMA table_info(stages)")
+    .toArray()
+    .map((c) => c.name);
+  if (!stageCols.includes("ingested_at")) {
+    sql.exec("ALTER TABLE stages ADD COLUMN ingested_at INTEGER");
+    sql.exec(
+      "UPDATE stages SET ingested_at = COALESCE((SELECT a.created_at FROM artifacts a WHERE a.digest = stages.digest), created_at) WHERE ingested_at IS NULL",
+    );
+  }
+  const psCols = sql
+    .exec<{ name: string }>("PRAGMA table_info(policy_state)")
+    .toArray()
+    .map((c) => c.name);
+  if (!psCols.includes("expected_artifact_count")) {
+    sql.exec(
+      "ALTER TABLE policy_state ADD COLUMN expected_artifact_count INTEGER NOT NULL DEFAULT 0",
+    );
+    sql.exec(
+      "UPDATE policy_state SET expected_artifact_count = (SELECT COUNT(*) FROM artifacts) WHERE id = 1",
+    );
   }
 }
 

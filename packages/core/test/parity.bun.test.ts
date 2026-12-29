@@ -2,7 +2,11 @@ import { describe, expect, it } from "bun:test";
 import {
   buildWebAuthnChallenge,
   bytesToBase64Url,
+  canonicalPublicKeyFingerprint,
   canonicalizeJcs,
+  importEcdsaP256PublicKey,
+  importEd25519PublicKey,
+  validateSignerPublicKey,
   computeTreeDigest,
   createMemoryBlobStore,
   decodeBundle,
@@ -307,5 +311,59 @@ describe("@bedstone/core Bun runtime parity & verification suite", () => {
     });
     expect(rogueRes.ok).toBe(false);
     if (!rogueRes.ok) expect(rogueRes.error.code).toBe("SelfAuthorization");
+  });
+
+  it("M-3: agrees with Node 24 and workerd on canonical vs non-canonical P-256 and Ed25519 SPKI probe variants", async () => {
+    const p256 = (await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" },
+      true,
+      ["sign", "verify"],
+    )) as CryptoKeyPair;
+    const raw = new Uint8Array(await crypto.subtle.exportKey("raw", p256.publicKey));
+    const spki = new Uint8Array(await crypto.subtle.exportKey("spki", p256.publicKey));
+    const x = raw.subarray(1, 33);
+    const y = raw.subarray(33, 65);
+    const algId = spki.subarray(2, 23);
+    const cat = (...parts: Uint8Array[]) => {
+      const out = new Uint8Array(parts.reduce((s, p) => s + p.length, 0));
+      let off = 0;
+      for (const p of parts) {
+        out.set(p, off);
+        off += p.length;
+      }
+      return out;
+    };
+    const hybrid = cat(Uint8Array.of(0x06 | (y[31]! & 1)), x, y);
+    const compressed = cat(Uint8Array.of(0x02 | (y[31]! & 1)), x);
+    const fpJwk = canonicalPublicKeyFingerprint("webauthn-es256", {
+      kty: "EC",
+      crv: "P-256",
+      x: bytesToBase64Url(x),
+      y: bytesToBase64Url(y),
+    });
+    const fpStd = canonicalPublicKeyFingerprint("webauthn-es256", bytesToBase64Url(spki));
+    expect(fpJwk.ok && fpStd.ok && fpJwk.value === fpStd.value).toBe(true);
+    expect((await importEcdsaP256PublicKey(bytesToBase64Url(spki))).ok).toBe(true);
+
+    const badVariants = [
+      cat(Uint8Array.of(0x30, 0x59), algId, Uint8Array.of(0x03, 0x42, 0x00), hybrid),
+      cat(Uint8Array.of(0x30, 0x81, 0x59), algId, Uint8Array.of(0x03, 0x42, 0x00), raw),
+      cat(Uint8Array.of(0x30, 0x5a), algId, Uint8Array.of(0x03, 0x81, 0x42, 0x00), raw),
+      cat(spki, new Uint8Array(8)),
+      cat(Uint8Array.of(0x30, 0x39), algId, Uint8Array.of(0x03, 0x22, 0x00), compressed, new Uint8Array(30)),
+    ];
+    for (const bad of badVariants) {
+      const b64 = bytesToBase64Url(bad);
+      expect(validateSignerPublicKey("webauthn-es256", b64, "pk").ok).toBe(false);
+      expect(canonicalPublicKeyFingerprint("webauthn-es256", b64).ok).toBe(false);
+      expect((await importEcdsaP256PublicKey(b64)).ok).toBe(false);
+    }
+
+    const ed = await generateEd25519KeyPair();
+    const edSpki = new Uint8Array(await crypto.subtle.exportKey("spki", ed.publicKey));
+    expect(validateSignerPublicKey("ed25519", bytesToBase64Url(edSpki), "pk").ok).toBe(true);
+    const badEd = cat(edSpki, new Uint8Array(4));
+    expect(validateSignerPublicKey("ed25519", bytesToBase64Url(badEd), "pk").ok).toBe(false);
+    expect((await importEd25519PublicKey(bytesToBase64Url(badEd))).ok).toBe(false);
   });
 });

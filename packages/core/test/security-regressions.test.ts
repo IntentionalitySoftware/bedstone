@@ -1,18 +1,26 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_MAX_FUTURE_SKEW_MS,
+  MAX_STAGE_TTL_MS,
+  base64UrlToBytes,
   bytesToBase64Url,
   canonicalPublicKeyFingerprint,
   computeTreeDigest,
+  createFixedClock,
+  createMemoryBlobStore,
   decodeBundle,
   diffTrees,
   digestManifest,
   encodeBundle,
   formatBedstoneId,
   generateEd25519KeyPair,
+  importEcdsaP256PublicKey,
+  importEd25519PublicKey,
   sha256Hex,
   utf8Encode,
   validatePolicy,
   validateSignedArtifact,
+  validateSignerPublicKey,
   verifyArtifact,
   verifyRepository,
   type BlobStorePort,
@@ -20,6 +28,7 @@ import {
   type Policy,
   type SignedArtifact,
   type UnsignedArtifact,
+  type VerifiedRepoState,
 } from "../src/index.js";
 import {
   generateP256KeyPair,
@@ -915,5 +924,851 @@ describe("Security Review #1 Regressions (@bedstone/core)", () => {
     const decDup = await decodeBundle(dupBundle);
     expect(decDup.ok).toBe(false);
     if (!decDup.ok) expect(decDup.error.code).toBe("BindingMismatch");
+  });
+});
+
+describe("Security Review #2 Regressions (@bedstone/core, BEDS-11)", () => {
+  const T0 = 1_800_000_000_000;
+  const RP_ID = "bedstone.dev";
+
+  async function signMultiEd(
+    unsigned: UnsignedArtifact,
+    ...signers: Array<[string, GeneratedEd25519KeyPair]>
+  ): Promise<SignedArtifact> {
+    const signatures = [];
+    for (const [id, pair] of signers) {
+      signatures.push(await mustSignEd25519(pair, id, unsigned));
+    }
+    return { ...unsigned, signatures } as SignedArtifact;
+  }
+
+  function edSigner(
+    id: string,
+    pair: GeneratedEd25519KeyPair,
+    roles: Policy["signers"][string]["roles"],
+    extra: Partial<Policy["signers"][string]> = {},
+  ): Policy["signers"][string] {
+    return {
+      id,
+      algorithm: "ed25519",
+      public_key: pair.publicKeyBase64Url,
+      roles,
+      ...extra,
+    };
+  }
+
+  async function digestOf(a: SignedArtifact): Promise<string> {
+    const r = await digestManifest(a as unknown as Record<string, unknown>);
+    if (!r.ok) throw new Error(r.error.message);
+    return r.value;
+  }
+
+  it("C-1 (POC-C1): rejects revoked-key policy fork on ref 'policy' from pre-revocation parent in live & offline modes while allowing honest lineage updates", async () => {
+    const alice = await generateEd25519KeyPair();
+    const mallory = await generateEd25519KeyPair();
+    const blobs = createMemoryBlobStore();
+
+    const inc = await signMultiEd(
+      {
+        format: 1,
+        kind: "inception",
+        signed_at: T0,
+        rp_id: RP_ID,
+        allowed_origins: ["https://" + RP_ID],
+        policy: {
+          signers: {
+            alice: edSigner("alice", alice, ["promoter"]),
+            mallory: edSigner("mallory", mallory, ["promoter"]),
+          },
+          promotionQuorum: { k: 1 },
+        },
+      },
+      ["alice", alice],
+    );
+    const rInc = await verifyArtifact(
+      { artifact: inc, state: null },
+      { mode: "live", verifyBlobs: true, ports: { clock: createFixedClock(T0), blobs } },
+    );
+    expect(rInc.ok).toBe(true);
+    if (!rInc.ok) return;
+    let state: VerifiedRepoState = rInc.value.state;
+    const incDigest = rInc.value.entry.digest;
+
+    // Alice revokes Mallory on main
+    const revoke = await signMultiEd(
+      {
+        format: 1,
+        kind: "policy",
+        bedstone_id: state.bedstoneId,
+        ref: "main",
+        parents: [incDigest],
+        policy_ref: incDigest,
+        signed_at: T0 + 1000,
+        policy: {
+          signers: {
+            alice: edSigner("alice", alice, ["promoter"]),
+            mallory: edSigner("mallory", mallory, ["promoter"], {
+              revoked: true,
+              revokedAt: T0 + 1000,
+            }),
+          },
+          promotionQuorum: { k: 1 },
+        },
+        reason: "mallory compromised",
+      },
+      ["alice", alice],
+    );
+    const rRevoke = await verifyArtifact(
+      { artifact: revoke, state },
+      { mode: "live", verifyBlobs: true, ports: { clock: createFixedClock(T0 + 1000), blobs } },
+    );
+    expect(rRevoke.ok).toBe(true);
+    if (!rRevoke.ok) return;
+    state = rRevoke.value.state;
+    const revokeDigest = rRevoke.value.entry.digest;
+
+    // Exploit attempt: Mallory forks ref "policy" from pre-revocation inception
+    const evilFork = await signMultiEd(
+      {
+        format: 1,
+        kind: "policy",
+        bedstone_id: state.bedstoneId,
+        ref: "policy",
+        parents: [incDigest],
+        policy_ref: incDigest,
+        signed_at: T0 + 2000,
+        policy: {
+          signers: {
+            mallory: edSigner("mallory", mallory, ["promoter", "approver"]),
+          },
+          promotionQuorum: { k: 1 },
+        },
+        reason: "takeover",
+      },
+      ["mallory", mallory],
+    );
+    const rLiveEvil = await verifyArtifact(
+      { artifact: evilFork, state },
+      { mode: "live", verifyBlobs: true, ports: { clock: createFixedClock(T0 + 2000), blobs } },
+    );
+    expect(rLiveEvil.ok).toBe(false);
+    if (!rLiveEvil.ok) {
+      expect(rLiveEvil.error.code).toBe("HeadMismatch");
+    }
+
+    // Offline replay MUST also reject the forged policy fork
+    const rOfflineEvil = await verifyRepository(
+      { expectedBedstoneId: state.bedstoneId, artifacts: [inc, revoke, evilFork] },
+      { mode: "offline", verifyBlobs: true, ports: { blobs } },
+    );
+    expect(rOfflineEvil.ok).toBe(false);
+    if (!rOfflineEvil.ok) {
+      expect(rOfflineEvil.error.code).toBe("HeadMismatch");
+    }
+
+    // Honest follow-up policy on ref "policy" descending from activePolicyDigest (revokeDigest) succeeds
+    const honestPolicy = await signMultiEd(
+      {
+        format: 1,
+        kind: "policy",
+        bedstone_id: state.bedstoneId,
+        ref: "policy",
+        parents: [revokeDigest],
+        policy_ref: revokeDigest,
+        signed_at: T0 + 3000,
+        policy: state.activePolicy,
+        reason: "move policy lineage onto policy ref",
+      },
+      ["alice", alice],
+    );
+    const rHonest = await verifyArtifact(
+      { artifact: honestPolicy, state },
+      { mode: "live", verifyBlobs: true, ports: { clock: createFixedClock(T0 + 3000), blobs } },
+    );
+    expect(rHonest.ok).toBe(true);
+    if (!rHonest.ok) return;
+    expect(rHonest.value.state.activePolicyDigest).toBe(await digestOf(honestPolicy));
+
+    const rOfflineHonest = await verifyRepository(
+      { expectedBedstoneId: state.bedstoneId, artifacts: [inc, revoke, honestPolicy] },
+      { mode: "offline", verifyBlobs: true, ports: { blobs } },
+    );
+    expect(rOfflineHonest.ok).toBe(true);
+  });
+
+  it("C-1b (POC-C1b): policy rotated on 'policy' ref governs 'main' immediately (revoked key cannot commit or update policy on 'main'; honest commit inherits active policy)", async () => {
+    const alice = await generateEd25519KeyPair();
+    const mallory = await generateEd25519KeyPair();
+    const blobs = createMemoryBlobStore();
+
+    const basePolicy: Policy = {
+      signers: {
+        alice: edSigner("alice", alice, ["promoter"]),
+        mallory: edSigner("mallory", mallory, ["promoter"]),
+      },
+      promotionQuorum: { k: 1 },
+    };
+    const inc = await signMultiEd(
+      {
+        format: 1,
+        kind: "inception",
+        signed_at: T0,
+        rp_id: RP_ID,
+        allowed_origins: ["https://" + RP_ID],
+        policy: basePolicy,
+      },
+      ["alice", alice],
+    );
+    const rInc = await verifyArtifact(
+      { artifact: inc, state: null },
+      { mode: "live", verifyBlobs: true, ports: { clock: createFixedClock(T0), blobs } },
+    );
+    expect(rInc.ok).toBe(true);
+    if (!rInc.ok) return;
+    let state = rInc.value.state;
+    const incDigest = rInc.value.entry.digest;
+
+    // Revoke Mallory on dedicated "policy" ref
+    const revoke = await signMultiEd(
+      {
+        format: 1,
+        kind: "policy",
+        bedstone_id: state.bedstoneId,
+        ref: "policy",
+        parents: [incDigest],
+        policy_ref: incDigest,
+        signed_at: T0 + 1000,
+        policy: {
+          ...basePolicy,
+          signers: {
+            ...basePolicy.signers,
+            mallory: edSigner("mallory", mallory, ["promoter"], {
+              revoked: true,
+              revokedAt: T0 + 1000,
+            }),
+          },
+        },
+      },
+      ["alice", alice],
+    );
+    const rRevoke = await verifyArtifact(
+      { artifact: revoke, state },
+      { mode: "live", verifyBlobs: true, ports: { clock: createFixedClock(T0 + 1000), blobs } },
+    );
+    expect(rRevoke.ok).toBe(true);
+    if (!rRevoke.ok) return;
+    state = rRevoke.value.state;
+    const revokeDigest = rRevoke.value.entry.digest;
+
+    // Exploit 1: revoked key commits onto main -> MUST FAIL KeyRevoked (live & offline)
+    const evilTree = await makeTreeWithBlobs({ "spec/backdoor.md": "owned" });
+    for (const [k, v] of evilTree.blobs) await blobs.put(k, v);
+    const badCommit = await signMultiEd(
+      {
+        format: 1,
+        kind: "commit",
+        bedstone_id: state.bedstoneId,
+        ref: "main",
+        parents: [incDigest],
+        signed_at: T0 + 2000,
+        tree: evilTree.tree,
+        tree_digest: evilTree.treeDigest,
+        message: "post-revocation commit",
+      },
+      ["mallory", mallory],
+    );
+    const rBadCommitLive = await verifyArtifact(
+      { artifact: badCommit, state },
+      { mode: "live", verifyBlobs: true, ports: { clock: createFixedClock(T0 + 2000), blobs } },
+    );
+    expect(rBadCommitLive.ok).toBe(false);
+    if (!rBadCommitLive.ok) expect(rBadCommitLive.error.code).toBe("KeyRevoked");
+
+    const rBadCommitOffline = await verifyRepository(
+      { expectedBedstoneId: state.bedstoneId, artifacts: [inc, revoke, badCommit] },
+      { mode: "offline", verifyBlobs: true, ports: { blobs } },
+    );
+    expect(rBadCommitOffline.ok).toBe(false);
+    if (!rBadCommitOffline.ok) expect(rBadCommitOffline.error.code).toBe("KeyRevoked");
+
+    // Exploit 2: policy update on main from pre-revocation incDigest -> MUST FAIL HeadMismatch
+    const badPolicyOnMain = await signMultiEd(
+      {
+        format: 1,
+        kind: "policy",
+        bedstone_id: state.bedstoneId,
+        ref: "main",
+        parents: [incDigest],
+        signed_at: T0 + 2500,
+        policy: { signers: { mallory: edSigner("mallory", mallory, ["promoter"]) }, promotionQuorum: { k: 1 } },
+      },
+      ["mallory", mallory],
+    );
+    const rBadPol = await verifyArtifact(
+      { artifact: badPolicyOnMain, state },
+      { mode: "live", verifyBlobs: true, ports: { clock: createFixedClock(T0 + 2500), blobs } },
+    );
+    expect(rBadPol.ok).toBe(false);
+    if (!rBadPol.ok) expect(rBadPol.error.code).toBe("HeadMismatch");
+
+    // Honest flow: Alice commits on main -> authorized against activePolicy (revokeDigest) and records revokeDigest
+    const honestTree = await makeTreeWithBlobs({ "README.md": "honest" });
+    for (const [k, v] of honestTree.blobs) await blobs.put(k, v);
+    const honestCommit = await signMultiEd(
+      {
+        format: 1,
+        kind: "commit",
+        bedstone_id: state.bedstoneId,
+        ref: "main",
+        parents: [incDigest],
+        signed_at: T0 + 3000,
+        tree: honestTree.tree,
+        tree_digest: honestTree.treeDigest,
+        message: "honest commit on main",
+      },
+      ["alice", alice],
+    );
+    const rHonestCommit = await verifyArtifact(
+      { artifact: honestCommit, state },
+      { mode: "live", verifyBlobs: true, ports: { clock: createFixedClock(T0 + 3000), blobs } },
+    );
+    expect(rHonestCommit.ok).toBe(true);
+    if (!rHonestCommit.ok) return;
+    const honestCommitDigest = rHonestCommit.value.entry.digest;
+    expect(rHonestCommit.value.state.policyDigestAtArtifact[honestCommitDigest]).toBe(revokeDigest);
+    expect(rHonestCommit.value.state.policyDigestByRef["main"]).toBe(revokeDigest);
+
+    // Offline replay agrees 100%
+    const rOffline = await verifyRepository(
+      { expectedBedstoneId: state.bedstoneId, artifacts: [inc, revoke, honestCommit] },
+      { mode: "offline", verifyBlobs: true, ports: { blobs } },
+    );
+    expect(rOffline.ok).toBe(true);
+    if (rOffline.ok) {
+      expect(rOffline.value.policyDigestAtArtifact[honestCommitDigest]).toBe(revokeDigest);
+    }
+  });
+
+  it("M-1 (POC-C2): enforces promotionQuorum.k on direct commits to protected refs when k > 1", async () => {
+    const alice = await generateEd25519KeyPair();
+    const bob = await generateEd25519KeyPair();
+    const steward = await generateEd25519KeyPair();
+    const blobs = createMemoryBlobStore();
+
+    const inc = await signMultiEd(
+      {
+        format: 1,
+        kind: "inception",
+        signed_at: T0,
+        rp_id: RP_ID,
+        allowed_origins: ["https://" + RP_ID],
+        policy: {
+          signers: {
+            alice: edSigner("alice", alice, ["promoter"]),
+            bob: edSigner("bob", bob, ["promoter"]),
+            steward: edSigner("steward", steward, ["steward"]),
+          },
+          promotionQuorum: { k: 2, distinctFromAuthor: true },
+        },
+      },
+      ["alice", alice],
+      ["bob", bob],
+    );
+    const rInc = await verifyArtifact(
+      { artifact: inc, state: null },
+      { mode: "live", verifyBlobs: true, ports: { clock: createFixedClock(T0), blobs } },
+    );
+    expect(rInc.ok).toBe(true);
+    if (!rInc.ok) return;
+    const state = rInc.value.state;
+    const incDigest = rInc.value.entry.digest;
+
+    const tree = await makeTreeWithBlobs({ "canon/rules.md": "change" });
+    for (const [k, v] of tree.blobs) await blobs.put(k, v);
+
+    const commitMainU: UnsignedArtifact = {
+      format: 1,
+      kind: "commit",
+      bedstone_id: state.bedstoneId,
+      ref: "main",
+      parents: [incDigest],
+      signed_at: T0 + 30,
+      tree: tree.tree,
+      tree_digest: tree.treeDigest,
+      message: "direct commit on main",
+    };
+
+    // Solo commit on main -> QuorumNotMet
+    const rSolo = await verifyArtifact(
+      { artifact: await signMultiEd(commitMainU, ["alice", alice]), state },
+      { mode: "live", verifyBlobs: true, ports: { clock: createFixedClock(T0 + 30), blobs } },
+    );
+    expect(rSolo.ok).toBe(false);
+    if (!rSolo.ok) expect(rSolo.error.code).toBe("QuorumNotMet");
+
+    // 2-of-2 commit on main -> ACCEPTED
+    const rQuorum = await verifyArtifact(
+      { artifact: await signMultiEd(commitMainU, ["alice", alice], ["bob", bob]), state },
+      { mode: "live", verifyBlobs: true, ports: { clock: createFixedClock(T0 + 30), blobs } },
+    );
+    expect(rQuorum.ok).toBe(true);
+
+    // Non-protected ref still requires k=1
+    const commitDocs = await signMultiEd(
+      { ...commitMainU, ref: "docs", message: "docs commit" },
+      ["steward", steward],
+    );
+    const rDocs = await verifyArtifact(
+      { artifact: commitDocs, state },
+      { mode: "live", verifyBlobs: true, ports: { clock: createFixedClock(T0 + 30), blobs } },
+    );
+    expect(rDocs.ok).toBe(true);
+  });
+
+  it("M-2 (POC-C3): distinctFromAuthor rejects multi-parent merge promote smuggling promoter-authored tree entries while allowing clean merges", async () => {
+    const pat = await generateEd25519KeyPair();
+    const agent = await generateEd25519KeyPair();
+    const blobs = createMemoryBlobStore();
+
+    const inc = await signMultiEd(
+      {
+        format: 1,
+        kind: "inception",
+        signed_at: T0,
+        rp_id: RP_ID,
+        allowed_origins: ["https://" + RP_ID],
+        policy: {
+          signers: {
+            pat: edSigner("pat", pat, ["promoter"]),
+            agent: edSigner("agent", agent, ["stage"]),
+          },
+          promotionQuorum: { k: 1, distinctFromAuthor: true },
+          commitRolesByRef: { main: [] },
+        },
+      },
+      ["pat", pat],
+    );
+    const rInc = await verifyArtifact(
+      { artifact: inc, state: null },
+      { mode: "live", verifyBlobs: true, ports: { clock: createFixedClock(T0), blobs } },
+    );
+    expect(rInc.ok).toBe(true);
+    if (!rInc.ok) return;
+    let state = rInc.value.state;
+    const incDigest = rInc.value.entry.digest;
+
+    const t0 = await makeTreeWithBlobs({ "README.md": "v1 by agent", "existing.md": "kept" });
+    for (const [k, v] of t0.blobs) await blobs.put(k, v);
+    const s0 = await signMultiEd(
+      {
+        format: 1,
+        kind: "stage",
+        bedstone_id: state.bedstoneId,
+        policy_ref: incDigest,
+        stage_id: "s0",
+        base_commit: incDigest,
+        parents: [incDigest],
+        signed_at: T0 + 10,
+        tree: t0.tree,
+        tree_digest: t0.treeDigest,
+        summary: "s0",
+      },
+      ["agent", agent],
+    );
+    const rS0 = await verifyArtifact(
+      { artifact: s0, state },
+      { mode: "live", verifyBlobs: true, ports: { clock: createFixedClock(T0 + 10), blobs } },
+    );
+    expect(rS0.ok).toBe(true);
+    if (!rS0.ok) return;
+    state = rS0.value.state;
+
+    const p0 = await signMultiEd(
+      {
+        format: 1,
+        kind: "promote",
+        bedstone_id: state.bedstoneId,
+        ref: "main",
+        parents: [incDigest],
+        signed_at: T0 + 20,
+        stage_digest: rS0.value.entry.digest,
+        tree_digest: t0.treeDigest,
+      },
+      ["pat", pat],
+    );
+    const rP0 = await verifyArtifact(
+      { artifact: p0, state },
+      { mode: "live", verifyBlobs: true, ports: { clock: createFixedClock(T0 + 20), blobs } },
+    );
+    expect(rP0.ok).toBe(true);
+    if (!rP0.ok) return;
+    state = rP0.value.state;
+    const headDigest = rP0.value.entry.digest;
+
+    // Agent proposes s1 based on incDigest adding agent-only file
+    const t1 = await makeTreeWithBlobs({ "agent-feature.md": "feature by agent" });
+    for (const [k, v] of t1.blobs) await blobs.put(k, v);
+    const s1 = await signMultiEd(
+      {
+        format: 1,
+        kind: "stage",
+        bedstone_id: state.bedstoneId,
+        policy_ref: incDigest,
+        stage_id: "s1",
+        base_commit: incDigest,
+        parents: [incDigest],
+        signed_at: T0 + 30,
+        tree: t1.tree,
+        tree_digest: t1.treeDigest,
+        summary: "s1",
+      },
+      ["agent", agent],
+    );
+    const rS1 = await verifyArtifact(
+      { artifact: s1, state },
+      { mode: "live", verifyBlobs: true, ports: { clock: createFixedClock(T0 + 30), blobs } },
+    );
+    expect(rS1.ok).toBe(true);
+    if (!rS1.ok) return;
+    state = rS1.value.state;
+    const s1Digest = rS1.value.entry.digest;
+
+    // Exploit: Pat tries to smuggle "policy/override.md" into a merge promote
+    const smuggled = await makeTreeWithBlobs({
+      "README.md": "v1 by agent",
+      "agent-feature.md": "feature by agent",
+      "policy/override.md": "written only by pat",
+    });
+    for (const [k, v] of smuggled.blobs) await blobs.put(k, v);
+    const evilMerge = await signMultiEd(
+      {
+        format: 1,
+        kind: "promote",
+        bedstone_id: state.bedstoneId,
+        ref: "main",
+        parents: [headDigest, incDigest],
+        signed_at: T0 + 50,
+        stage_digest: s1Digest,
+        tree: smuggled.tree,
+        tree_digest: smuggled.treeDigest,
+        message: "smuggled merge",
+      },
+      ["pat", pat],
+    );
+    const rEvil = await verifyArtifact(
+      { artifact: evilMerge, state },
+      { mode: "live", verifyBlobs: true, ports: { clock: createFixedClock(T0 + 50), blobs } },
+    );
+    expect(rEvil.ok).toBe(false);
+    if (!rEvil.ok) {
+      expect(rEvil.error.code).toBe("BindingMismatch");
+      expect(rEvil.error.field).toBe("tree");
+    }
+
+    // Honest clean merge combining verbatim entries from headDigest + s1.tree -> ACCEPTED
+    const cleanMerged = await makeTreeWithBlobs({
+      "README.md": "v1 by agent",
+      "existing.md": "kept",
+      "agent-feature.md": "feature by agent",
+    });
+    const honestMerge = await signMultiEd(
+      {
+        format: 1,
+        kind: "promote",
+        bedstone_id: state.bedstoneId,
+        ref: "main",
+        parents: [headDigest, incDigest],
+        signed_at: T0 + 60,
+        stage_digest: s1Digest,
+        tree: cleanMerged.tree,
+        tree_digest: cleanMerged.treeDigest,
+        message: "clean merge",
+      },
+      ["pat", pat],
+    );
+    const rClean = await verifyArtifact(
+      { artifact: honestMerge, state },
+      { mode: "live", verifyBlobs: true, ports: { clock: createFixedClock(T0 + 60), blobs } },
+    );
+    expect(rClean.ok).toBe(true);
+  });
+
+  it("M-3 (POC-C4 & SPKI probe): rejects all non-canonical P-256 and Ed25519 SPKI encodings with InvalidManifest", async () => {
+    const p256 = await generateP256KeyPair();
+    const rawRes = base64UrlToBytes(p256.publicKeyRawBase64Url);
+    const spkiRes = base64UrlToBytes(p256.publicKeySpkiBase64Url);
+    expect(rawRes.ok && spkiRes.ok).toBe(true);
+    if (!rawRes.ok || !spkiRes.ok) return;
+    const raw = rawRes.value;
+    const spki = spkiRes.value;
+    const x = raw.subarray(1, 33);
+    const y = raw.subarray(33, 65);
+    const algId = spki.subarray(2, 23);
+    const cat = (...parts: Uint8Array[]) => {
+      const out = new Uint8Array(parts.reduce((s, p) => s + p.length, 0));
+      let off = 0;
+      for (const p of parts) {
+        out.set(p, off);
+        off += p.length;
+      }
+      return out;
+    };
+
+    const hybrid = cat(Uint8Array.of(0x06 | (y[31]! & 1)), x, y);
+    const compressed = cat(Uint8Array.of(0x02 | (y[31]! & 1)), x);
+    const badP256Variants: Record<string, Uint8Array> = {
+      hybridPoint: cat(Uint8Array.of(0x30, 0x59), algId, Uint8Array.of(0x03, 0x42, 0x00), hybrid),
+      berOuterLongLen: cat(Uint8Array.of(0x30, 0x81, 0x59), algId, Uint8Array.of(0x03, 0x42, 0x00), raw),
+      berBitStringLongLen: cat(Uint8Array.of(0x30, 0x5a), algId, Uint8Array.of(0x03, 0x81, 0x42, 0x00), raw),
+      trailingGarbage: cat(spki, new Uint8Array(8)),
+      compressedPadded: cat(Uint8Array.of(0x30, 0x39), algId, Uint8Array.of(0x03, 0x22, 0x00), compressed, new Uint8Array(30)),
+    };
+
+    // Standard canonical forms all succeed and produce the exact same fingerprint
+    const fpJwk = canonicalPublicKeyFingerprint("webauthn-es256", p256.publicKeyJwk);
+    const fpRaw = canonicalPublicKeyFingerprint("webauthn-es256", p256.publicKeyRawBase64Url);
+    const fpStd = canonicalPublicKeyFingerprint("webauthn-es256", p256.publicKeySpkiBase64Url);
+    expect(fpJwk.ok && fpRaw.ok && fpStd.ok).toBe(true);
+    if (fpJwk.ok && fpRaw.ok && fpStd.ok) {
+      expect(fpRaw.value).toBe(fpJwk.value);
+      expect(fpStd.value).toBe(fpJwk.value);
+    }
+    expect((await importEcdsaP256PublicKey(p256.publicKeySpkiBase64Url)).ok).toBe(true);
+
+    // Every non-canonical P-256 SPKI variant is rejected everywhere with InvalidManifest
+    for (const [_name, bytes] of Object.entries(badP256Variants)) {
+      const b64 = bytesToBase64Url(bytes);
+      const val = validateSignerPublicKey("webauthn-es256", b64, "pk");
+      expect(val.ok).toBe(false);
+      if (!val.ok) expect(val.error.code).toBe("InvalidManifest");
+
+      const fp = canonicalPublicKeyFingerprint("webauthn-es256", b64);
+      expect(fp.ok).toBe(false);
+      if (!fp.ok) expect(fp.error.code).toBe("InvalidManifest");
+
+      const imp = await importEcdsaP256PublicKey(b64);
+      expect(imp.ok).toBe(false);
+      if (!imp.ok) expect(imp.error.code).toBe("InvalidManifest");
+
+      const polRes = validatePolicy({
+        signers: {
+          p1: { id: "p1", algorithm: "webauthn-es256", public_key: p256.publicKeyJwk, roles: ["promoter"] },
+          p2: { id: "p2", algorithm: "webauthn-es256", public_key: b64, roles: ["promoter"] },
+        },
+        promotionQuorum: { k: 2 },
+      });
+      expect(polRes.ok).toBe(false);
+      if (!polRes.ok) expect(polRes.error.code).toBe("InvalidManifest");
+    }
+
+    // Ed25519 non-canonical SPKI variants are also rejected everywhere with InvalidManifest
+    const ed = await generateEd25519KeyPair();
+    const edSpki = new Uint8Array(await crypto.subtle.exportKey("spki", ed.publicKey));
+    const edRaw = new Uint8Array(await crypto.subtle.exportKey("raw", ed.publicKey));
+    const badEdSpkiPrefix = new Uint8Array(edSpki);
+    badEdSpkiPrefix[0] = 0x31; // wrong outer tag
+    const badEdLongLen = cat(Uint8Array.of(0x30, 0x81, 0x2a), edSpki.subarray(2));
+    const badEdTrailing = cat(edSpki, new Uint8Array(4));
+
+    const edFpJwk = canonicalPublicKeyFingerprint("ed25519", ed.publicKeyJwk);
+    const edFpStd = canonicalPublicKeyFingerprint("ed25519", bytesToBase64Url(edSpki));
+    expect(edFpJwk.ok && edFpStd.ok && edFpJwk.value === edFpStd.value).toBe(true);
+    expect(edRaw.byteLength).toBe(32);
+
+    for (const badBytes of [badEdSpkiPrefix, badEdLongLen, badEdTrailing]) {
+      const b64 = bytesToBase64Url(badBytes);
+      const val = validateSignerPublicKey("ed25519", b64, "pk");
+      expect(val.ok).toBe(false);
+      if (!val.ok) expect(val.error.code).toBe("InvalidManifest");
+      const fp = canonicalPublicKeyFingerprint("ed25519", b64);
+      expect(fp.ok).toBe(false);
+      const imp = await importEd25519PublicKey(b64);
+      expect(imp.ok).toBe(false);
+    }
+  });
+
+  it("L-1 (POC-C5): commit creating a new ref parented on a stage cannot bypass pathRules", async () => {
+    const pat = await generateEd25519KeyPair();
+    const carl = await generateEd25519KeyPair();
+    const blobs = createMemoryBlobStore();
+
+    const inc = await signMultiEd(
+      {
+        format: 1,
+        kind: "inception",
+        signed_at: T0,
+        rp_id: RP_ID,
+        allowed_origins: ["https://" + RP_ID],
+        policy: {
+          signers: {
+            pat: edSigner("pat", pat, ["promoter"]),
+            carl: edSigner("carl", carl, ["contributor"]),
+          },
+          promotionQuorum: { k: 1 },
+          pathRules: [{ prefix: "secrets/", allowedRoles: ["promoter"] }],
+        },
+      },
+      ["pat", pat],
+    );
+    const rInc = await verifyArtifact(
+      { artifact: inc, state: null },
+      { mode: "live", verifyBlobs: true, ports: { clock: createFixedClock(T0), blobs } },
+    );
+    expect(rInc.ok).toBe(true);
+    if (!rInc.ok) return;
+    let state = rInc.value.state;
+    const incDigest = rInc.value.entry.digest;
+
+    const t = await makeTreeWithBlobs({ "secrets/deploy-key": "attacker" });
+    for (const [k, v] of t.blobs) await blobs.put(k, v);
+
+    const stage = await signMultiEd(
+      {
+        format: 1,
+        kind: "stage",
+        bedstone_id: state.bedstoneId,
+        policy_ref: incDigest,
+        stage_id: "x",
+        base_commit: incDigest,
+        parents: [incDigest],
+        signed_at: T0 + 20,
+        tree: t.tree,
+        tree_digest: t.treeDigest,
+        summary: "x",
+      },
+      ["carl", carl],
+    );
+    const rStage = await verifyArtifact(
+      { artifact: stage, state },
+      { mode: "live", verifyBlobs: true, ports: { clock: createFixedClock(T0 + 20), blobs } },
+    );
+    expect(rStage.ok).toBe(true);
+    if (!rStage.ok) return;
+    state = rStage.value.state;
+
+    const bypass = await signMultiEd(
+      {
+        format: 1,
+        kind: "commit",
+        bedstone_id: state.bedstoneId,
+        ref: "release",
+        parents: [rStage.value.entry.digest],
+        signed_at: T0 + 30,
+        tree: t.tree,
+        tree_digest: t.treeDigest,
+        message: "bypass attempt",
+      },
+      ["carl", carl],
+    );
+    const rBypass = await verifyArtifact(
+      { artifact: bypass, state },
+      { mode: "live", verifyBlobs: true, ports: { clock: createFixedClock(T0 + 30), blobs } },
+    );
+    expect(rBypass.ok).toBe(false);
+    if (!rBypass.ok) expect(rBypass.error.code).toBe("InsufficientRole");
+  });
+
+  it("L-5 & L-6: rejects ttl_ms > MAX_STAGE_TTL_MS with InvalidManifest and rejects far-future signed_at in live mode with BindingMismatch", async () => {
+    const alice = await generateEd25519KeyPair();
+    const empty = await makeTreeWithBlobs({});
+    const inc = await signMultiEd(
+      {
+        format: 1,
+        kind: "inception",
+        signed_at: T0,
+        rp_id: RP_ID,
+        allowed_origins: ["https://" + RP_ID],
+        policy: {
+          signers: { alice: edSigner("alice", alice, ["promoter", "stage"]) },
+          promotionQuorum: { k: 1 },
+        },
+      },
+      ["alice", alice],
+    );
+    const rInc = await verifyArtifact(
+      { artifact: inc, state: null },
+      { mode: "live", ports: { clock: createFixedClock(T0) } },
+    );
+    expect(rInc.ok).toBe(true);
+    if (!rInc.ok) return;
+    const state = rInc.value.state;
+    const incDigest = rInc.value.entry.digest;
+
+    // L-5: MAX_SAFE_INTEGER ttl_ms rejected at validation
+    const hugeTtlStage = await signMultiEd(
+      {
+        format: 1,
+        kind: "stage",
+        bedstone_id: state.bedstoneId,
+        policy_ref: incDigest,
+        stage_id: "huge-ttl",
+        base_commit: incDigest,
+        parents: [incDigest],
+        signed_at: T0 + 10,
+        tree: empty.tree,
+        tree_digest: empty.treeDigest,
+        summary: "huge",
+        ttl_ms: Number.MAX_SAFE_INTEGER,
+      },
+      ["alice", alice],
+    );
+    const vHuge = validateSignedArtifact(hugeTtlStage);
+    expect(vHuge.ok).toBe(false);
+    if (!vHuge.ok) expect(vHuge.error.code).toBe("InvalidManifest");
+
+    // Exact MAX_STAGE_TTL_MS is valid
+    const maxOkStage = await signMultiEd(
+      {
+        format: 1,
+        kind: "stage",
+        bedstone_id: state.bedstoneId,
+        policy_ref: incDigest,
+        stage_id: "max-ok",
+        base_commit: incDigest,
+        parents: [incDigest],
+        signed_at: T0 + 10,
+        tree: empty.tree,
+        tree_digest: empty.treeDigest,
+        summary: "max-ok",
+        ttl_ms: MAX_STAGE_TTL_MS,
+      },
+      ["alice", alice],
+    );
+    expect(validateSignedArtifact(maxOkStage).ok).toBe(true);
+
+    // L-6: signed_at beyond clock.now() + DEFAULT_MAX_FUTURE_SKEW_MS rejected in live mode
+    const farFutureStage = await signMultiEd(
+      {
+        format: 1,
+        kind: "stage",
+        bedstone_id: state.bedstoneId,
+        policy_ref: incDigest,
+        stage_id: "future",
+        base_commit: incDigest,
+        parents: [incDigest],
+        signed_at: T0 + DEFAULT_MAX_FUTURE_SKEW_MS + 1,
+        tree: empty.tree,
+        tree_digest: empty.treeDigest,
+        summary: "future",
+        ttl_ms: 1000,
+      },
+      ["alice", alice],
+    );
+    const rFutureLive = await verifyArtifact(
+      { artifact: farFutureStage, state },
+      { mode: "live", ports: { clock: createFixedClock(T0) } },
+    );
+    expect(rFutureLive.ok).toBe(false);
+    if (!rFutureLive.ok) {
+      expect(rFutureLive.error.code).toBe("BindingMismatch");
+      expect(rFutureLive.error.field).toBe("signed_at");
+    }
+
+    // Offline mode still verifies without live clock skew rejection
+    const rFutureOffline = await verifyArtifact(
+      { artifact: farFutureStage, state },
+      { mode: "offline" },
+    );
+    expect(rFutureOffline.ok).toBe(true);
   });
 });

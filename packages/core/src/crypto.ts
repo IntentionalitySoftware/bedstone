@@ -92,6 +92,14 @@ export async function importEd25519PublicKeyBase64Url(
   publicKeyBase64Url: string,
   cryptoPort?: CryptoPort,
 ): Promise<Result<CryptoKey, BedstoneError>> {
+  const validRes = validateSignerPublicKey(
+    "ed25519",
+    publicKeyBase64Url,
+    "public_key",
+  );
+  if (!validRes.ok) {
+    return validRes;
+  }
   const bytesRes = base64UrlToBytes(publicKeyBase64Url);
   if (!bytesRes.ok) {
     return bytesRes;
@@ -137,6 +145,14 @@ export async function importEcdsaP256PublicKeyBase64Url(
   publicKeyBase64Url: string,
   cryptoPort?: CryptoPort,
 ): Promise<Result<CryptoKey, BedstoneError>> {
+  const validRes = validateSignerPublicKey(
+    "webauthn-es256",
+    publicKeyBase64Url,
+    "public_key",
+  );
+  if (!validRes.ok) {
+    return validRes;
+  }
   const bytesRes = base64UrlToBytes(publicKeyBase64Url);
   if (!bytesRes.ok) {
     return bytesRes;

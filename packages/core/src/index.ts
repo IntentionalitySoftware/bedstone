@@ -137,6 +137,7 @@ export {
 } from "./crypto.js";
 
 export {
+  MAX_STAGE_TTL_MS,
   canonicalPublicKeyFingerprint,
   isValidOriginForRpId,
   isValidRpId,
@@ -164,6 +165,7 @@ export {
 } from "./reducer.js";
 
 export {
+  DEFAULT_MAX_FUTURE_SKEW_MS,
   verifyArtifact,
   verifyArtifactIncremental,
   verifyRepository,

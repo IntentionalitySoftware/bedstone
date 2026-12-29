@@ -1,10 +1,19 @@
-import { env, SELF, runInDurableObject } from "cloudflare:test";
+import { env, SELF, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import {
+  base64UrlToBytes,
   bytesToBase64Url,
+  canonicalPublicKeyFingerprint,
   createFixedClock,
+  decodeBundle,
   digestManifest,
   formatBedstoneId,
+  importEcdsaP256PublicKey,
+  importEd25519PublicKey,
+  validateSignerPublicKey,
+  verifyRepository,
+  type AlertManifestUnsigned,
+  type CommitManifestUnsigned,
   type InceptionManifestUnsigned,
   type NoteManifestUnsigned,
   type PolicyManifestUnsigned,
@@ -20,6 +29,7 @@ import {
 } from "../src/index.js";
 import {
   generateEd25519KeyPair,
+  generateP256KeyPair,
   makeLargeTextBlob,
   makeTreeWithBlobs,
   mintTestToken,
@@ -1057,5 +1067,620 @@ describe("Security Review #1 Regressions (@bedstone/cloudflare)", () => {
       expect(cleanRes.value.divergenceDetected).toBe(false);
       expect(cleanRes.value.divergentFields).toEqual([]);
     }
+  });
+});
+
+describe("Security Review #2 Regressions (@bedstone/cloudflare, BEDS-11)", () => {
+  async function httpJson(
+    method: string,
+    repoKey: string,
+    path: string,
+    token: string | undefined,
+    body?: unknown,
+  ) {
+    const res = await SELF.fetch(`https://bedstone.test/repos/${repoKey}${path}`, {
+      method,
+      headers: {
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+        ...(body !== undefined ? { "content-type": "application/json" } : {}),
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    const text = await res.text();
+    let json: any = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      /* non-json */
+    }
+    return { status: res.status, json, text, headers: res.headers };
+  }
+
+  function b64Blobs(blobs: Record<string, Uint8Array>): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(blobs)) out[k] = bytesToBase64Url(v);
+    return out;
+  }
+
+  async function offlineVerifyBundle(ndjson: string) {
+    const decoded = await decodeBundle(ndjson);
+    if (!decoded.ok) return decoded;
+    return verifyRepository(
+      {
+        expectedBedstoneId: decoded.value.bedstoneId,
+        artifacts: decoded.value.records.map((r) => ({
+          rawJson: r.rawJson,
+          expectedDigest: r.digest,
+        })),
+      },
+      { mode: "offline", verifyBlobs: true, ports: { blobs: decoded.value.blobStore } },
+    );
+  }
+
+  it("C-1 (POC-W1): rejects revoked-key policy fork on ref 'policy' and post-revocation commit on 'main' over public HTTP ingress", async () => {
+    const repoKey = "reg2-c1-policy-fork";
+    const t0 = Date.now() - 60_000;
+    const alice = await generateEd25519KeyPair();
+    const mallory = await generateEd25519KeyPair();
+    const incU: InceptionManifestUnsigned = {
+      format: 1,
+      kind: "inception",
+      signed_at: t0,
+      rp_id: "bedstone.dev",
+      allowed_origins: ["https://bedstone.dev"],
+      policy: {
+        signers: {
+          alice: { id: "alice", algorithm: "ed25519", public_key: alice.publicKeyBase64Url, roles: ["promoter"] },
+          mallory: { id: "mallory", algorithm: "ed25519", public_key: mallory.publicKeyBase64Url, roles: ["promoter"] },
+        },
+        promotionQuorum: { k: 1 },
+      },
+    };
+    const inc = { ...incU, signatures: [await mustSignEd25519(alice, "alice", incU)] };
+    const incDigestRes = await digestManifest(inc as unknown as Record<string, unknown>);
+    if (!incDigestRes.ok) throw new Error(incDigestRes.error.message);
+    const incDigest = incDigestRes.value;
+    const bedstoneId = formatBedstoneId(incDigest);
+    const aliceTok = await mintTestToken(bedstoneId, ["read", "stage", "append", "promote"], { keyId: "alice", ttlMs: 600_000 });
+    const malloryTok = await mintTestToken(bedstoneId, ["read", "promote", "append"], { keyId: "mallory", ttlMs: 600_000 });
+
+    expect((await httpJson("POST", repoKey, "/inception", aliceTok, { artifact: inc })).status).toBe(201);
+
+    // Alice revokes Mallory on main
+    const revokeU: PolicyManifestUnsigned = {
+      format: 1,
+      kind: "policy",
+      bedstone_id: bedstoneId,
+      ref: "main",
+      parents: [incDigest],
+      policy_ref: incDigest,
+      signed_at: t0 + 1000,
+      policy: {
+        signers: {
+          alice: { id: "alice", algorithm: "ed25519", public_key: alice.publicKeyBase64Url, roles: ["promoter"] },
+          mallory: { id: "mallory", algorithm: "ed25519", public_key: mallory.publicKeyBase64Url, roles: ["promoter"], revoked: true, revokedAt: t0 + 1000 },
+        },
+        promotionQuorum: { k: 1 },
+      },
+      reason: "revoke mallory",
+    };
+    const revoke = { ...revokeU, signatures: [await mustSignEd25519(alice, "alice", revokeU)] };
+    const revokeDigestRes = await digestManifest(revoke as unknown as Record<string, unknown>);
+    if (!revokeDigestRes.ok) throw new Error(revokeDigestRes.error.message);
+    const revokeDigest = revokeDigestRes.value;
+    expect((await httpJson("POST", repoKey, "/artifacts", aliceTok, { artifact: revoke })).status).toBe(201);
+
+    // Mallory tries to fork ref "policy" from pre-revocation inception -> MUST FAIL HeadMismatch (HTTP 409)
+    const evilU: PolicyManifestUnsigned = {
+      format: 1,
+      kind: "policy",
+      bedstone_id: bedstoneId,
+      ref: "policy",
+      parents: [incDigest],
+      policy_ref: incDigest,
+      signed_at: t0 + 2000,
+      policy: {
+        signers: {
+          mallory: { id: "mallory", algorithm: "ed25519", public_key: mallory.publicKeyBase64Url, roles: ["promoter", "approver"] },
+        },
+        promotionQuorum: { k: 1 },
+      },
+      reason: "takeover",
+    };
+    const evil = { ...evilU, signatures: [await mustSignEd25519(mallory, "mallory", evilU)] };
+    const evilRes = await httpJson("POST", repoKey, "/artifacts", malloryTok, { artifact: evil });
+    expect(evilRes.status).toBe(409);
+    expect(evilRes.json.ok).toBe(false);
+    expect(evilRes.json.error.code).toBe("HeadMismatch");
+
+    // Active policy remains Alice's revocation
+    const st = await httpJson("GET", repoKey, "/state", aliceTok);
+    expect(st.json.value.activePolicyDigest).toBe(revokeDigest);
+    expect(st.json.value.activePolicy.signers.mallory.revoked).toBe(true);
+
+    // Verify-and-rebuild & offline bundle stay clean
+    const rebuild = await httpJson("POST", repoKey, "/verify-and-rebuild", aliceTok);
+    expect(rebuild.status).toBe(200);
+    expect(rebuild.json.value.divergenceDetected).toBe(false);
+
+    const bundle = await httpJson("GET", repoKey, "/bundle", aliceTok);
+    expect(bundle.status).toBe(200);
+    const offline = await offlineVerifyBundle(bundle.text);
+    expect(offline.ok).toBe(true);
+  });
+
+  it("H-1 (POC-W2): gcStages fixed-point closure protects transitive parents of surviving stages so verifyAndRebuild and offline bundle stay valid", async () => {
+    const repoKey = "reg2-h1-gc-fixed-point";
+    const t0 = Date.now() - 60_000;
+    const repo = await setupRepo(repoKey, t0, ["read", "stage", "append", "promote"], 600_000);
+
+    const mkStage = async (id: string, base: string, signedAt: number, ttl?: number) => {
+      const t = await makeTreeWithBlobs({ [`proposal-${id}.md`]: `content ${id}` });
+      const u: StageManifestUnsigned = {
+        format: 1,
+        kind: "stage",
+        bedstone_id: repo.bedstoneId,
+        policy_ref: repo.incDigest,
+        stage_id: id,
+        base_commit: base,
+        parents: [base],
+        signed_at: signedAt,
+        tree: t.tree,
+        tree_digest: t.treeDigest,
+        summary: id,
+        ...(ttl !== undefined ? { ttl_ms: ttl } : {}),
+      };
+      const art = { ...u, signatures: [await mustSignEd25519(repo.agent, "agent", u)] };
+      const res = await httpJson("POST", repoKey, "/artifacts", repo.agentToken, {
+        artifact: art,
+        blobs: b64Blobs(t.blobs),
+      });
+      expect(res.status).toBe(201);
+      return res.json.value.digest as string;
+    };
+
+    // Chain S1(expired) <- S2(expired) <- S3(permanent)
+    const s1 = await mkStage("s1", repo.incDigest, t0 + 10, 1);
+    const s2 = await mkStage("s2", s1, t0 + 20, 1);
+    const s3 = await mkStage("s3", s2, t0 + 30);
+
+    // Also create a separate expired chain E1(expired) <- E2(expired) with NO permanent child
+    const e1 = await mkStage("e1", repo.incDigest, t0 + 40, 1);
+    const e2 = await mkStage("e2", e1, t0 + 50, 1);
+
+    const alarmRan = await runDurableObjectAlarm(repo.stub);
+    expect(alarmRan).toBe(true);
+    const gcRes = await repo.stub.gcStages({ token: repo.token, nowMs: Date.now() + 60_000 });
+    expect(gcRes.ok).toBe(true);
+    if (!gcRes.ok) return;
+    // S1, S2, S3 must ALL survive; E1 and E2 must BOTH be gone after alarm + GC!
+    const stAfter = await httpJson("GET", repoKey, "/state", repo.token);
+    const remainingStages = Object.keys(stAfter.json.value.stages);
+    expect(remainingStages).toContain(s1);
+    expect(remainingStages).toContain(s2);
+    expect(remainingStages).toContain(s3);
+    expect(remainingStages).not.toContain(e1);
+    expect(remainingStages).not.toContain(e2);
+
+    const rebuild = await httpJson("POST", repoKey, "/verify-and-rebuild", repo.token);
+    expect(rebuild.status).toBe(200);
+    expect(rebuild.json.value.divergenceDetected).toBe(false);
+
+    const bundle = await httpJson("GET", repoKey, "/bundle", repo.token);
+    expect(bundle.status).toBe(200);
+    const offline = await offlineVerifyBundle(bundle.text);
+    expect(offline.ok).toBe(true);
+  });
+
+  it("M-3 (POC-W4): workerd agrees 100% with Node and Bun on rejecting all non-canonical P-256 and Ed25519 SPKI encodings", async () => {
+    const key = await generateP256KeyPair();
+    const rawRes = base64UrlToBytes(key.publicKeyRawBase64Url);
+    const spkiRes = base64UrlToBytes(key.publicKeySpkiBase64Url);
+    expect(rawRes.ok && spkiRes.ok).toBe(true);
+    if (!rawRes.ok || !spkiRes.ok) return;
+    const raw = rawRes.value;
+    const spki = spkiRes.value;
+    const x = raw.subarray(1, 33);
+    const y = raw.subarray(33, 65);
+    const algId = spki.subarray(2, 23);
+    const cat = (...parts: Uint8Array[]) => {
+      const out = new Uint8Array(parts.reduce((s, p) => s + p.length, 0));
+      let off = 0;
+      for (const p of parts) {
+        out.set(p, off);
+        off += p.length;
+      }
+      return out;
+    };
+    const hybrid = cat(Uint8Array.of(0x06 | (y[31]! & 1)), x, y);
+    const compressed = cat(Uint8Array.of(0x02 | (y[31]! & 1)), x);
+
+    const fpJwk = canonicalPublicKeyFingerprint("webauthn-es256", key.publicKeyJwk);
+    const fpStd = canonicalPublicKeyFingerprint("webauthn-es256", key.publicKeySpkiBase64Url);
+    expect(fpJwk.ok && fpStd.ok && fpJwk.value === fpStd.value).toBe(true);
+    expect((await importEcdsaP256PublicKey(key.publicKeySpkiBase64Url)).ok).toBe(true);
+
+    const badVariants = [
+      cat(Uint8Array.of(0x30, 0x59), algId, Uint8Array.of(0x03, 0x42, 0x00), hybrid),
+      cat(Uint8Array.of(0x30, 0x81, 0x59), algId, Uint8Array.of(0x03, 0x42, 0x00), raw),
+      cat(Uint8Array.of(0x30, 0x5a), algId, Uint8Array.of(0x03, 0x81, 0x42, 0x00), raw),
+      cat(spki, new Uint8Array(8)),
+      cat(Uint8Array.of(0x30, 0x39), algId, Uint8Array.of(0x03, 0x22, 0x00), compressed, new Uint8Array(30)),
+    ];
+    for (const bad of badVariants) {
+      const b64 = bytesToBase64Url(bad);
+      expect(validateSignerPublicKey("webauthn-es256", b64, "pk").ok).toBe(false);
+      expect(canonicalPublicKeyFingerprint("webauthn-es256", b64).ok).toBe(false);
+      expect((await importEcdsaP256PublicKey(b64)).ok).toBe(false);
+    }
+
+    const ed = await generateEd25519KeyPair();
+    const edSpki = new Uint8Array(await crypto.subtle.exportKey("spki", ed.publicKey));
+    expect(validateSignerPublicKey("ed25519", bytesToBase64Url(edSpki), "pk").ok).toBe(true);
+    const badEd = cat(edSpki, new Uint8Array(4));
+    expect(validateSignerPublicKey("ed25519", bytesToBase64Url(badEd), "pk").ok).toBe(false);
+    expect((await importEd25519PublicKey(bytesToBase64Url(badEd))).ok).toBe(false);
+  });
+
+  it("M-4 (POC-W6): verifyAndRebuild fails closed with CorruptProjection if an authoritative artifact row is deleted out of band", async () => {
+    const repoKey = "reg2-m4-row-deletion";
+    const t0 = Date.now() - 60_000;
+    const repo = await setupRepo(repoKey, t0, ["read", "stage", "append", "promote"], 600_000);
+
+    const alertU: AlertManifestUnsigned = {
+      format: 1,
+      kind: "alert",
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.incDigest,
+      parents: [repo.incDigest],
+      signed_at: t0 + 10,
+      severity: "critical",
+      code: "KEY_LEAK",
+      message: "promoter key leaked",
+      target_digests: [repo.incDigest],
+    };
+    const alert = { ...alertU, signatures: [await mustSignEd25519(repo.founder, "founder", alertU)] };
+    const alertRes = await httpJson("POST", repoKey, "/artifacts", repo.token, { artifact: alert });
+    expect(alertRes.status).toBe(201);
+    const alertDigest = alertRes.json.value.digest as string;
+
+    // Tamper authoritative SQLite table by deleting the alert row
+    await runInDurableObject(repo.stub, (_i: unknown, state: any) => {
+      state.storage.sql.exec("DELETE FROM artifacts WHERE digest = ?", alertDigest);
+    });
+
+    // verifyAndRebuild MUST fail closed with CorruptProjection (HTTP 500), NOT silently erase the alert
+    const rebuild = await httpJson("POST", repoKey, "/verify-and-rebuild", repo.token);
+    expect(rebuild.status).toBe(500);
+    expect(rebuild.json.ok).toBe(false);
+    expect(rebuild.json.error.code).toBe("CorruptProjection");
+
+    // Alert remains visible in derived projections until operator investigates
+    const st = await httpJson("GET", repoKey, "/state", repo.token);
+    expect(Object.keys(st.json.value.alerts)).toContain(alertDigest);
+  });
+
+  it("M-5 (POC-W3): gcStages respects inFlightBlobs for inline blobs and submitArtifact re-checks inline blobs inside transactionSync", async () => {
+    const repoKey = "reg2-m5-inline-pin";
+    const t0 = Date.now() - 60_000;
+    const repo = await setupRepo(repoKey, t0, ["read", "stage", "append", "promote"], 600_000);
+
+    const shared = await makeTreeWithBlobs({ "a-shared.md": "shared inline blob protected across concurrent GC" });
+    const sharedSha = shared.tree["a-shared.md"]!.sha256;
+    const s1U: StageManifestUnsigned = {
+      format: 1,
+      kind: "stage",
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.incDigest,
+      stage_id: "expiring",
+      base_commit: repo.incDigest,
+      parents: [repo.incDigest],
+      signed_at: t0 + 10,
+      tree: shared.tree,
+      tree_digest: shared.treeDigest,
+      summary: "expiring",
+      ttl_ms: 100,
+    };
+    const s1 = { ...s1U, signatures: [await mustSignEd25519(repo.agent, "agent", s1U)] };
+    expect((await repo.stub.submitArtifact({ artifact: s1, blobs: shared.blobs, token: repo.agentToken, nowMs: t0 + 10 })).ok).toBe(true);
+
+    // Pre-upload 4 R2 blobs so verifying s2 performs real async R2 I/O
+    const files: Record<string, Uint8Array | string> = { "a-shared.md": "shared inline blob protected across concurrent GC" };
+    for (let i = 0; i < 4; i++) {
+      const big = new Uint8Array(80_000).fill(0x30 + i);
+      files[`r${i}.bin`] = big;
+      expect((await repo.stub.putBlob({ bytes: big, token: repo.agentToken })).ok).toBe(true);
+    }
+    const t2 = await makeTreeWithBlobs(files);
+    const s2U: StageManifestUnsigned = {
+      format: 1,
+      kind: "stage",
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.incDigest,
+      stage_id: "permanent",
+      base_commit: repo.incDigest,
+      parents: [repo.incDigest],
+      signed_at: t0 + 500,
+      tree: t2.tree,
+      tree_digest: t2.treeDigest,
+      summary: "permanent",
+    };
+    const s2 = { ...s2U, signatures: [await mustSignEd25519(repo.agent, "agent", s2U)] };
+
+    // Inject 20ms latency into R2 get to force interleaving between POST /artifacts and POST /gc-stages
+    await runInDurableObject(repo.stub, async (instance: any) => {
+      const realBucket = instance.env.BEDSTONE_BLOBS;
+      const wrapped = new Proxy(realBucket, {
+        get(target: any, prop: any) {
+          if (prop === "get") {
+            return async (k: string, ...rest: any[]) => {
+              await scheduler.wait(20);
+              return target.get(k, ...rest);
+            };
+          }
+          const v = target[prop];
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+      instance.env = { ...instance.env, BEDSTONE_BLOBS: wrapped };
+    });
+
+    const [subRes, gcRes] = await Promise.all([
+      httpJson("POST", repoKey, "/artifacts", repo.agentToken, { artifact: s2 }),
+      httpJson("POST", repoKey, "/gc-stages", repo.token),
+    ]);
+    expect(subRes.status).toBe(201);
+    expect(gcRes.status).toBe(200);
+    // Shared inline blob must NOT have been deleted by concurrent GC
+    expect(gcRes.json.value.deletedInlineBlobs).not.toContain(sharedSha);
+
+    const blob = await repo.stub.getBlob({ sha256: sharedSha, token: repo.token });
+    expect(blob.ok && blob.value !== null).toBe(true);
+
+    const rebuild = await repo.stub.verifyAndRebuild({ token: repo.token });
+    expect(rebuild.ok).toBe(true);
+    const bundle = await httpJson("GET", repoKey, "/bundle", repo.token);
+    expect(bundle.status).toBe(200);
+    expect((await offlineVerifyBundle(bundle.text)).ok).toBe(true);
+  });
+
+  it("L-2 (POC-W7): streaming GET /bundle pins inline blobs across both passes so concurrent GC cannot corrupt the stream", async () => {
+    const repoKey = "reg2-l2-bundle-stream";
+    const t0 = Date.now() - 60_000;
+    const repo = await setupRepo(repoKey, t0, ["read", "stage", "append", "promote"], 600_000);
+
+    const files: Record<string, string> = {};
+    for (let i = 0; i < 6; i++) files[`f${i}.md`] = `inline blob ${i} ${"x".repeat(1000)}`;
+    const t = await makeTreeWithBlobs(files);
+    const s1U: StageManifestUnsigned = {
+      format: 1,
+      kind: "stage",
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.incDigest,
+      stage_id: "expiring-stream",
+      base_commit: repo.incDigest,
+      parents: [repo.incDigest],
+      signed_at: t0 + 10,
+      tree: t.tree,
+      tree_digest: t.treeDigest,
+      summary: "expiring-stream",
+      ttl_ms: 100,
+    };
+    const s1 = { ...s1U, signatures: [await mustSignEd25519(repo.agent, "agent", s1U)] };
+    expect((await repo.stub.submitArtifact({ artifact: s1, blobs: t.blobs, token: repo.agentToken, nowMs: t0 + 10 })).ok).toBe(true);
+
+    // Start streaming GET /bundle, then run GC after headers arrive before pulling body
+    const res = await SELF.fetch(`https://bedstone.test/repos/${repoKey}/bundle`, {
+      headers: { authorization: `Bearer ${repo.token}` },
+    });
+    expect(res.status).toBe(200);
+    const headerSha = res.headers.get("x-bedstone-bundle-sha256");
+
+    const gc = await repo.stub.gcStages({ token: repo.token, nowMs: t0 + 1000 });
+    expect(gc.ok).toBe(true);
+    // All 6 inline blobs are pinned by the open bundle stream, so GC must delete 0 of them
+    if (gc.ok) expect(gc.value.deletedInlineBlobs).toHaveLength(0);
+
+    const body = new Uint8Array(await res.arrayBuffer());
+    const bodySha = Array.from(
+      new Uint8Array(await crypto.subtle.digest("SHA-256", body)),
+      (b) => b.toString(16).padStart(2, "0"),
+    ).join("");
+    expect(bodySha).toBe(headerSha);
+    expect((await offlineVerifyBundle(new TextDecoder().decode(body))).ok).toBe(true);
+  });
+
+  it("L-3 (POC-W8): rejects new commits citing a missing R2 blob even when previously cached in verifiedBlobSizes", async () => {
+    const repoKey = "reg2-l3-blob-cache";
+    const t0 = Date.now() - 60_000;
+    const repo = await setupRepo(repoKey, t0, ["read", "stage", "append", "promote"], 600_000);
+
+    const big = new Uint8Array(70_000).fill(0x42);
+    const t1 = await makeTreeWithBlobs({ "big.bin": big });
+    const c1U: CommitManifestUnsigned = {
+      format: 1,
+      kind: "commit",
+      bedstone_id: repo.bedstoneId,
+      ref: "main",
+      parents: [repo.incDigest],
+      signed_at: t0 + 10,
+      tree: t1.tree,
+      tree_digest: t1.treeDigest,
+      message: "c1",
+    };
+    const c1 = { ...c1U, signatures: [await mustSignEd25519(repo.founder, "founder", c1U)] };
+    const c1Res = await repo.stub.submitArtifact({ artifact: c1, blobs: t1.blobs, token: repo.token, nowMs: t0 + 10 });
+    expect(c1Res.ok).toBe(true);
+    if (!c1Res.ok) return;
+
+    const bigSha = t1.tree["big.bin"]!.sha256;
+    const r2Key = formatR2BlobKey(repo.bedstoneId, bigSha);
+    expect(await env.BEDSTONE_BLOBS.head(r2Key)).not.toBeNull();
+    await env.BEDSTONE_BLOBS.delete(r2Key);
+
+    // Even BEFORE calling verifyAndRebuild, a new commit citing the vanished R2 blob MUST fail DigestMismatch!
+    const t2 = await makeTreeWithBlobs({ "big.bin": big, "note.md": "second commit" });
+    const smallOnly: Record<string, Uint8Array> = {};
+    for (const [sha, bytes] of Object.entries(t2.blobs)) {
+      if (sha !== bigSha) smallOnly[sha] = bytes;
+    }
+    const c2U: CommitManifestUnsigned = {
+      format: 1,
+      kind: "commit",
+      bedstone_id: repo.bedstoneId,
+      ref: "main",
+      parents: [c1Res.value.digest],
+      signed_at: t0 + 20,
+      tree: t2.tree,
+      tree_digest: t2.treeDigest,
+      message: "c2",
+    };
+    const c2 = { ...c2U, signatures: [await mustSignEd25519(repo.founder, "founder", c2U)] };
+    const c2Res = await repo.stub.submitArtifact({ artifact: c2, blobs: smallOnly, token: repo.token, nowMs: t0 + 20 });
+    expect(c2Res.ok).toBe(false);
+    if (!c2Res.ok) expect(c2Res.error.code).toBe("DigestMismatch");
+  });
+
+  it("L-4 (POC-W9a): forged artifact with >64 KiB blob writes ZERO objects to R2", async () => {
+    const repoKey = "reg2-l4-defer-r2";
+    const t0 = Date.now() - 60_000;
+    const repo = await setupRepo(repoKey, t0, ["read", "stage", "append", "promote"], 600_000);
+    const stranger = await generateEd25519KeyPair();
+
+    const junk = new Uint8Array(70_000).fill(0x5a);
+    const jt = await makeTreeWithBlobs({ "junk.bin": junk });
+    const forgedU: StageManifestUnsigned = {
+      format: 1,
+      kind: "stage",
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.incDigest,
+      stage_id: "forged",
+      base_commit: repo.incDigest,
+      parents: [repo.incDigest],
+      signed_at: t0 + 10,
+      tree: jt.tree,
+      tree_digest: jt.treeDigest,
+      summary: "forged",
+    };
+    const forged = { ...forgedU, signatures: [await mustSignEd25519(stranger, "agent", forgedU)] };
+    const res = await httpJson("POST", repoKey, "/artifacts", repo.agentToken, {
+      artifact: forged,
+      blobs: b64Blobs(jt.blobs),
+    });
+    expect(res.status).toBe(403);
+    expect(res.json.error.code).toBe("BindingMismatch");
+
+    const r2Key = formatR2BlobKey(repo.bedstoneId, jt.tree["junk.bin"]!.sha256);
+    expect(await env.BEDSTONE_BLOBS.head(r2Key)).toBeNull();
+  });
+
+  it("L-5 (POC-W9b): rejects ttl_ms=MAX_SAFE_INTEGER with HTTP 400 InvalidManifest before commit and keeps gc-stages healthy", async () => {
+    const repoKey = "reg2-l5-ttl-bound";
+    const t0 = Date.now() - 60_000;
+    const repo = await setupRepo(repoKey, t0, ["read", "stage", "append", "promote"], 600_000);
+    const empty = await makeTreeWithBlobs({});
+
+    const hugeU: StageManifestUnsigned = {
+      format: 1,
+      kind: "stage",
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.incDigest,
+      stage_id: "huge-ttl",
+      base_commit: repo.incDigest,
+      parents: [repo.incDigest],
+      signed_at: t0 + 10,
+      tree: empty.tree,
+      tree_digest: empty.treeDigest,
+      summary: "huge",
+      ttl_ms: Number.MAX_SAFE_INTEGER,
+    };
+    const huge = { ...hugeU, signatures: [await mustSignEd25519(repo.agent, "agent", hugeU)] };
+    const res = await httpJson("POST", repoKey, "/artifacts", repo.agentToken, { artifact: huge });
+    expect(res.status).toBe(400);
+    expect(res.json.error.code).toBe("InvalidManifest");
+
+    const st = await httpJson("GET", repoKey, "/state", repo.token);
+    expect(Object.keys(st.json.value.stages)).toHaveLength(0);
+
+    const gc = await httpJson("POST", repoKey, "/gc-stages", repo.token);
+    expect(gc.status).toBe(200);
+  });
+
+  it("L-6 (POC-W5a): rejects far-future signed_at over HTTP and expires within-skew future stages using host ingest time", async () => {
+    const repoKey = "reg2-l6-signed-at-skew";
+    const t0 = Date.now() - 60_000;
+    const repo = await setupRepo(repoKey, t0, ["read", "stage", "append", "promote"], 600_000);
+    const empty = await makeTreeWithBlobs({});
+
+    // 10 years in the future -> rejected with BindingMismatch (HTTP 403)
+    const farFutureU: StageManifestUnsigned = {
+      format: 1,
+      kind: "stage",
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.incDigest,
+      stage_id: "future-10y",
+      base_commit: repo.incDigest,
+      parents: [repo.incDigest],
+      signed_at: Date.now() + 10 * 365 * 86_400_000,
+      tree: empty.tree,
+      tree_digest: empty.treeDigest,
+      summary: "future-10y",
+      ttl_ms: 1,
+    };
+    const farFuture = { ...farFutureU, signatures: [await mustSignEd25519(repo.agent, "agent", farFutureU)] };
+    const farRes = await httpJson("POST", repoKey, "/artifacts", repo.agentToken, { artifact: farFuture });
+    expect(farRes.status).toBe(403);
+    expect(farRes.json.error.code).toBe("BindingMismatch");
+
+    // Within 5-minute skew (+4 min ahead of ingest clock) with ttl_ms=100 expires based on host ingested_at + 100!
+    const ingestNow = t0 + 1000;
+    const skewedU: StageManifestUnsigned = {
+      format: 1,
+      kind: "stage",
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.incDigest,
+      stage_id: "skewed-4m",
+      base_commit: repo.incDigest,
+      parents: [repo.incDigest],
+      signed_at: ingestNow + 240_000,
+      tree: empty.tree,
+      tree_digest: empty.treeDigest,
+      summary: "skewed-4m",
+      ttl_ms: 100,
+    };
+    const skewed = { ...skewedU, signatures: [await mustSignEd25519(repo.agent, "agent", skewedU)] };
+    const skewRes = await repo.stub.submitArtifact({
+      artifact: skewed,
+      token: repo.agentToken,
+      nowMs: ingestNow,
+    });
+    expect(skewRes.ok).toBe(true);
+    if (!skewRes.ok) return;
+
+    // GC at ingestNow + 500 (WAY before signed_at + 100!) MUST collect the stage!
+    const gcRes = await repo.stub.gcStages({ token: repo.token, nowMs: ingestNow + 500 });
+    expect(gcRes.ok).toBe(true);
+    if (gcRes.ok) {
+      expect(gcRes.value.deletedStages).toContain(skewRes.value.digest);
+    }
+  });
+
+  it("L-7 (POC-W5c): refuses PUT /blobs on an uninitialized DO even with a valid Repo A token", async () => {
+    const repoKey = "reg2-l7-repo-a";
+    const t0 = Date.now() - 60_000;
+    const repo = await setupRepo(repoKey, t0, ["read", "stage", "append", "promote"], 600_000);
+
+    const uninitKey = "reg2-l7-uninitialized";
+    const blob = new Uint8Array(60_000).fill(0x41);
+    const put = await SELF.fetch(`https://bedstone.test/repos/${uninitKey}/blobs`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${repo.agentToken}` },
+      body: blob,
+    });
+    expect(put.status).toBe(400);
+    const putJson = (await put.json()) as { ok: boolean; error?: { code: string; message: string } };
+    expect(putJson.ok).toBe(false);
+    expect(putJson.error?.code).toBe("InvalidManifest");
+    expect(putJson.error?.message).toContain("not been initialized");
   });
 });

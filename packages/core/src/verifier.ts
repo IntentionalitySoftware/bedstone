@@ -34,12 +34,21 @@ import {
 } from "./validators.js";
 
 const DEFAULT_PROTECTED_REFS = new Set(["main", "policy"]);
+/** Default maximum allowed future skew for artifact.signed_at relative to live host clock (5 minutes). */
+export const DEFAULT_MAX_FUTURE_SKEW_MS = 300_000;
 const COMMITTED_PARENT_KINDS = new Set<ArtifactKind>([
   "inception",
   "policy",
   "commit",
   "promote",
 ]);
+
+function isProtectedRef(ref: string, policy: Policy): boolean {
+  if (policy.protectedRefs !== undefined) {
+    return policy.protectedRefs.includes(ref);
+  }
+  return DEFAULT_PROTECTED_REFS.has(ref);
+}
 
 function getOwn<T>(
   record: Readonly<Record<string, T>> | undefined,
@@ -75,6 +84,7 @@ export interface ArtifactVerificationContext {
   readonly bedstoneId: string;
   readonly rpId: string;
   readonly allowedOrigins: readonly string[];
+  readonly activePolicy?: Policy;
   readonly activePolicyDigest: string;
   readonly inceptionDigest: string;
   hasArtifact(digest: string): boolean;
@@ -94,6 +104,7 @@ function createContextFromVerifiedState(
     bedstoneId: state.bedstoneId,
     rpId: state.rpId,
     allowedOrigins: state.allowedOrigins,
+    activePolicy: state.activePolicy,
     activePolicyDigest: state.activePolicyDigest,
     inceptionDigest: state.inceptionDigest,
     hasArtifact: (digest) => Object.hasOwn(state.artifactByDigest, digest),
@@ -121,6 +132,9 @@ function createContextFromMutableAccumulator(
     get allowedOrigins() {
       return projection.allowedOrigins;
     },
+    get activePolicy() {
+      return projection.activePolicy;
+    },
     get activePolicyDigest() {
       return projection.activePolicyDigest;
     },
@@ -140,10 +154,13 @@ function createContextFromMutableAccumulator(
 function resolveTreeAtArtifactFromContext(
   ctx: ArtifactVerificationContext,
   digest: string,
+  committedOnly = false,
 ): FileTree {
-  const direct = ctx.getTreeAtArtifact?.(digest);
-  if (direct !== undefined) {
-    return direct;
+  if (!committedOnly) {
+    const direct = ctx.getTreeAtArtifact?.(digest);
+    if (direct !== undefined) {
+      return direct;
+    }
   }
   let current: string | undefined = digest;
   const visited = new Set<string>();
@@ -152,8 +169,12 @@ function resolveTreeAtArtifactFromContext(
     const entry: VerifiedArtifactEntry | undefined = ctx.getArtifact(current);
     if (!entry) return {};
     const art: SignedArtifact = entry.artifact;
+    if (committedOnly && !COMMITTED_PARENT_KINDS.has(art.kind)) {
+      return {};
+    }
     if (art.kind === "inception") return art.initial_tree ?? {};
-    if (art.kind === "commit" || art.kind === "stage") return art.tree;
+    if (art.kind === "commit") return art.tree;
+    if (art.kind === "stage") return committedOnly ? {} : art.tree;
     if (art.kind === "promote") {
       if (art.tree !== undefined) return art.tree;
       const st = ctx.getStage(art.stage_digest);
@@ -414,6 +435,8 @@ export interface VerifyOptions {
   readonly expectedOrigin?: string;
   /** Optional shared map (sha256 -> verified byteLength) to deduplicate blob SHA-256 verification across trees while still enforcing entry.size on every reference. */
   readonly verifiedBlobs?: Map<string, number>;
+  /** Maximum allowed future skew (ms) for artifact.signed_at ahead of live host clock in mode: "live" (defaults to DEFAULT_MAX_FUTURE_SKEW_MS = 300_000). */
+  readonly maxFutureSkewMs?: number;
 }
 
 export interface VerifyArtifactResult {
@@ -500,6 +523,21 @@ async function verifyArtifactCore(
   const isLiveMode = options?.mode === "live";
   const useLiveClock = isLiveMode || options?.enforceClockWindow === true;
   const clockNow = useLiveClock ? ports.clock.now() : undefined;
+
+  if (isLiveMode && clockNow !== undefined) {
+    const maxFutureSkewMs =
+      options?.maxFutureSkewMs ?? DEFAULT_MAX_FUTURE_SKEW_MS;
+    if (artifact.signed_at > clockNow + maxFutureSkewMs) {
+      return err({
+        code: "BindingMismatch",
+        message: `Artifact signed_at (${artifact.signed_at}) exceeds live host clock (${clockNow}) by more than allowed future skew (${maxFutureSkewMs} ms)`,
+        artifactDigest,
+        field: "signed_at",
+        expected: `<=${clockNow + maxFutureSkewMs}`,
+        actual: String(artifact.signed_at),
+      });
+    }
+  }
 
   // 4. V0 — Inception root of trust vs non-inception parent/pinned policy checks
   let bedstoneId: string;
@@ -690,9 +728,22 @@ async function verifyArtifactCore(
     }
 
     // V1 — Resolve governing policy:
-    // Committed branch artifacts (policy, commit, promote) verify against the policy active at parents[0]
-    // (and if policy_ref is explicitly present, it must match that exact committed policy/inception digest).
-    // Non-branch artifacts (stage, ticket_delta, note, alert, approval) verify against their mandatory pinned policy_ref.
+    // - Every policy artifact MUST descend from the single repository-wide active policy lineage
+    //   and authorize against activePolicy (never a stale pre-update/pre-revocation branch policy).
+    // - Protected-ref commit/promote artifacts authorize against the repository-wide activePolicy.
+    // - Non-protected-ref commit/promote artifacts authorize against the policy active at parents[0].
+    // - Non-branch artifacts (stage, ticket_delta, note, alert, approval) verify against their mandatory pinned policy_ref.
+    const activePolicy =
+      ctx.activePolicy ?? ctx.getPolicyAtArtifact(ctx.activePolicyDigest);
+    if (!activePolicy) {
+      return err({
+        code: "CorruptProjection",
+        message: `No active policy recorded for activePolicyDigest "${ctx.activePolicyDigest}"`,
+        field: "activePolicy",
+      });
+    }
+    const activePolicyEntry = ctx.getArtifact(ctx.activePolicyDigest);
+
     const firstParent = artifact.parents[0]!;
     const isBranchArtifact =
       artifact.kind === "policy" ||
@@ -700,14 +751,36 @@ async function verifyArtifactCore(
       artifact.kind === "promote";
 
     let resolvedPolicyRef: string;
-    if (isBranchArtifact) {
-      const parentPolicy = ctx.getPolicyAtArtifact(firstParent);
+    if (artifact.kind === "policy") {
       const parentPolicyDigest = ctx.getPolicyDigestAtArtifact(firstParent);
-      if (!parentPolicy || !parentPolicyDigest) {
+      if (!parentPolicyDigest) {
         return err({
           code: "CorruptProjection",
           message: `No active policy recorded for parent "${firstParent}"`,
           field: "policyAtArtifact",
+        });
+      }
+      if (parentPolicyDigest !== ctx.activePolicyDigest) {
+        return err({
+          code: "HeadMismatch",
+          message: `Policy artifact parent "${firstParent}" is governed by stale policy "${parentPolicyDigest}", must descend from current active policy "${ctx.activePolicyDigest}"`,
+          artifactDigest,
+          ref: artifact.ref,
+          expectedHead: ctx.activePolicyDigest,
+          actualParent: firstParent,
+        });
+      }
+      if (
+        activePolicyEntry &&
+        artifact.signed_at < activePolicyEntry.artifact.signed_at
+      ) {
+        return err({
+          code: "BindingMismatch",
+          message: `Causal monotonicity violated: policy signed_at (${artifact.signed_at}) < active policy "${ctx.activePolicyDigest}" signed_at (${activePolicyEntry.artifact.signed_at})`,
+          artifactDigest,
+          field: "signed_at",
+          expected: `>=${activePolicyEntry.artifact.signed_at}`,
+          actual: String(artifact.signed_at),
         });
       }
       if (artifact.policy_ref !== undefined) {
@@ -725,19 +798,78 @@ async function verifyArtifactCore(
             actual: artifact.policy_ref,
           });
         }
-        if (artifact.policy_ref !== parentPolicyDigest) {
+        if (artifact.policy_ref !== ctx.activePolicyDigest) {
           return err({
             code: "BindingMismatch",
-            message: `Committed artifact policy_ref "${artifact.policy_ref}" does not match policy active at first parent ("${parentPolicyDigest}")`,
+            message: `Policy artifact policy_ref "${artifact.policy_ref}" must equal current active policy ("${ctx.activePolicyDigest}")`,
             artifactDigest,
             field: "policy_ref",
-            expected: parentPolicyDigest,
+            expected: ctx.activePolicyDigest,
             actual: artifact.policy_ref,
           });
         }
       }
-      resolvedPolicyRef = parentPolicyDigest;
-      effectivePolicy = parentPolicy;
+      resolvedPolicyRef = ctx.activePolicyDigest;
+      effectivePolicy = activePolicy;
+    } else if (isBranchArtifact) {
+      const protectedRef = isProtectedRef(artifact.ref, activePolicy);
+      const governingPolicy = protectedRef
+        ? activePolicy
+        : ctx.getPolicyAtArtifact(firstParent);
+      const governingPolicyDigest = protectedRef
+        ? ctx.activePolicyDigest
+        : ctx.getPolicyDigestAtArtifact(firstParent);
+      if (!governingPolicy || !governingPolicyDigest) {
+        return err({
+          code: "CorruptProjection",
+          message: `No active policy recorded for parent "${firstParent}"`,
+          field: "policyAtArtifact",
+        });
+      }
+      if (
+        protectedRef &&
+        activePolicyEntry &&
+        artifact.signed_at < activePolicyEntry.artifact.signed_at
+      ) {
+        return err({
+          code: "BindingMismatch",
+          message: `Causal monotonicity violated: protected-ref artifact signed_at (${artifact.signed_at}) < active policy "${ctx.activePolicyDigest}" signed_at (${activePolicyEntry.artifact.signed_at})`,
+          artifactDigest,
+          field: "signed_at",
+          expected: `>=${activePolicyEntry.artifact.signed_at}`,
+          actual: String(artifact.signed_at),
+        });
+      }
+      if (artifact.policy_ref !== undefined) {
+        const refEntry = ctx.getArtifact(artifact.policy_ref);
+        if (
+          !refEntry ||
+          (refEntry.artifact.kind !== "inception" &&
+            refEntry.artifact.kind !== "policy")
+        ) {
+          return err({
+            code: "BindingMismatch",
+            message: `policy_ref "${artifact.policy_ref}" must reference an existing committed inception or policy artifact`,
+            artifactDigest,
+            field: "policy_ref",
+            actual: artifact.policy_ref,
+          });
+        }
+        if (artifact.policy_ref !== governingPolicyDigest) {
+          return err({
+            code: "BindingMismatch",
+            message: protectedRef
+              ? `Protected-ref artifact policy_ref "${artifact.policy_ref}" does not match current active policy ("${governingPolicyDigest}")`
+              : `Committed artifact policy_ref "${artifact.policy_ref}" does not match policy active at first parent ("${governingPolicyDigest}")`,
+            artifactDigest,
+            field: "policy_ref",
+            expected: governingPolicyDigest,
+            actual: artifact.policy_ref,
+          });
+        }
+      }
+      resolvedPolicyRef = governingPolicyDigest;
+      effectivePolicy = governingPolicy;
     } else {
       const refEntry = ctx.getArtifact(artifact.policy_ref);
       if (!refEntry) {
@@ -885,9 +1017,11 @@ async function verifyArtifactCore(
         if (!blobCheck.ok) return blobCheck;
 
         if (effectivePolicy.pathRules !== undefined && effectivePolicy.pathRules.length > 0) {
+          const refTree = ctx.getRefTree(artifact.ref);
           const parentTree =
-            ctx.getRefTree(artifact.ref) ??
-            resolveTreeAtArtifactFromContext(ctx, firstParent);
+            refTree !== undefined
+              ? refTree
+              : resolveTreeAtArtifactFromContext(ctx, firstParent, true);
           changedPathsForTreeMutation = diffTrees(parentTree, artifact.tree).entries.map(
             (e) => e.path,
           );
@@ -895,7 +1029,11 @@ async function verifyArtifactCore(
         resultingTree = artifact.tree;
         resultingTreeDigest = artifact.tree_digest;
         requiredRoles = defaultRolesForKind("commit", effectivePolicy, artifact.ref);
-        requiredQuorumK = 1;
+        requiredQuorumK =
+          isProtectedRef(artifact.ref, effectivePolicy) &&
+          effectivePolicy.promotionQuorum.k > 1
+            ? effectivePolicy.promotionQuorum.k
+            : 1;
         break;
       }
 
@@ -1083,6 +1221,43 @@ async function verifyArtifactCore(
               expected: tdRes.value,
               actual: artifact.tree_digest,
             });
+          }
+          if (effectivePolicy.promotionQuorum.distinctFromAuthor === true) {
+            const parentTrees = artifact.parents.map((p) =>
+              resolveTreeAtArtifactFromContext(ctx, p, true),
+            );
+            const matchesVerbatim = (
+              sourceTree: FileTree,
+              filePath: string,
+              target: {
+                readonly sha256: string;
+                readonly size: number;
+                readonly mode: string;
+              },
+            ): boolean => {
+              const candidate = getOwn(sourceTree, filePath);
+              return (
+                candidate !== undefined &&
+                candidate.sha256 === target.sha256 &&
+                candidate.size === target.size &&
+                candidate.mode === target.mode
+              );
+            };
+            for (const [filePath, entry] of Object.entries(artifact.tree)) {
+              const inStage = matchesVerbatim(stage.tree, filePath, entry);
+              const inParent =
+                !inStage &&
+                parentTrees.some((pt) => matchesVerbatim(pt, filePath, entry));
+              if (!inStage && !inParent) {
+                return err({
+                  code: "BindingMismatch",
+                  message: `Multi-parent merge promote under distinctFromAuthor=true cannot introduce entry "${filePath}" not present verbatim in the promoted stage or merge parents`,
+                  artifactDigest,
+                  field: "tree",
+                  actual: filePath,
+                });
+              }
+            }
           }
           const blobCheck = await verifyTreeBlobs(
             artifact.tree,

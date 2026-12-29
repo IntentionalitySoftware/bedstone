@@ -47,6 +47,9 @@ const RESERVED_PROTO_KEYS = new Set<string>([
   "prototype",
 ]);
 
+/** Maximum allowed stage TTL (1 year in milliseconds). */
+export const MAX_STAGE_TTL_MS = 365 * 24 * 60 * 60 * 1000;
+
 const ED25519_SPKI_PREFIX = new Uint8Array([
   0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
 ]);
@@ -359,24 +362,27 @@ export function validateSignerPublicKey(
     if (!pubKeyBytesRes.ok) {
       return invalid("Invalid base64url public_key", path);
     }
+    const bytes = pubKeyBytesRes.value;
     if (algorithm === "ed25519") {
-      if (
-        pubKeyBytesRes.value.byteLength !== 32 &&
-        pubKeyBytesRes.value.byteLength !== 44
-      ) {
+      const isRawEd25519 = bytes.byteLength === 32;
+      const isCanonicalSpkiEd25519 =
+        bytes.byteLength === 44 && hasBytePrefix(bytes, ED25519_SPKI_PREFIX);
+      if (!isRawEd25519 && !isCanonicalSpkiEd25519) {
         return invalid(
-          "Ed25519 public_key must be 32-byte raw, 44-byte SPKI, or JWK { kty: \"OKP\", crv: \"Ed25519\", x }",
+          "Ed25519 public_key must be 32-byte raw, canonical 44-byte SPKI DER, or JWK { kty: \"OKP\", crv: \"Ed25519\", x }",
           path,
         );
       }
       return ok(val);
     }
-    const len = pubKeyBytesRes.value.byteLength;
-    const isRawP256 = len === 65 && pubKeyBytesRes.value[0] === 0x04;
-    const isSpkiP256 = len >= 80 && len <= 120 && pubKeyBytesRes.value[0] === 0x30;
-    if (!isRawP256 && !isSpkiP256) {
+    const isRawP256 = bytes.byteLength === 65 && bytes[0] === 0x04;
+    const isCanonicalSpkiP256 =
+      bytes.byteLength === 91 &&
+      hasBytePrefix(bytes, P256_SPKI_PREFIX) &&
+      bytes[26] === 0x04;
+    if (!isRawP256 && !isCanonicalSpkiP256) {
       return invalid(
-        "ECDSA P-256 public_key must be JWK { kty: \"EC\", crv: \"P-256\", x, y }, 65-byte uncompressed raw (0x04...), or SPKI DER",
+        "ECDSA P-256 public_key must be JWK { kty: \"EC\", crv: \"P-256\", x, y }, 65-byte uncompressed raw (0x04...), or canonical 91-byte SPKI DER",
         path,
       );
     }
@@ -458,13 +464,13 @@ export function canonicalPublicKeyFingerprint(
       if (bytes.byteLength === 32) {
         return ok(`ed25519:${bytesToHex(bytes)}`);
       }
-      if (bytes.byteLength === 44) {
-        if (hasBytePrefix(bytes, ED25519_SPKI_PREFIX)) {
-          return ok(`ed25519:${bytesToHex(bytes.subarray(12, 44))}`);
-        }
-        return ok(`ed25519:spki:${bytesToHex(bytes)}`);
+      if (
+        bytes.byteLength === 44 &&
+        hasBytePrefix(bytes, ED25519_SPKI_PREFIX)
+      ) {
+        return ok(`ed25519:${bytesToHex(bytes.subarray(12, 44))}`);
       }
-      return invalid("Invalid Ed25519 public_key byte length", path);
+      return invalid("Invalid Ed25519 public_key format", path);
     }
     const xRes = base64UrlToBytes(publicKey.x);
     if (!xRes.ok || xRes.value.byteLength !== 32) {
@@ -488,25 +494,6 @@ export function canonicalPublicKeyFingerprint(
       bytes[26] === 0x04
     ) {
       return ok(`webauthn-es256:${bytesToHex(bytes.subarray(26, 91))}`);
-    }
-    if (
-      bytes.byteLength >= 80 &&
-      bytes.byteLength <= 120 &&
-      bytes[0] === 0x30
-    ) {
-      const bitStringOffset = bytes.byteLength - 68;
-      if (
-        bitStringOffset > 0 &&
-        bytes[bitStringOffset] === 0x03 &&
-        bytes[bitStringOffset + 1] === 0x42 &&
-        bytes[bitStringOffset + 2] === 0x00 &&
-        bytes[bitStringOffset + 3] === 0x04
-      ) {
-        return ok(
-          `webauthn-es256:${bytesToHex(bytes.subarray(bitStringOffset + 3))}`,
-        );
-      }
-      return ok(`webauthn-es256:spki:${bytesToHex(bytes)}`);
     }
     return invalid("Invalid ECDSA P-256 public_key format", path);
   }
@@ -1316,6 +1303,12 @@ function validateManifestBody(
       if (val["ttl_ms"] !== undefined) {
         const ttlRes = requirePosInt(val["ttl_ms"], "$.ttl_ms");
         if (!ttlRes.ok) return ttlRes;
+        if (ttlRes.value > MAX_STAGE_TTL_MS) {
+          return invalid(
+            `ttl_ms must be <= ${MAX_STAGE_TTL_MS} (1 year)`,
+            "$.ttl_ms",
+          );
+        }
         ttlMs = ttlRes.value;
       }
       let targetRef: string | undefined;

@@ -35,6 +35,15 @@ export interface MutableProjection {
   approvals: ApprovalProjection[];
 }
 
+const DEFAULT_PROTECTED_REFS = new Set(["main", "policy"]);
+
+function isProtectedRef(ref: string, policy: Policy): boolean {
+  if (policy.protectedRefs !== undefined) {
+    return policy.protectedRefs.includes(ref);
+  }
+  return DEFAULT_PROTECTED_REFS.has(ref);
+}
+
 function getOwn<T>(
   record: Readonly<Record<string, T>> | undefined,
   key: string,
@@ -156,9 +165,14 @@ export function applyEntryToMutableProjection(
 
     case "commit": {
       const parentDigest = artifact.parents[0]!;
-      const parentPolicy = getOwn(state.policyAtArtifact, parentDigest);
-      const parentPolicyDigest = getOwn(state.policyDigestAtArtifact, parentDigest);
-      if (!parentPolicy || !parentPolicyDigest) {
+      const protectedRef = isProtectedRef(artifact.ref, state.activePolicy);
+      const governingPolicy = protectedRef
+        ? state.activePolicy
+        : getOwn(state.policyAtArtifact, parentDigest);
+      const governingPolicyDigest = protectedRef
+        ? state.activePolicyDigest
+        : getOwn(state.policyDigestAtArtifact, parentDigest);
+      if (!governingPolicy || !governingPolicyDigest) {
         return err({
           code: "CorruptProjection",
           message: `Missing parent policy for commit parent "${parentDigest}"`,
@@ -168,10 +182,10 @@ export function applyEntryToMutableProjection(
       setOwn(state.refs, artifact.ref, digest);
       setOwn(state.trees, artifact.ref, artifact.tree);
       setOwn(state.treeAtArtifact, digest, artifact.tree);
-      setOwn(state.policyAtArtifact, digest, parentPolicy);
-      setOwn(state.policyDigestAtArtifact, digest, parentPolicyDigest);
-      setOwn(state.policyByRef, artifact.ref, parentPolicy);
-      setOwn(state.policyDigestByRef, artifact.ref, parentPolicyDigest);
+      setOwn(state.policyAtArtifact, digest, governingPolicy);
+      setOwn(state.policyDigestAtArtifact, digest, governingPolicyDigest);
+      setOwn(state.policyByRef, artifact.ref, governingPolicy);
+      setOwn(state.policyDigestByRef, artifact.ref, governingPolicyDigest);
       return ok(undefined);
     }
 
@@ -206,9 +220,14 @@ export function applyEntryToMutableProjection(
 
     case "promote": {
       const parentDigest = artifact.parents[0]!;
-      const parentPolicy = getOwn(state.policyAtArtifact, parentDigest);
-      const parentPolicyDigest = getOwn(state.policyDigestAtArtifact, parentDigest);
-      if (!parentPolicy || !parentPolicyDigest) {
+      const protectedRef = isProtectedRef(artifact.ref, state.activePolicy);
+      const governingPolicy = protectedRef
+        ? state.activePolicy
+        : getOwn(state.policyAtArtifact, parentDigest);
+      const governingPolicyDigest = protectedRef
+        ? state.activePolicyDigest
+        : getOwn(state.policyDigestAtArtifact, parentDigest);
+      if (!governingPolicy || !governingPolicyDigest) {
         return err({
           code: "CorruptProjection",
           message: `Missing parent policy for promote parent "${parentDigest}"`,
@@ -227,10 +246,10 @@ export function applyEntryToMutableProjection(
       setOwn(state.refs, artifact.ref, digest);
       setOwn(state.trees, artifact.ref, resultingTree);
       setOwn(state.treeAtArtifact, digest, resultingTree);
-      setOwn(state.policyAtArtifact, digest, parentPolicy);
-      setOwn(state.policyDigestAtArtifact, digest, parentPolicyDigest);
-      setOwn(state.policyByRef, artifact.ref, parentPolicy);
-      setOwn(state.policyDigestByRef, artifact.ref, parentPolicyDigest);
+      setOwn(state.policyAtArtifact, digest, governingPolicy);
+      setOwn(state.policyDigestAtArtifact, digest, governingPolicyDigest);
+      setOwn(state.policyByRef, artifact.ref, governingPolicy);
+      setOwn(state.policyDigestByRef, artifact.ref, governingPolicyDigest);
 
       setOwn(state.stages, artifact.stage_digest, {
         ...promotedStage,
@@ -447,9 +466,14 @@ export function applyVerifiedEntryToProjection(
 
     case "commit": {
       const parentDigest = artifact.parents[0]!;
-      const parentPolicy = getOwn(prev.policyAtArtifact, parentDigest);
-      const parentPolicyDigest = getOwn(prev.policyDigestAtArtifact, parentDigest);
-      if (!parentPolicy || !parentPolicyDigest) {
+      const protectedRef = isProtectedRef(artifact.ref, prev.activePolicy);
+      const governingPolicy = protectedRef
+        ? prev.activePolicy
+        : getOwn(prev.policyAtArtifact, parentDigest);
+      const governingPolicyDigest = protectedRef
+        ? prev.activePolicyDigest
+        : getOwn(prev.policyDigestAtArtifact, parentDigest);
+      if (!governingPolicy || !governingPolicyDigest) {
         return err({
           code: "CorruptProjection",
           message: `Missing parent policy for commit parent "${parentDigest}"`,
@@ -461,13 +485,13 @@ export function applyVerifiedEntryToProjection(
       const trees = { ...prev.trees };
       setOwn(trees, artifact.ref, artifact.tree);
       const policyAtArtifact = { ...prev.policyAtArtifact };
-      setOwn(policyAtArtifact, digest, parentPolicy);
+      setOwn(policyAtArtifact, digest, governingPolicy);
       const policyDigestAtArtifact = { ...prev.policyDigestAtArtifact };
-      setOwn(policyDigestAtArtifact, digest, parentPolicyDigest);
+      setOwn(policyDigestAtArtifact, digest, governingPolicyDigest);
       const policyByRef = { ...prev.policyByRef };
-      setOwn(policyByRef, artifact.ref, parentPolicy);
+      setOwn(policyByRef, artifact.ref, governingPolicy);
       const policyDigestByRef = { ...prev.policyDigestByRef };
-      setOwn(policyDigestByRef, artifact.ref, parentPolicyDigest);
+      setOwn(policyDigestByRef, artifact.ref, governingPolicyDigest);
       return ok({
         ...prev,
         refs,
@@ -517,9 +541,14 @@ export function applyVerifiedEntryToProjection(
 
     case "promote": {
       const parentDigest = artifact.parents[0]!;
-      const parentPolicy = getOwn(prev.policyAtArtifact, parentDigest);
-      const parentPolicyDigest = getOwn(prev.policyDigestAtArtifact, parentDigest);
-      if (!parentPolicy || !parentPolicyDigest) {
+      const protectedRef = isProtectedRef(artifact.ref, prev.activePolicy);
+      const governingPolicy = protectedRef
+        ? prev.activePolicy
+        : getOwn(prev.policyAtArtifact, parentDigest);
+      const governingPolicyDigest = protectedRef
+        ? prev.activePolicyDigest
+        : getOwn(prev.policyDigestAtArtifact, parentDigest);
+      if (!governingPolicy || !governingPolicyDigest) {
         return err({
           code: "CorruptProjection",
           message: `Missing parent policy for promote parent "${parentDigest}"`,
@@ -540,13 +569,13 @@ export function applyVerifiedEntryToProjection(
       const trees = { ...prev.trees };
       setOwn(trees, artifact.ref, resultingTree);
       const policyAtArtifact = { ...prev.policyAtArtifact };
-      setOwn(policyAtArtifact, digest, parentPolicy);
+      setOwn(policyAtArtifact, digest, governingPolicy);
       const policyDigestAtArtifact = { ...prev.policyDigestAtArtifact };
-      setOwn(policyDigestAtArtifact, digest, parentPolicyDigest);
+      setOwn(policyDigestAtArtifact, digest, governingPolicyDigest);
       const policyByRef = { ...prev.policyByRef };
-      setOwn(policyByRef, artifact.ref, parentPolicy);
+      setOwn(policyByRef, artifact.ref, governingPolicy);
       const policyDigestByRef = { ...prev.policyDigestByRef };
-      setOwn(policyDigestByRef, artifact.ref, parentPolicyDigest);
+      setOwn(policyDigestByRef, artifact.ref, governingPolicyDigest);
       const stages = { ...prev.stages };
       setOwn(stages, artifact.stage_digest, {
         ...promotedStage,

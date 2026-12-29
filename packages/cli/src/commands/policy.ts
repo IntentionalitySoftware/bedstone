@@ -154,10 +154,9 @@ export async function runPolicyCommand(
     const repo = repoRes.value;
     const state = repo.state;
     const ref = typeof values["ref"] === "string" ? values["ref"] : "main";
-    const parentDigest = state.refs[ref] ?? state.inceptionDigest;
-    const parentPolicy = state.policyAtArtifact[parentDigest] ?? state.activePolicy;
-    const parentPolicyDigest =
-      state.policyDigestAtArtifact[parentDigest] ?? state.activePolicyDigest;
+    const parentDigest = state.refs[ref] ?? state.activePolicyDigest;
+    const parentPolicy = state.activePolicy;
+    const parentPolicyDigest = state.activePolicyDigest;
 
     const algorithm =
       values["algorithm"] === "webauthn-es256" ? "webauthn-es256" : "ed25519";
@@ -341,10 +340,9 @@ export async function runPolicyCommand(
     const repo = repoRes.value;
     const state = repo.state;
     const ref = typeof values["ref"] === "string" ? values["ref"] : "main";
-    const parentDigest = state.refs[ref] ?? state.inceptionDigest;
-    const parentPolicy = state.policyAtArtifact[parentDigest] ?? state.activePolicy;
-    const parentPolicyDigest =
-      state.policyDigestAtArtifact[parentDigest] ?? state.activePolicyDigest;
+    const parentDigest = state.refs[ref] ?? state.activePolicyDigest;
+    const parentPolicy = state.activePolicy;
+    const parentPolicyDigest = state.activePolicyDigest;
     const existing = parentPolicy.signers[targetKeyId];
     if (!existing) {
       return err({

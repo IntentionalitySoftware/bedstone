@@ -232,6 +232,7 @@ export function rebuildDerivedProjectionsSync(
   sql: SqlStorage,
   state: VerifiedRepoState,
   blobs: ReadonlyMap<string, Uint8Array>,
+  stageIngestedAt?: ReadonlyMap<string, number>,
 ): void {
   sql.exec("DELETE FROM refs");
   sql.exec("DELETE FROM files");
@@ -249,8 +250,9 @@ export function rebuildDerivedProjectionsSync(
     `INSERT INTO policy_state (
       id, bedstone_id, rp_id, allowed_origins_json, inception_digest,
       active_policy_json, active_policy_digest,
-      policy_by_ref_json, policy_digest_by_ref_json
-    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      policy_by_ref_json, policy_digest_by_ref_json,
+      expected_artifact_count
+    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     state.bedstoneId,
     state.rpId,
     JSON.stringify(state.allowedOrigins),
@@ -259,6 +261,7 @@ export function rebuildDerivedProjectionsSync(
     state.activePolicyDigest,
     JSON.stringify(state.policyByRef),
     JSON.stringify(state.policyDigestByRef),
+    state.artifacts.length,
   );
 
   const insertedPolicies = new Set<string>();
@@ -315,8 +318,8 @@ export function rebuildDerivedProjectionsSync(
     sql.exec(
       `INSERT INTO stages (
         digest, stage_id, base_commit, policy_ref, tree_json, tree_digest, summary,
-        author_ids_json, created_at, ttl_ms, target_ref, status, promoted_by_digest
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        author_ids_json, created_at, ingested_at, ttl_ms, target_ref, status, promoted_by_digest
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       stage.digest,
       stage.stageId,
       stage.baseCommit,
@@ -326,6 +329,7 @@ export function rebuildDerivedProjectionsSync(
       stage.summary,
       JSON.stringify(stage.authorIds),
       stage.signedAt,
+      stageIngestedAt?.get(stage.digest) ?? stage.signedAt,
       stage.ttlMs ?? null,
       stage.targetRef ?? null,
       stage.status,
@@ -556,6 +560,8 @@ export interface ApplyVerifiedArtifactInput {
     readonly nextTree: FileTree;
     readonly treeDigest: string;
   };
+  /** Host ingest timestamp (ms) recorded on stages for TTL expiration independent of signed_at. */
+  readonly ingestedAt?: number;
   /** Required only for inception to seed initial projection tables. */
   readonly inceptionState?: VerifiedRepoState;
 }
@@ -656,8 +662,8 @@ export function applyVerifiedArtifactSync(
       sql.exec(
         `INSERT INTO stages (
           digest, stage_id, base_commit, policy_ref, tree_json, tree_digest, summary,
-          author_ids_json, created_at, ttl_ms, target_ref, status, promoted_by_digest
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL)`,
+          author_ids_json, created_at, ingested_at, ttl_ms, target_ref, status, promoted_by_digest
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL)`,
         digest,
         artifact.stage_id,
         artifact.base_commit,
@@ -667,6 +673,7 @@ export function applyVerifiedArtifactSync(
         artifact.summary,
         JSON.stringify(verifiedSigners),
         artifact.signed_at,
+        input.ingestedAt ?? artifact.signed_at,
         artifact.ttl_ms ?? null,
         artifact.target_ref ?? null,
       );

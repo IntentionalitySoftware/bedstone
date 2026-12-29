@@ -1714,14 +1714,14 @@ describe("Adversarial Verification Suite (§7.1 — V0 through V7)", () => {
       expect(rLiveStale.error.field).toBe("policy_ref");
     }
 
-    // 12e. Committed branch artifact with policy_ref not matching parents[0] active policy -> BindingMismatch
+    // 12e. Protected-ref branch artifact with stale policy_ref (not matching active policy head) -> BindingMismatch
     const badBranchPrCommitU = {
       format: 1 as const,
       kind: "commit" as const,
       bedstone_id: repo.bedstoneId,
       ref: "main",
-      parents: [commitDigest], // main parent's active policy is inceptionDigest, NOT newPolicyDigest
-      policy_ref: newPolicyDigest,
+      parents: [commitDigest], // main is protected, so governing policy is activePolicyDigest (newPolicyDigest), NOT inceptionDigest
+      policy_ref: repo.inceptionDigest,
       signed_at: T0 + 4500,
       tree: t1.tree,
       tree_digest: t1.treeDigest,
