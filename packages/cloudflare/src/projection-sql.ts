@@ -1,0 +1,1216 @@
+import {
+  canonicalizeJcs,
+  err,
+  ok,
+  verifyProjectionIntegrity,
+  type AlertProjection,
+  type AlertSeverity,
+  type ApprovalDecision,
+  type ApprovalProjection,
+  type BedstoneError,
+  type FileTree,
+  type NoteProjection,
+  type Policy,
+  type RepoProjection,
+  type Result,
+  type SignedArtifact,
+  type StageProjection,
+  type TicketComment,
+  type TicketFieldValue,
+  type TicketProjection,
+  type TicketStatus,
+  type VerifiedArtifactEntry,
+  type VerifiedRepoState,
+} from "@bedstone/core";
+import { readInlineBlobSync } from "./blobs.js";
+import type {
+  RepoStateResponse,
+  SearchEntityKind,
+  SearchHit,
+  SearchRequest,
+  SearchResponse,
+} from "./types.js";
+
+const FTS_MAX_TEXT_DECODE_BYTES = 262_144;
+const FTS_MAX_BODY_CHARS = 65_536;
+
+export interface FtsRow {
+  readonly entity_kind: SearchEntityKind;
+  readonly entity_id: string;
+  readonly ref: string;
+  readonly title: string;
+  readonly body: string;
+}
+
+export function decodeSearchableText(bytes: Uint8Array | undefined | null): string {
+  if (!bytes || bytes.byteLength === 0) return "";
+  const slice =
+    bytes.byteLength > FTS_MAX_TEXT_DECODE_BYTES
+      ? bytes.subarray(0, FTS_MAX_TEXT_DECODE_BYTES)
+      : bytes;
+  // Treat buffers containing NUL bytes as binary
+  for (let i = 0; i < Math.min(slice.byteLength, 4096); i++) {
+    if (slice[i] === 0) return "";
+  }
+  try {
+    const decoder = new TextDecoder("utf-8", {
+      fatal: bytes.byteLength <= FTS_MAX_TEXT_DECODE_BYTES,
+      ignoreBOM: false,
+    });
+    const text = decoder.decode(slice);
+    return text.length > FTS_MAX_BODY_CHARS
+      ? text.slice(0, FTS_MAX_BODY_CHARS)
+      : text;
+  } catch {
+    return "";
+  }
+}
+
+function ticketFtsBody(ticket: TicketProjection): string {
+  const parts: string[] = [ticket.status];
+  for (const [k, v] of Object.entries(ticket.fields)) {
+    parts.push(`${k}=${String(v)}`);
+  }
+  for (const c of ticket.comments) {
+    parts.push(c.body);
+  }
+  return parts.join(" ");
+}
+
+function noteFtsBody(note: NoteProjection): string {
+  return note.tags.length > 0
+    ? `${note.body} ${note.tags.join(" ")}`
+    : note.body;
+}
+
+function alertFtsBody(alert: AlertProjection): string {
+  return `${alert.severity} ${alert.message}`;
+}
+
+export function buildExpectedFtsRows(
+  state: VerifiedRepoState,
+  blobs: ReadonlyMap<string, Uint8Array>,
+  sql?: SqlStorage,
+): FtsRow[] {
+  const rows: FtsRow[] = [];
+
+  for (const [ref, tree] of Object.entries(state.trees)) {
+    const paths = Object.keys(tree).sort();
+    for (const path of paths) {
+      const entry = tree[path]!;
+      const bytes =
+        blobs.get(entry.sha256) ?? (sql ? readInlineBlobSync(sql, entry.sha256) : null);
+      rows.push({
+        entity_kind: "file",
+        entity_id: path,
+        ref,
+        title: path,
+        body: decodeSearchableText(bytes),
+      });
+    }
+  }
+
+  for (const ticketId of Object.keys(state.tickets).sort()) {
+    const t = state.tickets[ticketId]!;
+    rows.push({
+      entity_kind: "ticket",
+      entity_id: t.ticketId,
+      ref: "",
+      title: t.title,
+      body: ticketFtsBody(t),
+    });
+  }
+
+  for (const note of state.notes) {
+    rows.push({
+      entity_kind: "note",
+      entity_id: note.digest,
+      ref: "",
+      title: note.title ?? "",
+      body: noteFtsBody(note),
+    });
+  }
+
+  for (const digest of Object.keys(state.alerts).sort()) {
+    const alert = state.alerts[digest]!;
+    rows.push({
+      entity_kind: "alert",
+      entity_id: alert.digest,
+      ref: "",
+      title: alert.code,
+      body: alertFtsBody(alert),
+    });
+  }
+
+  for (const digest of Object.keys(state.stages).sort()) {
+    const stage = state.stages[digest]!;
+    rows.push({
+      entity_kind: "stage",
+      entity_id: stage.digest,
+      ref: stage.targetRef ?? "",
+      title: stage.stageId,
+      body: stage.summary,
+    });
+  }
+
+  return rows;
+}
+
+function insertFtsRowSync(sql: SqlStorage, row: FtsRow): void {
+  sql.exec(
+    "INSERT INTO search_fts (entity_kind, entity_id, ref, title, body) VALUES (?, ?, ?, ?, ?)",
+    row.entity_kind,
+    row.entity_id,
+    row.ref,
+    row.title,
+    row.body,
+  );
+}
+
+function resolveTreeDigestForRef(
+  state: VerifiedRepoState,
+  headDigest: string,
+): string {
+  let cursor: string | undefined = headDigest;
+  const visited = new Set<string>();
+  while (cursor && !visited.has(cursor)) {
+    visited.add(cursor);
+    const entry: VerifiedArtifactEntry | undefined = state.artifactByDigest[cursor];
+    if (!entry) break;
+    const art: SignedArtifact = entry.artifact;
+    if (
+      art.kind === "commit" ||
+      art.kind === "promote" ||
+      art.kind === "stage"
+    ) {
+      return art.tree_digest;
+    }
+    if (art.kind === "inception") {
+      return art.tree_digest ?? "";
+    }
+    cursor = art.parents[0];
+  }
+  return "";
+}
+
+/**
+ * Drops and deterministically rebuilds all derived projection tables + search_fts
+ * from a verified repository state. Must be called inside ctx.storage.transactionSync(...).
+ */
+export function rebuildDerivedProjectionsSync(
+  sql: SqlStorage,
+  state: VerifiedRepoState,
+  blobs: ReadonlyMap<string, Uint8Array>,
+): void {
+  sql.exec("DELETE FROM refs");
+  sql.exec("DELETE FROM files");
+  sql.exec("DELETE FROM stages");
+  sql.exec("DELETE FROM tickets");
+  sql.exec("DELETE FROM notes");
+  sql.exec("DELETE FROM alerts");
+  sql.exec("DELETE FROM approvals");
+  sql.exec("DELETE FROM policy_state");
+  sql.exec("DELETE FROM search_fts");
+
+  sql.exec(
+    `INSERT INTO policy_state (
+      id, bedstone_id, rp_id, inception_digest,
+      active_policy_json, policy_by_ref_json, policy_at_artifact_json
+    ) VALUES (1, ?, ?, ?, ?, ?, ?)`,
+    state.bedstoneId,
+    state.rpId,
+    state.inceptionDigest,
+    JSON.stringify(state.activePolicy),
+    JSON.stringify(state.policyByRef),
+    JSON.stringify(state.policyAtArtifact),
+  );
+
+  for (const [ref, headDigest] of Object.entries(state.refs)) {
+    const headEntry = state.artifactByDigest[headDigest];
+    const updatedAt = headEntry ? headEntry.artifact.created_at : 0;
+    const treeDigest = resolveTreeDigestForRef(state, headDigest);
+    sql.exec(
+      "INSERT INTO refs (ref, head_digest, tree_digest, updated_at) VALUES (?, ?, ?, ?)",
+      ref,
+      headDigest,
+      treeDigest,
+      updatedAt,
+    );
+
+    const tree = state.trees[ref] ?? {};
+    for (const [path, fileEntry] of Object.entries(tree)) {
+      sql.exec(
+        "INSERT INTO files (ref, path, sha256, size, mode) VALUES (?, ?, ?, ?, ?)",
+        ref,
+        path,
+        fileEntry.sha256,
+        fileEntry.size,
+        fileEntry.mode,
+      );
+    }
+  }
+
+  for (const stage of Object.values(state.stages)) {
+    sql.exec(
+      `INSERT INTO stages (
+        digest, stage_id, base_commit, tree_json, tree_digest, summary,
+        author_ids_json, created_at, ttl_ms, target_ref, status, promoted_by_digest
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      stage.digest,
+      stage.stageId,
+      stage.baseCommit,
+      JSON.stringify(stage.tree),
+      stage.treeDigest,
+      stage.summary,
+      JSON.stringify(stage.authorIds),
+      stage.createdAt,
+      stage.ttlMs ?? null,
+      stage.targetRef ?? null,
+      stage.status,
+      stage.promotedByDigest ?? null,
+    );
+  }
+
+  for (const ticket of Object.values(state.tickets)) {
+    sql.exec(
+      `INSERT INTO tickets (
+        ticket_id, title, status, fields_json, linked_digests_json,
+        comments_json, deltas_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ticket.ticketId,
+      ticket.title,
+      ticket.status,
+      JSON.stringify(ticket.fields),
+      JSON.stringify(ticket.linkedDigests),
+      JSON.stringify(ticket.comments),
+      JSON.stringify(ticket.deltas),
+      ticket.createdAt,
+      ticket.updatedAt,
+    );
+  }
+
+  for (const note of state.notes) {
+    sql.exec(
+      `INSERT INTO notes (
+        digest, title, body, target_digests_json, tags_json, author_ids_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      note.digest,
+      note.title ?? null,
+      note.body,
+      JSON.stringify(note.targetDigests),
+      JSON.stringify(note.tags),
+      JSON.stringify(note.authorIds),
+      note.createdAt,
+    );
+  }
+
+  for (const alert of Object.values(state.alerts)) {
+    sql.exec(
+      `INSERT INTO alerts (
+        digest, severity, code, message, target_digests_json,
+        evidence_ref, resolves_alert, resolved, resolved_by_digest,
+        author_ids_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      alert.digest,
+      alert.severity,
+      alert.code,
+      alert.message,
+      JSON.stringify(alert.targetDigests),
+      alert.evidenceRef ?? null,
+      alert.resolvesAlert ?? null,
+      alert.resolved ? 1 : 0,
+      alert.resolvedByDigest ?? null,
+      JSON.stringify(alert.authorIds),
+      alert.createdAt,
+    );
+  }
+
+  for (const approval of state.approvals) {
+    sql.exec(
+      `INSERT INTO approvals (
+        digest, target_digest, decision, scope, comment, approver_ids_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      approval.digest,
+      approval.targetDigest,
+      approval.decision,
+      approval.scope ?? null,
+      approval.comment ?? null,
+      JSON.stringify(approval.approverIds),
+      approval.createdAt,
+    );
+  }
+
+  const ftsRows = buildExpectedFtsRows(state, blobs, sql);
+  for (const row of ftsRows) {
+    insertFtsRowSync(sql, row);
+  }
+}
+
+function replaceRefFilesAndFtsSync(
+  sql: SqlStorage,
+  ref: string,
+  tree: FileTree,
+  blobs: ReadonlyMap<string, Uint8Array>,
+): void {
+  sql.exec("DELETE FROM files WHERE ref = ?", ref);
+  sql.exec("DELETE FROM search_fts WHERE entity_kind = 'file' AND ref = ?", ref);
+
+  for (const path of Object.keys(tree).sort()) {
+    const entry = tree[path]!;
+    sql.exec(
+      "INSERT INTO files (ref, path, sha256, size, mode) VALUES (?, ?, ?, ?, ?)",
+      ref,
+      path,
+      entry.sha256,
+      entry.size,
+      entry.mode,
+    );
+    const bytes = blobs.get(entry.sha256) ?? readInlineBlobSync(sql, entry.sha256);
+    insertFtsRowSync(sql, {
+      entity_kind: "file",
+      entity_id: path,
+      ref,
+      title: path,
+      body: decodeSearchableText(bytes),
+    });
+  }
+}
+
+function updatePolicyStateMapSync(
+  sql: SqlStorage,
+  digest: string,
+  policyForArtifact: Policy,
+  refUpdate?: { readonly ref: string; readonly policy: Policy; readonly updateActive: boolean },
+): void {
+  const row = sql
+    .exec<{
+      active_policy_json: string;
+      policy_by_ref_json: string;
+      policy_at_artifact_json: string;
+    }>(
+      "SELECT active_policy_json, policy_by_ref_json, policy_at_artifact_json FROM policy_state WHERE id = 1",
+    )
+    .toArray()[0];
+  if (!row) return;
+
+  const policyAtArtifact = JSON.parse(row.policy_at_artifact_json) as Record<
+    string,
+    Policy
+  >;
+  policyAtArtifact[digest] = policyForArtifact;
+
+  const policyByRef = JSON.parse(row.policy_by_ref_json) as Record<string, Policy>;
+  let activePolicyJson = row.active_policy_json;
+  if (refUpdate) {
+    policyByRef[refUpdate.ref] = refUpdate.policy;
+    if (refUpdate.updateActive) {
+      activePolicyJson = JSON.stringify(refUpdate.policy);
+    }
+  }
+
+  sql.exec(
+    `UPDATE policy_state
+     SET active_policy_json = ?, policy_by_ref_json = ?, policy_at_artifact_json = ?
+     WHERE id = 1`,
+    activePolicyJson,
+    JSON.stringify(policyByRef),
+    JSON.stringify(policyAtArtifact),
+  );
+}
+
+/**
+ * Incrementally applies a newly verified artifact to derived projection tables + search_fts
+ * inside ctx.storage.transactionSync(...).
+ */
+export function applyVerifiedArtifactSync(
+  sql: SqlStorage,
+  entry: VerifiedArtifactEntry,
+  nextState: VerifiedRepoState,
+  blobs: ReadonlyMap<string, Uint8Array>,
+): void {
+  const { artifact, digest, verifiedSigners } = entry;
+
+  switch (artifact.kind) {
+    case "inception": {
+      rebuildDerivedProjectionsSync(sql, nextState, blobs);
+      return;
+    }
+
+    case "policy": {
+      const parentTree = nextState.trees[artifact.ref] ?? {};
+      const treeDigest = resolveTreeDigestForRef(nextState, digest);
+      const existingRef = sql
+        .exec<{ ref: string }>("SELECT ref FROM refs WHERE ref = ?", artifact.ref)
+        .toArray()[0];
+      sql.exec(
+        `INSERT INTO refs (ref, head_digest, tree_digest, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(ref) DO UPDATE SET
+           head_digest = excluded.head_digest,
+           tree_digest = excluded.tree_digest,
+           updated_at = excluded.updated_at`,
+        artifact.ref,
+        digest,
+        treeDigest,
+        artifact.created_at,
+      );
+      if (!existingRef) {
+        replaceRefFilesAndFtsSync(sql, artifact.ref, parentTree, blobs);
+      }
+      updatePolicyStateMapSync(sql, digest, artifact.policy, {
+        ref: artifact.ref,
+        policy: artifact.policy,
+        updateActive: artifact.ref === "main" || artifact.ref === "policy",
+      });
+      return;
+    }
+
+    case "commit": {
+      const effectivePolicy = nextState.policyAtArtifact[digest]!;
+      sql.exec(
+        `INSERT INTO refs (ref, head_digest, tree_digest, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(ref) DO UPDATE SET
+           head_digest = excluded.head_digest,
+           tree_digest = excluded.tree_digest,
+           updated_at = excluded.updated_at`,
+        artifact.ref,
+        digest,
+        artifact.tree_digest,
+        artifact.created_at,
+      );
+      replaceRefFilesAndFtsSync(sql, artifact.ref, artifact.tree, blobs);
+      updatePolicyStateMapSync(sql, digest, effectivePolicy, {
+        ref: artifact.ref,
+        policy: effectivePolicy,
+        updateActive: false,
+      });
+      return;
+    }
+
+    case "stage": {
+      const effectivePolicy = nextState.policyAtArtifact[digest]!;
+      sql.exec(
+        `INSERT INTO stages (
+          digest, stage_id, base_commit, tree_json, tree_digest, summary,
+          author_ids_json, created_at, ttl_ms, target_ref, status, promoted_by_digest
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL)`,
+        digest,
+        artifact.stage_id,
+        artifact.base_commit,
+        JSON.stringify(artifact.tree),
+        artifact.tree_digest,
+        artifact.summary,
+        JSON.stringify(verifiedSigners),
+        artifact.created_at,
+        artifact.ttl_ms ?? null,
+        artifact.target_ref ?? null,
+      );
+      updatePolicyStateMapSync(sql, digest, effectivePolicy);
+      insertFtsRowSync(sql, {
+        entity_kind: "stage",
+        entity_id: digest,
+        ref: artifact.target_ref ?? "",
+        title: artifact.stage_id,
+        body: artifact.summary,
+      });
+      return;
+    }
+
+    case "promote": {
+      const effectivePolicy = nextState.policyAtArtifact[digest]!;
+      const resultingTree = nextState.trees[artifact.ref] ?? {};
+      const parentDigest = artifact.parents[0]!;
+      sql.exec(
+        `INSERT INTO refs (ref, head_digest, tree_digest, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(ref) DO UPDATE SET
+           head_digest = excluded.head_digest,
+           tree_digest = excluded.tree_digest,
+           updated_at = excluded.updated_at`,
+        artifact.ref,
+        digest,
+        artifact.tree_digest,
+        artifact.created_at,
+      );
+      replaceRefFilesAndFtsSync(sql, artifact.ref, resultingTree, blobs);
+      sql.exec(
+        "UPDATE stages SET status = 'promoted', promoted_by_digest = ? WHERE digest = ?",
+        digest,
+        artifact.stage_digest,
+      );
+      sql.exec(
+        `UPDATE stages
+         SET status = 'superseded'
+         WHERE digest != ?
+           AND status = 'open'
+           AND base_commit = ?
+           AND (target_ref IS NULL OR target_ref = ?)`,
+        artifact.stage_digest,
+        parentDigest,
+        artifact.ref,
+      );
+      updatePolicyStateMapSync(sql, digest, effectivePolicy, {
+        ref: artifact.ref,
+        policy: effectivePolicy,
+        updateActive: false,
+      });
+      return;
+    }
+
+    case "ticket_delta": {
+      const effectivePolicy = nextState.policyAtArtifact[digest]!;
+      const existingRow = sql
+        .exec<{
+          title: string;
+          status: string;
+          fields_json: string;
+          linked_digests_json: string;
+          comments_json: string;
+          deltas_json: string;
+          created_at: number;
+        }>(
+          `SELECT title, status, fields_json, linked_digests_json, comments_json, deltas_json, created_at
+           FROM tickets WHERE ticket_id = ?`,
+          artifact.ticket_id,
+        )
+        .toArray()[0];
+
+      const mergedFields: Record<string, TicketFieldValue> = existingRow
+        ? (JSON.parse(existingRow.fields_json) as Record<string, TicketFieldValue>)
+        : {};
+      if (artifact.fields) {
+        for (const [k, v] of Object.entries(artifact.fields)) {
+          mergedFields[k] = v;
+        }
+      }
+      const linkedSet = new Set<string>(
+        existingRow ? (JSON.parse(existingRow.linked_digests_json) as string[]) : [],
+      );
+      if (artifact.linked_digests) {
+        for (const d of artifact.linked_digests) {
+          linkedSet.add(d);
+        }
+      }
+      const comments: TicketComment[] = existingRow
+        ? (JSON.parse(existingRow.comments_json) as TicketComment[])
+        : [];
+      if (artifact.comment !== undefined) {
+        comments.push({
+          digest,
+          authorIds: [...verifiedSigners],
+          body: artifact.comment,
+          createdAt: artifact.created_at,
+        });
+      }
+      const deltas: string[] = existingRow
+        ? (JSON.parse(existingRow.deltas_json) as string[])
+        : [];
+      deltas.push(digest);
+
+      const ticket: TicketProjection = {
+        ticketId: artifact.ticket_id,
+        title: artifact.title ?? existingRow?.title ?? artifact.ticket_id,
+        status: (artifact.status ?? existingRow?.status ?? "open") as TicketStatus,
+        fields: mergedFields,
+        linkedDigests: Array.from(linkedSet),
+        comments,
+        deltas,
+        createdAt: existingRow?.created_at ?? artifact.created_at,
+        updatedAt: artifact.created_at,
+      };
+
+      sql.exec(
+        `INSERT INTO tickets (
+          ticket_id, title, status, fields_json, linked_digests_json,
+          comments_json, deltas_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(ticket_id) DO UPDATE SET
+          title = excluded.title,
+          status = excluded.status,
+          fields_json = excluded.fields_json,
+          linked_digests_json = excluded.linked_digests_json,
+          comments_json = excluded.comments_json,
+          deltas_json = excluded.deltas_json,
+          updated_at = excluded.updated_at`,
+        ticket.ticketId,
+        ticket.title,
+        ticket.status,
+        JSON.stringify(ticket.fields),
+        JSON.stringify(ticket.linkedDigests),
+        JSON.stringify(ticket.comments),
+        JSON.stringify(ticket.deltas),
+        ticket.createdAt,
+        ticket.updatedAt,
+      );
+      updatePolicyStateMapSync(sql, digest, effectivePolicy);
+      sql.exec(
+        "DELETE FROM search_fts WHERE entity_kind = 'ticket' AND entity_id = ?",
+        ticket.ticketId,
+      );
+      insertFtsRowSync(sql, {
+        entity_kind: "ticket",
+        entity_id: ticket.ticketId,
+        ref: "",
+        title: ticket.title,
+        body: ticketFtsBody(ticket),
+      });
+      return;
+    }
+
+    case "note": {
+      const effectivePolicy = nextState.policyAtArtifact[digest]!;
+      const note: NoteProjection = {
+        digest,
+        ...(artifact.title !== undefined ? { title: artifact.title } : {}),
+        body: artifact.body,
+        targetDigests: [...(artifact.target_digests ?? [])],
+        tags: [...(artifact.tags ?? [])],
+        authorIds: [...verifiedSigners],
+        createdAt: artifact.created_at,
+      };
+      sql.exec(
+        `INSERT INTO notes (
+          digest, title, body, target_digests_json, tags_json, author_ids_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        note.digest,
+        note.title ?? null,
+        note.body,
+        JSON.stringify(note.targetDigests),
+        JSON.stringify(note.tags),
+        JSON.stringify(note.authorIds),
+        note.createdAt,
+      );
+      updatePolicyStateMapSync(sql, digest, effectivePolicy);
+      insertFtsRowSync(sql, {
+        entity_kind: "note",
+        entity_id: note.digest,
+        ref: "",
+        title: note.title ?? "",
+        body: noteFtsBody(note),
+      });
+      return;
+    }
+
+    case "alert": {
+      const effectivePolicy = nextState.policyAtArtifact[digest]!;
+      const alert: AlertProjection = {
+        digest,
+        severity: artifact.severity,
+        code: artifact.code,
+        message: artifact.message,
+        targetDigests: [...artifact.target_digests],
+        ...(artifact.evidence_ref !== undefined
+          ? { evidenceRef: artifact.evidence_ref }
+          : {}),
+        ...(artifact.resolves_alert !== undefined
+          ? { resolvesAlert: artifact.resolves_alert }
+          : {}),
+        resolved: false,
+        authorIds: [...verifiedSigners],
+        createdAt: artifact.created_at,
+      };
+      sql.exec(
+        `INSERT INTO alerts (
+          digest, severity, code, message, target_digests_json,
+          evidence_ref, resolves_alert, resolved, resolved_by_digest,
+          author_ids_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`,
+        alert.digest,
+        alert.severity,
+        alert.code,
+        alert.message,
+        JSON.stringify(alert.targetDigests),
+        alert.evidenceRef ?? null,
+        alert.resolvesAlert ?? null,
+        JSON.stringify(alert.authorIds),
+        alert.createdAt,
+      );
+      if (artifact.resolves_alert !== undefined) {
+        sql.exec(
+          "UPDATE alerts SET resolved = 1, resolved_by_digest = ? WHERE digest = ?",
+          digest,
+          artifact.resolves_alert,
+        );
+      }
+      updatePolicyStateMapSync(sql, digest, effectivePolicy);
+      insertFtsRowSync(sql, {
+        entity_kind: "alert",
+        entity_id: alert.digest,
+        ref: "",
+        title: alert.code,
+        body: alertFtsBody(alert),
+      });
+      return;
+    }
+
+    case "approval": {
+      const effectivePolicy = nextState.policyAtArtifact[digest]!;
+      sql.exec(
+        `INSERT INTO approvals (
+          digest, target_digest, decision, scope, comment, approver_ids_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        digest,
+        artifact.target_digest,
+        artifact.decision,
+        artifact.scope ?? null,
+        artifact.comment ?? null,
+        JSON.stringify(verifiedSigners),
+        artifact.created_at,
+      );
+      updatePolicyStateMapSync(sql, digest, effectivePolicy);
+      return;
+    }
+  }
+}
+
+export interface SnapshotProjectionResult {
+  readonly projection: Partial<RepoProjection>;
+  readonly inceptionDigest: string | null;
+  readonly parseCorruptionFields: readonly string[];
+}
+
+/**
+ * Reads the current derived projection tables from SQLite for V7 divergence comparison
+ * or getState() queries. Tolerates corrupted JSON in derived tables by recording them
+ * in parseCorruptionFields so verifyAndRebuild() can detect and repair them.
+ */
+export function readDerivedProjectionSync(
+  sql: SqlStorage,
+): SnapshotProjectionResult {
+  const corruptFields: string[] = [];
+
+  const policyRow = sql
+    .exec<{
+      bedstone_id: string;
+      rp_id: string;
+      inception_digest: string;
+      active_policy_json: string;
+      policy_by_ref_json: string;
+      policy_at_artifact_json: string;
+    }>(
+      `SELECT bedstone_id, rp_id, inception_digest,
+              active_policy_json, policy_by_ref_json, policy_at_artifact_json
+       FROM policy_state WHERE id = 1`,
+    )
+    .toArray()[0];
+
+  const projection: Record<string, unknown> = {};
+  let inceptionDigest: string | null = null;
+
+  if (policyRow) {
+    projection["bedstoneId"] = policyRow.bedstone_id;
+    projection["rpId"] = policyRow.rp_id;
+    inceptionDigest = policyRow.inception_digest;
+    try {
+      projection["activePolicy"] = JSON.parse(policyRow.active_policy_json) as Policy;
+    } catch {
+      corruptFields.push("activePolicy");
+    }
+    try {
+      projection["policyByRef"] = JSON.parse(policyRow.policy_by_ref_json) as Record<
+        string,
+        Policy
+      >;
+    } catch {
+      corruptFields.push("policyByRef");
+    }
+    try {
+      projection["policyAtArtifact"] = JSON.parse(
+        policyRow.policy_at_artifact_json,
+      ) as Record<string, Policy>;
+    } catch {
+      corruptFields.push("policyAtArtifact");
+    }
+  } else {
+    corruptFields.push("policy_state");
+  }
+
+  const refs: Record<string, string> = {};
+  const trees: Record<string, Record<string, { sha256: string; size: number; mode: string }>> = {};
+  for (const r of sql
+    .exec<{ ref: string; head_digest: string }>("SELECT ref, head_digest FROM refs")
+    .toArray()) {
+    refs[r.ref] = r.head_digest;
+    trees[r.ref] = {};
+  }
+  for (const f of sql
+    .exec<{ ref: string; path: string; sha256: string; size: number; mode: string }>(
+      "SELECT ref, path, sha256, size, mode FROM files",
+    )
+    .toArray()) {
+    if (!trees[f.ref]) {
+      trees[f.ref] = {};
+    }
+    trees[f.ref]![f.path] = {
+      sha256: f.sha256,
+      size: f.size,
+      mode: f.mode,
+    };
+  }
+  projection["refs"] = refs;
+  projection["trees"] = trees;
+
+  const stages: Record<string, StageProjection> = {};
+  try {
+    for (const s of sql
+      .exec<{
+        digest: string;
+        stage_id: string;
+        base_commit: string;
+        tree_json: string;
+        tree_digest: string;
+        summary: string;
+        author_ids_json: string;
+        created_at: number;
+        ttl_ms: number | null;
+        target_ref: string | null;
+        status: string;
+        promoted_by_digest: string | null;
+      }>("SELECT * FROM stages")
+      .toArray()) {
+      stages[s.digest] = {
+        digest: s.digest,
+        stageId: s.stage_id,
+        baseCommit: s.base_commit,
+        tree: JSON.parse(s.tree_json) as FileTree,
+        treeDigest: s.tree_digest,
+        summary: s.summary,
+        authorIds: JSON.parse(s.author_ids_json) as string[],
+        createdAt: s.created_at,
+        ...(s.ttl_ms !== null ? { ttlMs: s.ttl_ms } : {}),
+        ...(s.target_ref !== null ? { targetRef: s.target_ref } : {}),
+        status: s.status as StageProjection["status"],
+        ...(s.promoted_by_digest !== null
+          ? { promotedByDigest: s.promoted_by_digest }
+          : {}),
+      };
+    }
+    projection["stages"] = stages;
+  } catch {
+    corruptFields.push("stages");
+  }
+
+  const tickets: Record<string, TicketProjection> = {};
+  try {
+    for (const t of sql
+      .exec<{
+        ticket_id: string;
+        title: string;
+        status: string;
+        fields_json: string;
+        linked_digests_json: string;
+        comments_json: string;
+        deltas_json: string;
+        created_at: number;
+        updated_at: number;
+      }>("SELECT * FROM tickets")
+      .toArray()) {
+      tickets[t.ticket_id] = {
+        ticketId: t.ticket_id,
+        title: t.title,
+        status: t.status as TicketStatus,
+        fields: JSON.parse(t.fields_json) as Record<string, TicketFieldValue>,
+        linkedDigests: JSON.parse(t.linked_digests_json) as string[],
+        comments: JSON.parse(t.comments_json) as TicketComment[],
+        deltas: JSON.parse(t.deltas_json) as string[],
+        createdAt: t.created_at,
+        updatedAt: t.updated_at,
+      };
+    }
+    projection["tickets"] = tickets;
+  } catch {
+    corruptFields.push("tickets");
+  }
+
+  const notes: NoteProjection[] = [];
+  try {
+    for (const n of sql
+      .exec<{
+        digest: string;
+        title: string | null;
+        body: string;
+        target_digests_json: string;
+        tags_json: string;
+        author_ids_json: string;
+        created_at: number;
+      }>("SELECT * FROM notes ORDER BY rowid ASC")
+      .toArray()) {
+      notes.push({
+        digest: n.digest,
+        ...(n.title !== null ? { title: n.title } : {}),
+        body: n.body,
+        targetDigests: JSON.parse(n.target_digests_json) as string[],
+        tags: JSON.parse(n.tags_json) as string[],
+        authorIds: JSON.parse(n.author_ids_json) as string[],
+        createdAt: n.created_at,
+      });
+    }
+    projection["notes"] = notes;
+  } catch {
+    corruptFields.push("notes");
+  }
+
+  const alerts: Record<string, AlertProjection> = {};
+  try {
+    for (const a of sql
+      .exec<{
+        digest: string;
+        severity: string;
+        code: string;
+        message: string;
+        target_digests_json: string;
+        evidence_ref: string | null;
+        resolves_alert: string | null;
+        resolved: number;
+        resolved_by_digest: string | null;
+        author_ids_json: string;
+        created_at: number;
+      }>("SELECT * FROM alerts")
+      .toArray()) {
+      alerts[a.digest] = {
+        digest: a.digest,
+        severity: a.severity as AlertSeverity,
+        code: a.code,
+        message: a.message,
+        targetDigests: JSON.parse(a.target_digests_json) as string[],
+        ...(a.evidence_ref !== null ? { evidenceRef: a.evidence_ref } : {}),
+        ...(a.resolves_alert !== null ? { resolvesAlert: a.resolves_alert } : {}),
+        resolved: a.resolved !== 0,
+        ...(a.resolved_by_digest !== null
+          ? { resolvedByDigest: a.resolved_by_digest }
+          : {}),
+        authorIds: JSON.parse(a.author_ids_json) as string[],
+        createdAt: a.created_at,
+      };
+    }
+    projection["alerts"] = alerts;
+  } catch {
+    corruptFields.push("alerts");
+  }
+
+  const approvals: ApprovalProjection[] = [];
+  try {
+    for (const ap of sql
+      .exec<{
+        digest: string;
+        target_digest: string;
+        decision: string;
+        scope: string | null;
+        comment: string | null;
+        approver_ids_json: string;
+        created_at: number;
+      }>("SELECT * FROM approvals ORDER BY rowid ASC")
+      .toArray()) {
+      approvals.push({
+        digest: ap.digest,
+        targetDigest: ap.target_digest,
+        decision: ap.decision as ApprovalDecision,
+        ...(ap.scope !== null ? { scope: ap.scope } : {}),
+        ...(ap.comment !== null ? { comment: ap.comment } : {}),
+        approverIds: JSON.parse(ap.approver_ids_json) as string[],
+        createdAt: ap.created_at,
+      });
+    }
+    projection["approvals"] = approvals;
+  } catch {
+    corruptFields.push("approvals");
+  }
+
+  return {
+    projection: projection as Partial<RepoProjection>,
+    inceptionDigest,
+    parseCorruptionFields: corruptFields,
+  };
+}
+
+const CHECKED_PROJECTION_FIELDS: readonly (keyof RepoProjection)[] = [
+  "bedstoneId",
+  "rpId",
+  "refs",
+  "trees",
+  "activePolicy",
+  "policyByRef",
+  "policyAtArtifact",
+  "stages",
+  "tickets",
+  "notes",
+  "alerts",
+  "approvals",
+];
+
+/**
+ * Compares the current SQLite derived tables + search_fts against a verified RepoProjection
+ * using @bedstone/core's verifyProjectionIntegrity and canonical FTS5 row comparison.
+ */
+export function detectProjectionDivergenceSync(
+  sql: SqlStorage,
+  verified: VerifiedRepoState,
+  blobs: ReadonlyMap<string, Uint8Array>,
+): readonly string[] {
+  const snapshot = readDerivedProjectionSync(sql);
+  const divergent = new Set<string>(snapshot.parseCorruptionFields);
+
+  for (const field of CHECKED_PROJECTION_FIELDS) {
+    if (divergent.has(field)) continue;
+    const claimedValue = snapshot.projection[field];
+    if (claimedValue === undefined) {
+      divergent.add(field);
+      continue;
+    }
+    const check = verifyProjectionIntegrity(verified, {
+      [field]: claimedValue,
+    } as Partial<RepoProjection>);
+    if (!check.ok) {
+      divergent.add(field);
+    }
+  }
+
+  // Also detect search_fts divergence
+  const expectedFts = buildExpectedFtsRows(verified, blobs, sql);
+  const actualFtsRows = sql
+    .exec<{
+      entity_kind: string;
+      entity_id: string;
+      ref: string;
+      title: string;
+      body: string;
+    }>(
+      "SELECT entity_kind, entity_id, ref, title, body FROM search_fts ORDER BY entity_kind, ref, entity_id, title, body",
+    )
+    .toArray();
+  const sortedExpectedFts = [...expectedFts].sort((a, b) =>
+    `${a.entity_kind} ${a.ref} ${a.entity_id} ${a.title} ${a.body}`.localeCompare(
+      `${b.entity_kind} ${b.ref} ${b.entity_id} ${b.title} ${b.body}`,
+    ),
+  );
+  const sortedActualFts = [...actualFtsRows].sort((a, b) =>
+    `${a.entity_kind} ${a.ref} ${a.entity_id} ${a.title} ${a.body}`.localeCompare(
+      `${b.entity_kind} ${b.ref} ${b.entity_id} ${b.title} ${b.body}`,
+    ),
+  );
+  const expJcs = canonicalizeJcs(sortedExpectedFts);
+  const actJcs = canonicalizeJcs(sortedActualFts);
+  if (!expJcs.ok || !actJcs.ok || expJcs.value !== actJcs.value) {
+    divergent.add("search_fts");
+  }
+
+  return Array.from(divergent);
+}
+
+export function readRepoStateResponseSync(
+  sql: SqlStorage,
+): Result<RepoStateResponse, BedstoneError> {
+  const snapshot = readDerivedProjectionSync(sql);
+  if (
+    snapshot.parseCorruptionFields.length > 0 ||
+    !snapshot.inceptionDigest ||
+    !snapshot.projection.bedstoneId ||
+    !snapshot.projection.rpId ||
+    !snapshot.projection.activePolicy
+  ) {
+    const count =
+      sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM artifacts").toArray()[0]
+        ?.cnt ?? 0;
+    if (count === 0) {
+      return err({
+        code: "InvalidManifest",
+        message: "Repository has not been initialized with an inception artifact",
+      });
+    }
+    return err({
+      code: "CorruptProjection",
+      message: `Derived projection tables are corrupt or incomplete (${snapshot.parseCorruptionFields.join(", ")}); run verifyAndRebuild()`,
+      field: snapshot.parseCorruptionFields[0],
+    });
+  }
+
+  const artifactCount =
+    sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM artifacts").toArray()[0]
+      ?.cnt ?? 0;
+  const pendingOutboxCount =
+    sql
+      .exec<{ cnt: number }>(
+        "SELECT COUNT(*) AS cnt FROM event_outbox WHERE delivered_at IS NULL",
+      )
+      .toArray()[0]?.cnt ?? 0;
+
+  return ok({
+    bedstoneId: snapshot.projection.bedstoneId,
+    rpId: snapshot.projection.rpId,
+    inceptionDigest: snapshot.inceptionDigest,
+    refs: snapshot.projection.refs ?? {},
+    trees: snapshot.projection.trees ?? {},
+    activePolicy: snapshot.projection.activePolicy,
+    policyByRef: snapshot.projection.policyByRef ?? {},
+    stages: snapshot.projection.stages ?? {},
+    tickets: snapshot.projection.tickets ?? {},
+    notes: snapshot.projection.notes ?? [],
+    alerts: snapshot.projection.alerts ?? {},
+    approvals: snapshot.projection.approvals ?? [],
+    artifactCount,
+    pendingOutboxCount,
+  });
+}
+
+export function querySearchFtsSync(
+  sql: SqlStorage,
+  req: SearchRequest,
+): Result<SearchResponse, BedstoneError> {
+  const trimmed = req.query.trim();
+  if (trimmed.length === 0) {
+    return ok({ query: req.query, hits: [] });
+  }
+  const limit = Math.min(Math.max(Math.trunc(req.limit ?? 25), 1), 200);
+
+  const clauses: string[] = ["search_fts MATCH ?"];
+  const params: unknown[] = [trimmed];
+  if (req.kind !== undefined) {
+    clauses.push("entity_kind = ?");
+    params.push(req.kind);
+  }
+  if (req.ref !== undefined) {
+    clauses.push("ref = ?");
+    params.push(req.ref);
+  }
+  params.push(limit);
+
+  try {
+    const rows = sql
+      .exec<{
+        entity_kind: string;
+        entity_id: string;
+        ref: string;
+        title: string;
+        snippet: string;
+        rank: number;
+      }>(
+        `SELECT entity_kind, entity_id, ref, title,
+                snippet(search_fts, 4, '[', ']', '...', 16) AS snippet,
+                bm25(search_fts) AS rank
+         FROM search_fts
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY rank ASC
+         LIMIT ?`,
+        ...params,
+      )
+      .toArray();
+
+    const hits: SearchHit[] = rows.map((r) => ({
+      entityKind: r.entity_kind as SearchEntityKind,
+      entityId: r.entity_id,
+      ...(r.ref.length > 0 ? { ref: r.ref } : {}),
+      title: r.title,
+      snippet: r.snippet,
+      rank: r.rank,
+    }));
+
+    return ok({ query: req.query, hits });
+  } catch (e) {
+    return err({
+      code: "InvalidManifest",
+      message: `Invalid FTS5 search query: ${String(e)}`,
+      path: "query",
+    });
+  }
+}

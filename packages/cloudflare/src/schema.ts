@@ -1,0 +1,166 @@
+/**
+ * Bedstone DO SQLite Schema:
+ * - Authoritative tables: artifacts, inline_blobs
+ * - Derived projection tables: refs, files, stages, tickets, notes, alerts, approvals, policy_state, search_fts (FTS5)
+ * - Outbox table: event_outbox
+ */
+
+export const SCHEMA_STATEMENTS: readonly string[] = [
+  // Authoritative append-only artifact log
+  `CREATE TABLE IF NOT EXISTS artifacts (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    digest TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    parent_digests TEXT NOT NULL,
+    raw_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+
+  // Authoritative inline blobs (<= 64 KiB)
+  `CREATE TABLE IF NOT EXISTS inline_blobs (
+    sha256 TEXT PRIMARY KEY,
+    bytes BLOB NOT NULL
+  )`,
+
+  // Derived projection: ref heads
+  `CREATE TABLE IF NOT EXISTS refs (
+    ref TEXT PRIMARY KEY,
+    head_digest TEXT NOT NULL,
+    tree_digest TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+
+  // Derived projection: materialized file trees per ref
+  `CREATE TABLE IF NOT EXISTS files (
+    ref TEXT NOT NULL,
+    path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mode TEXT NOT NULL,
+    PRIMARY KEY (ref, path)
+  )`,
+
+  // Derived projection: staged proposals
+  `CREATE TABLE IF NOT EXISTS stages (
+    digest TEXT PRIMARY KEY,
+    stage_id TEXT NOT NULL,
+    base_commit TEXT NOT NULL,
+    tree_json TEXT NOT NULL,
+    tree_digest TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    author_ids_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    ttl_ms INTEGER,
+    target_ref TEXT,
+    status TEXT NOT NULL,
+    promoted_by_digest TEXT
+  )`,
+
+  // Derived projection: materialized review tickets
+  `CREATE TABLE IF NOT EXISTS tickets (
+    ticket_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL,
+    fields_json TEXT NOT NULL,
+    linked_digests_json TEXT NOT NULL,
+    comments_json TEXT NOT NULL,
+    deltas_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+
+  // Derived projection: tech notes
+  `CREATE TABLE IF NOT EXISTS notes (
+    digest TEXT PRIMARY KEY,
+    title TEXT,
+    body TEXT NOT NULL,
+    target_digests_json TEXT NOT NULL,
+    tags_json TEXT NOT NULL,
+    author_ids_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+
+  // Derived projection: alerts
+  `CREATE TABLE IF NOT EXISTS alerts (
+    digest TEXT PRIMARY KEY,
+    severity TEXT NOT NULL,
+    code TEXT NOT NULL,
+    message TEXT NOT NULL,
+    target_digests_json TEXT NOT NULL,
+    evidence_ref TEXT,
+    resolves_alert TEXT,
+    resolved INTEGER NOT NULL,
+    resolved_by_digest TEXT,
+    author_ids_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+
+  // Derived projection: standalone approvals
+  `CREATE TABLE IF NOT EXISTS approvals (
+    digest TEXT PRIMARY KEY,
+    target_digest TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    scope TEXT,
+    comment TEXT,
+    approver_ids_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+
+  // Derived projection: singleton repository identity and policy snapshots
+  `CREATE TABLE IF NOT EXISTS policy_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    bedstone_id TEXT NOT NULL,
+    rp_id TEXT NOT NULL,
+    inception_digest TEXT NOT NULL,
+    active_policy_json TEXT NOT NULL,
+    policy_by_ref_json TEXT NOT NULL,
+    policy_at_artifact_json TEXT NOT NULL
+  )`,
+
+  // Derived projection: FTS5 full-text search index over files, tickets, notes, alerts, stages
+  `CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
+    entity_kind,
+    entity_id,
+    ref,
+    title,
+    body,
+    tokenize = 'unicode61'
+  )`,
+
+  // Transactional Claim-Check outbox
+  `CREATE TABLE IF NOT EXISTS event_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bedstone_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    digest TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    ref TEXT,
+    actor_key_id TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    occurred_at INTEGER NOT NULL,
+    delivered_at INTEGER
+  )`,
+
+  `CREATE INDEX IF NOT EXISTS idx_files_sha256 ON files(sha256)`,
+  `CREATE INDEX IF NOT EXISTS idx_stages_status ON stages(status)`,
+  `CREATE INDEX IF NOT EXISTS idx_outbox_undelivered ON event_outbox(delivered_at, id)`,
+];
+
+export function initializeSchema(sql: SqlStorage): void {
+  for (const stmt of SCHEMA_STATEMENTS) {
+    sql.exec(stmt);
+  }
+}
+
+export function toExactArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
+}
+
+export function sqlBlobToUint8Array(value: ArrayBuffer | Uint8Array): Uint8Array {
+  if (value instanceof Uint8Array) {
+    return new Uint8Array(value);
+  }
+  return new Uint8Array(value);
+}

@@ -1,0 +1,256 @@
+import type {
+  AlertProjection,
+  ApprovalProjection,
+  ArtifactKind,
+  BedstoneError,
+  FileEntry,
+  FileTree,
+  NoteProjection,
+  Policy,
+  SignedArtifact,
+  StageProjection,
+  TicketProjection,
+  VerifiedRepoState,
+} from "@bedstone/core";
+
+/** Blobs <= 64 KiB store inline in DO SQLite; blobs > 64 KiB spill to R2. */
+export const INLINE_BLOB_MAX_BYTES = 65_536 as const;
+
+export const CAPABILITY_SCOPES = ["read", "stage", "append", "promote"] as const;
+export type CapabilityScope = (typeof CAPABILITY_SCOPES)[number];
+
+export type CapabilityTokenAlgorithm = "ed25519" | "hs256";
+
+export interface CapabilityTokenPayload {
+  readonly bedstoneId: string;
+  readonly scopes: readonly CapabilityScope[];
+  readonly keyId: string;
+  /** Epoch milliseconds when this token expires. No 60s minimum floor. */
+  readonly expiresAt: number;
+  /** Optional epoch milliseconds when this token was issued. */
+  readonly issuedAt?: number;
+}
+
+export interface CapabilityTokenVerifierConfig {
+  /** UTF-8 secret or raw bytes for HMAC-SHA256 (hs256) capability tokens. */
+  readonly hmacSecret?: string | Uint8Array;
+  /** Base64url-encoded 32-byte raw or SPKI DER Ed25519 public key (or CryptoKey) for ed25519 capability tokens. */
+  readonly ed25519PublicKey?: string | CryptoKey;
+  /** Optional key lookup by keyId for multi-key Ed25519 or HMAC verification. */
+  readonly resolveKey?: (
+    keyId: string,
+    algorithm: CapabilityTokenAlgorithm,
+  ) => Promise<string | Uint8Array | CryptoKey | null> | string | Uint8Array | CryptoKey | null;
+}
+
+export interface ClaimCheckEvent {
+  readonly bedstoneId: string;
+  readonly seq: number;
+  readonly digest: string;
+  readonly kind: ArtifactKind;
+  readonly ref?: string;
+  readonly actorKeyId: string;
+  readonly summary: string;
+  readonly occurredAt: number;
+}
+
+export interface BedstoneQueueBinding {
+  send(message: unknown, options?: unknown): Promise<void>;
+}
+
+export interface BedstoneOutboxEmitter {
+  emit(event: ClaimCheckEvent): Promise<void> | void;
+}
+
+export interface BedstoneEnv {
+  readonly BEDSTONE_DO: DurableObjectNamespace;
+  readonly BEDSTONE_BLOBS: R2Bucket;
+  readonly BEDSTONE_EVENTS?: BedstoneQueueBinding;
+  readonly BEDSTONE_TOKEN_HMAC_SECRET?: string;
+  readonly BEDSTONE_TOKEN_ED25519_PUBLIC_KEY?: string;
+  readonly BEDSTONE_EXPECTED_ORIGIN?: string;
+  readonly BEDSTONE_REQUIRE_TOKENS?: string;
+}
+
+export interface AuthContext {
+  readonly token?: string;
+  readonly nowMs?: number;
+}
+
+export interface InceptionRequest extends AuthContext {
+  readonly artifact?: unknown;
+  readonly rawJson?: string;
+  /** Optional blobs keyed by sha256 to persist alongside inception. */
+  readonly blobs?: Readonly<Record<string, Uint8Array>>;
+}
+
+export interface SubmitArtifactRequest extends AuthContext {
+  readonly artifact?: unknown;
+  readonly rawJson?: string;
+  /** Optional blobs keyed by sha256 to persist prior to SQLite commit. */
+  readonly blobs?: Readonly<Record<string, Uint8Array>>;
+  /** Enforce signer [notBefore, notAfter] against live clock in addition to artifact.created_at. */
+  readonly enforceClockWindow?: boolean;
+}
+
+export interface SubmitArtifactResponse {
+  readonly seq: number;
+  readonly digest: string;
+  readonly bedstoneId: string;
+  readonly kind: ArtifactKind;
+  readonly ref?: string;
+  readonly verifiedSigners: readonly string[];
+  readonly event: ClaimCheckEvent;
+}
+
+export interface PutBlobRequest extends AuthContext {
+  readonly bytes: Uint8Array;
+  readonly expectedSha256?: string;
+  /** Required only when spilling a > 64 KiB blob to R2 before inception has run. */
+  readonly bedstoneId?: string;
+}
+
+export interface PutBlobResponse {
+  readonly sha256: string;
+  readonly size: number;
+  readonly storage: "inline" | "r2";
+  readonly r2Key?: string;
+}
+
+export interface GetBlobRequest extends AuthContext {
+  readonly sha256: string;
+}
+
+export interface GetBlobResponse {
+  readonly sha256: string;
+  readonly size: number;
+  readonly bytes: Uint8Array;
+  readonly storage: "inline" | "r2";
+}
+
+export interface ReadRequest extends AuthContext {}
+
+export interface AdminRequest extends AuthContext {}
+
+export interface GetFileRequest extends AuthContext {
+  readonly ref?: string;
+  readonly path: string;
+  readonly includeContent?: boolean;
+}
+
+export interface GetFileResponse {
+  readonly ref: string;
+  readonly path: string;
+  readonly entry: FileEntry;
+  readonly storage?: "inline" | "r2";
+  readonly bytes?: Uint8Array;
+}
+
+export type SearchEntityKind = "file" | "ticket" | "note" | "alert" | "stage";
+
+export interface SearchRequest extends AuthContext {
+  readonly query: string;
+  readonly kind?: SearchEntityKind;
+  readonly ref?: string;
+  readonly limit?: number;
+}
+
+export interface SearchHit {
+  readonly entityKind: SearchEntityKind;
+  readonly entityId: string;
+  readonly ref?: string;
+  readonly title: string;
+  readonly snippet: string;
+  readonly rank: number;
+}
+
+export interface SearchResponse {
+  readonly query: string;
+  readonly hits: readonly SearchHit[];
+}
+
+export interface RepoStateResponse {
+  readonly bedstoneId: string;
+  readonly rpId: string;
+  readonly inceptionDigest: string;
+  readonly refs: Readonly<Record<string, string>>;
+  readonly trees: Readonly<Record<string, FileTree>>;
+  readonly activePolicy: Policy;
+  readonly policyByRef: Readonly<Record<string, Policy>>;
+  readonly stages: Readonly<Record<string, StageProjection>>;
+  readonly tickets: Readonly<Record<string, TicketProjection>>;
+  readonly notes: readonly NoteProjection[];
+  readonly alerts: Readonly<Record<string, AlertProjection>>;
+  readonly approvals: readonly ApprovalProjection[];
+  readonly artifactCount: number;
+  readonly pendingOutboxCount: number;
+}
+
+export interface VerifyAndRebuildResult {
+  readonly bedstoneId: string;
+  readonly artifactCount: number;
+  readonly divergenceDetected: boolean;
+  readonly divergentFields: readonly string[];
+  readonly rebuilt: boolean;
+  readonly state: VerifiedRepoState;
+}
+
+export interface GcStagesRequest extends AuthContext {}
+
+export interface GcStagesResult {
+  readonly deletedStages: readonly string[];
+  readonly deletedInlineBlobs: readonly string[];
+  readonly deletedR2Blobs: readonly string[];
+  readonly nextAlarmAt: number | null;
+}
+
+export interface DrainOutboxRequest extends AuthContext {
+  readonly limit?: number;
+}
+
+export interface DrainOutboxResult {
+  readonly deliveredCount: number;
+  readonly remainingCount: number;
+  readonly events: readonly ClaimCheckEvent[];
+}
+
+export interface ExportBundleResponse {
+  readonly bedstoneId: string;
+  readonly ndjson: string;
+  readonly artifactCount: number;
+  readonly blobCount: number;
+  readonly sha256: string;
+}
+
+export interface ArtifactRowRecord {
+  readonly seq: number;
+  readonly digest: string;
+  readonly kind: ArtifactKind;
+  readonly parentDigests: readonly string[];
+  readonly rawJson: string;
+  readonly artifact: SignedArtifact;
+  readonly createdAt: number;
+}
+
+export function bedstoneErrorToHttpStatus(error: BedstoneError): number {
+  switch (error.code) {
+    case "InvalidManifest":
+      return 400;
+    case "KeyExpired":
+    case "KeyRevoked":
+    case "UserVerificationRequired":
+    case "DeviceBoundKeyRequired":
+      return 401;
+    case "SelfAuthorization":
+    case "InsufficientRole":
+    case "QuorumNotMet":
+    case "BindingMismatch":
+      return 403;
+    case "HeadMismatch":
+      return 409;
+    case "DigestMismatch":
+      return 422;
+    case "CorruptProjection":
+      return 500;
+  }
+}
