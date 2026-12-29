@@ -10,6 +10,7 @@ import {
   type TicketStatus,
 } from "@bedstone/core";
 import { resolveArtifactDigestPrefix, type CliIo } from "../io.js";
+import { fetchRemoteStateWithoutTrees } from "../remote.js";
 import {
   loadRepoForRead,
   loadRepoForWrite,
@@ -89,11 +90,28 @@ export async function runTicketsCommand(
       });
     }
 
-    const loaded = await loadRepoForRead(globals, io);
-    if (!loaded.ok) return loaded;
-    const { state } = loaded.value;
+    let bedstoneId: string;
+    let ticketMap: Readonly<Record<string, import("@bedstone/core").TicketProjection>>;
+    if (globals.remote) {
+      const st = await fetchRemoteStateWithoutTrees(globals.remote, io);
+      if (st.status === "error") return err(st.error);
+      if (st.status === "ok") {
+        bedstoneId = st.value.bedstoneId;
+        ticketMap = st.value.tickets;
+      } else {
+        const loaded = await loadRepoForRead(globals, io);
+        if (!loaded.ok) return loaded;
+        bedstoneId = loaded.value.state.bedstoneId;
+        ticketMap = loaded.value.state.tickets;
+      }
+    } else {
+      const loaded = await loadRepoForRead(globals, io);
+      if (!loaded.ok) return loaded;
+      bedstoneId = loaded.value.state.bedstoneId;
+      ticketMap = loaded.value.state.tickets;
+    }
 
-    let tickets = Object.values(state.tickets).sort((a, b) =>
+    let tickets = Object.values(ticketMap).sort((a, b) =>
       a.ticketId.localeCompare(b.ticketId),
     );
     if (statusFilter !== undefined) {
@@ -101,7 +119,7 @@ export async function runTicketsCommand(
     }
 
     const data = {
-      bedstoneId: state.bedstoneId,
+      bedstoneId,
       count: tickets.length,
       tickets,
     };

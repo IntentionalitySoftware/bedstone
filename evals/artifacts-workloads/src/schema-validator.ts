@@ -307,196 +307,49 @@ export function validateArtifactsAgainstToolsCatalog(opts: {
     let toolName: string;
     let errors: string[] = [];
 
-    switch (artifact.kind) {
-      case "inception": {
-        toolName = "bedstone_init_repository + $defs.InceptionManifest";
-        errors.push(
-          ...validateAgainstSchema(artifact, defs["InceptionManifest"]!, defs, "$"),
-        );
-        errors.push(
-          ...validateAgainstSchema(
-            omitKeys(raw, ["format", "kind"]),
-            mustTool("bedstone_init_repository"),
-            defs,
-            "$.toolInput",
-          ),
-        );
-        break;
-      }
-      case "policy": {
-        toolName = "bedstone_update_policy";
-        errors.push(
-          ...validateAgainstSchema(
-            omitKeys(raw, ["format", "kind"]),
-            mustTool("bedstone_update_policy"),
-            defs,
-            "$",
-          ),
-        );
-        break;
-      }
-      case "stage": {
-        toolName = "bedstone_stage_proposal + $defs.ArtifactSignature";
-        errors.push(
-          ...validateAgainstSchema(
-            omitKeys(raw, ["format", "kind", "signatures"]),
-            mustTool("bedstone_stage_proposal"),
-            defs,
-            "$",
-          ),
-        );
-        for (let s = 0; s < artifact.signatures.length; s++) {
-          errors.push(
-            ...validateAgainstSchema(
-              artifact.signatures[s],
-              defs["ArtifactSignature"]!,
-              defs,
-              "$.signatures[" + s + "]",
-            ),
-          );
-        }
-        break;
-      }
-      case "promote": {
-        toolName = "bedstone_promote_stage";
-        errors.push(
-          ...validateAgainstSchema(
-            omitKeys(raw, ["format", "kind"]),
-            mustTool("bedstone_promote_stage"),
-            defs,
-            "$",
-          ),
-        );
-        break;
-      }
-      case "ticket_delta": {
-        toolName = "bedstone_append_ticket_delta + $defs.ArtifactSignature";
-        errors.push(
-          ...validateAgainstSchema(
-            omitKeys(raw, ["format", "kind", "signatures"]),
-            mustTool("bedstone_append_ticket_delta"),
-            defs,
-            "$",
-          ),
-        );
-        for (let s = 0; s < artifact.signatures.length; s++) {
-          errors.push(
-            ...validateAgainstSchema(
-              artifact.signatures[s],
-              defs["ArtifactSignature"]!,
-              defs,
-              "$.signatures[" + s + "]",
-            ),
-          );
-        }
-        break;
-      }
-      case "note": {
-        toolName = "bedstone_append_note + $defs.ArtifactSignature";
-        errors.push(
-          ...validateAgainstSchema(
-            omitKeys(raw, ["format", "kind", "signatures"]),
-            mustTool("bedstone_append_note"),
-            defs,
-            "$",
-          ),
-        );
-        for (let s = 0; s < artifact.signatures.length; s++) {
-          errors.push(
-            ...validateAgainstSchema(
-              artifact.signatures[s],
-              defs["ArtifactSignature"]!,
-              defs,
-              "$.signatures[" + s + "]",
-            ),
-          );
-        }
-        break;
-      }
-      case "alert": {
-        toolName = "bedstone_append_alert + $defs.ArtifactSignature";
-        errors.push(
-          ...validateAgainstSchema(
-            omitKeys(raw, ["format", "kind", "signatures"]),
-            mustTool("bedstone_append_alert"),
-            defs,
-            "$",
-          ),
-        );
-        for (let s = 0; s < artifact.signatures.length; s++) {
-          errors.push(
-            ...validateAgainstSchema(
-              artifact.signatures[s],
-              defs["ArtifactSignature"]!,
-              defs,
-              "$.signatures[" + s + "]",
-            ),
-          );
-        }
-        break;
-      }
-      case "approval": {
-        toolName = "bedstone_append_approval + $defs.ArtifactSignature";
-        errors.push(
-          ...validateAgainstSchema(
-            omitKeys(raw, ["format", "kind", "signatures"]),
-            mustTool("bedstone_append_approval"),
-            defs,
-            "$",
-          ),
-        );
-        for (let s = 0; s < artifact.signatures.length; s++) {
-          errors.push(
-            ...validateAgainstSchema(
-              artifact.signatures[s],
-              defs["ArtifactSignature"]!,
-              defs,
-              "$.signatures[" + s + "]",
-            ),
-          );
-        }
-        break;
-      }
-      case "commit": {
-        toolName = "bedstone_verify_artifact + $defs.{BedstoneId,RefName,FileTree,Sha256Hex,ArtifactSignature}";
-        errors.push(
-          ...validateAgainstSchema(
-            { artifact: raw, mode: "live", verifyBlobs: true },
-            mustTool("bedstone_verify_artifact"),
-            defs,
-            "$",
-          ),
-        );
-        errors.push(
-          ...validateAgainstSchema(artifact.bedstone_id, defs["BedstoneId"]!, defs, "$.bedstone_id"),
-        );
-        errors.push(
-          ...validateAgainstSchema(artifact.ref, defs["RefName"]!, defs, "$.ref"),
-        );
-        errors.push(
-          ...validateAgainstSchema(artifact.tree, defs["FileTree"]!, defs, "$.tree"),
-        );
-        errors.push(
-          ...validateAgainstSchema(artifact.tree_digest, defs["Sha256Hex"]!, defs, "$.tree_digest"),
-        );
-        for (let p = 0; p < artifact.parents.length; p++) {
-          errors.push(
-            ...validateAgainstSchema(artifact.parents[p], defs["Sha256Hex"]!, defs, "$.parents[" + p + "]"),
-          );
-        }
-        for (let s = 0; s < artifact.signatures.length; s++) {
-          errors.push(
-            ...validateAgainstSchema(
-              artifact.signatures[s],
-              defs["ArtifactSignature"]!,
-              defs,
-              "$.signatures[" + s + "]",
-            ),
-          );
-        }
-        break;
-      }
-    }
+    const kindToDefAndTool: Record<
+      SignedArtifact["kind"],
+      { readonly defName: string; readonly tool: string }
+    > = {
+      inception: { defName: "InceptionManifest", tool: "bedstone_init_repository" },
+      policy: { defName: "PolicyManifest", tool: "bedstone_update_policy" },
+      commit: { defName: "CommitManifest", tool: "bedstone_commit" },
+      stage: { defName: "StageManifest", tool: "bedstone_stage_proposal" },
+      promote: { defName: "PromoteManifest", tool: "bedstone_promote_stage" },
+      ticket_delta: {
+        defName: "TicketDeltaManifest",
+        tool: "bedstone_append_ticket_delta",
+      },
+      note: { defName: "NoteManifest", tool: "bedstone_append_note" },
+      alert: { defName: "AlertManifest", tool: "bedstone_append_alert" },
+      approval: { defName: "ApprovalManifest", tool: "bedstone_append_approval" },
+    };
+
+    const mapping = kindToDefAndTool[artifact.kind];
+    toolName = `${mapping.tool} + $defs.${mapping.defName} + $defs.SignedArtifact`;
+    errors.push(
+      ...validateAgainstSchema(artifact, defs[mapping.defName]!, defs, "$"),
+    );
+    errors.push(
+      ...validateAgainstSchema(artifact, defs["SignedArtifact"]!, defs, "$.signedArtifact"),
+    );
+    // Validate both signed and unsigned tool inputs against the unified tool schema
+    errors.push(
+      ...validateAgainstSchema(
+        omitKeys(raw, ["format", "kind"]),
+        mustTool(mapping.tool),
+        defs,
+        "$.toolInputSigned",
+      ),
+    );
+    errors.push(
+      ...validateAgainstSchema(
+        omitKeys(raw, ["format", "kind", "signatures"]),
+        mustTool(mapping.tool),
+        defs,
+        "$.toolInputUnsigned",
+      ),
+    );
 
     const bucket = byKindMutable[artifact.kind] ?? {
       validated: 0,
@@ -576,9 +429,25 @@ export function validateArtifactsAgainstToolsCatalog(opts: {
       "tools.json defines $defs.InceptionManifest for full signed manifests, but lacks $defs.*Manifest / $defs.SignedArtifact schemas for policy/commit/stage/promote/ticket_delta/note/alert/approval.",
     );
   }
-  catalogErgonomicsNotes.push(
-    "Tool inputSchemas differ on signatures: bedstone_update_policy & bedstone_promote_stage require signatures, bedstone_init_repository makes signatures optional, and stage/ticket_delta/note/alert/approval omit signatures entirely (requiring unsigned-tool-input vs signed-manifest separation).",
-  );
+  // Check consistent optional signatures support across all 9 artifact creation tools
+  for (const creationTool of [
+    "bedstone_init_repository",
+    "bedstone_update_policy",
+    "bedstone_commit",
+    "bedstone_stage_proposal",
+    "bedstone_promote_stage",
+    "bedstone_append_ticket_delta",
+    "bedstone_append_note",
+    "bedstone_append_alert",
+    "bedstone_append_approval",
+  ]) {
+    const schema = toolsByName.get(creationTool);
+    if (!schema?.properties?.["signatures"]) {
+      catalogErgonomicsNotes.push(
+        `Tool ${creationTool} inputSchema is missing optional signatures property.`,
+      );
+    }
+  }
 
   return {
     catalogVersion: opts.catalog.version,

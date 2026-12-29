@@ -28,7 +28,9 @@ import {
 import { readInlineBlobSync } from "./blobs.js";
 import {
   INLINE_BLOB_MAX_BYTES,
+  type RefsSummaryResponse,
   type RepoStateResponse,
+  type RepoStateWithoutTreesResponse,
   type SearchEntityKind,
   type SearchHit,
   type SearchRequest,
@@ -962,7 +964,9 @@ export interface SnapshotProjectionResult {
  */
 export function readDerivedProjectionSync(
   sql: SqlStorage,
+  options?: { readonly includeTrees?: boolean },
 ): SnapshotProjectionResult {
+  const includeTrees = options?.includeTrees !== false;
   const corruptFields: string[] = [];
 
   const policyRow = sql
@@ -1070,24 +1074,28 @@ export function readDerivedProjectionSync(
     .exec<{ ref: string; head_digest: string }>("SELECT ref, head_digest FROM refs")
     .toArray()) {
     setOwn(refs, r.ref, r.head_digest);
-    setOwn(trees, r.ref, {});
-  }
-  for (const f of sql
-    .exec<{ ref: string; path: string; sha256: string; size: number; mode: string }>(
-      "SELECT ref, path, sha256, size, mode FROM files",
-    )
-    .toArray()) {
-    if (!Object.hasOwn(trees, f.ref)) {
-      setOwn(trees, f.ref, {});
+    if (includeTrees) {
+      setOwn(trees, r.ref, {});
     }
-    setOwn(trees[f.ref]!, f.path, {
-      sha256: f.sha256,
-      size: f.size,
-      mode: f.mode,
-    });
+  }
+  if (includeTrees) {
+    for (const f of sql
+      .exec<{ ref: string; path: string; sha256: string; size: number; mode: string }>(
+        "SELECT ref, path, sha256, size, mode FROM files",
+      )
+      .toArray()) {
+      if (!Object.hasOwn(trees, f.ref)) {
+        setOwn(trees, f.ref, {});
+      }
+      setOwn(trees[f.ref]!, f.path, {
+        sha256: f.sha256,
+        size: f.size,
+        mode: f.mode,
+      });
+    }
+    projection["trees"] = trees;
   }
   projection["refs"] = refs;
-  projection["trees"] = trees;
 
   const stages: Record<string, StageProjection> = {};
   try {
@@ -1354,8 +1362,22 @@ export function detectProjectionDivergenceSync(
 
 export function readRepoStateResponseSync(
   sql: SqlStorage,
-): Result<RepoStateResponse, BedstoneError> {
-  const snapshot = readDerivedProjectionSync(sql);
+  options?: { readonly includeTrees?: true },
+): Result<RepoStateResponse, BedstoneError>;
+export function readRepoStateResponseSync(
+  sql: SqlStorage,
+  options: { readonly includeTrees: false },
+): Result<RepoStateWithoutTreesResponse, BedstoneError>;
+export function readRepoStateResponseSync(
+  sql: SqlStorage,
+  options?: { readonly includeTrees?: boolean },
+): Result<RepoStateResponse | RepoStateWithoutTreesResponse, BedstoneError>;
+export function readRepoStateResponseSync(
+  sql: SqlStorage,
+  options?: { readonly includeTrees?: boolean },
+): Result<RepoStateResponse | RepoStateWithoutTreesResponse, BedstoneError> {
+  const includeTrees = options?.includeTrees !== false;
+  const snapshot = readDerivedProjectionSync(sql, { includeTrees });
   if (
     snapshot.parseCorruptionFields.length > 0 ||
     !snapshot.inceptionDigest ||
@@ -1391,13 +1413,12 @@ export function readRepoStateResponseSync(
       )
       .toArray()[0]?.cnt ?? 0;
 
-  return ok({
+  const base: RepoStateWithoutTreesResponse = {
     bedstoneId: snapshot.projection.bedstoneId,
     rpId: snapshot.projection.rpId,
     allowedOrigins: snapshot.projection.allowedOrigins,
     inceptionDigest: snapshot.inceptionDigest,
     refs: snapshot.projection.refs ?? {},
-    trees: snapshot.projection.trees ?? {},
     activePolicy: snapshot.projection.activePolicy,
     activePolicyDigest: snapshot.projection.activePolicyDigest,
     policyByRef: snapshot.projection.policyByRef ?? {},
@@ -1408,6 +1429,122 @@ export function readRepoStateResponseSync(
     approvals: snapshot.projection.approvals ?? [],
     artifactCount,
     pendingOutboxCount,
+  };
+
+  if (!includeTrees) {
+    return ok(base);
+  }
+
+  return ok({
+    ...base,
+    trees: snapshot.projection.trees ?? {},
+  });
+}
+
+/**
+ * Lightweight cold-bootstrap summary: reads policy_state, refs, and indexed entity counts
+ * without loading file trees, stage trees, or full policy JSON payloads.
+ */
+export function readRefsSummarySync(
+  sql: SqlStorage,
+): Result<RefsSummaryResponse, BedstoneError> {
+  const policyRow = sql
+    .exec<{
+      bedstone_id: string;
+      rp_id: string;
+      allowed_origins_json: string;
+      inception_digest: string;
+      active_policy_digest: string;
+    }>(
+      `SELECT bedstone_id, rp_id, allowed_origins_json, inception_digest, active_policy_digest
+       FROM policy_state WHERE id = 1`,
+    )
+    .toArray()[0];
+
+  if (!policyRow) {
+    const count =
+      sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM artifacts").toArray()[0]
+        ?.cnt ?? 0;
+    if (count === 0) {
+      return err({
+        code: "InvalidManifest",
+        message: "Repository has not been initialized with an inception artifact",
+      });
+    }
+    return err({
+      code: "CorruptProjection",
+      message: "Derived policy_state projection is missing; run verifyAndRebuild()",
+      field: "policy_state",
+    });
+  }
+
+  let allowedOrigins: string[];
+  try {
+    allowedOrigins = JSON.parse(policyRow.allowed_origins_json) as string[];
+  } catch {
+    return err({
+      code: "CorruptProjection",
+      message: "Derived allowedOrigins projection is corrupt; run verifyAndRebuild()",
+      field: "allowedOrigins",
+    });
+  }
+
+  const refs: Record<string, string> = {};
+  const filesCountByRef: Record<string, number> = {};
+  for (const r of sql
+    .exec<{ ref: string; head_digest: string }>(
+      "SELECT ref, head_digest FROM refs ORDER BY ref ASC",
+    )
+    .toArray()) {
+    setOwn(refs, r.ref, r.head_digest);
+    setOwn(filesCountByRef, r.ref, 0);
+  }
+
+  for (const fc of sql
+    .exec<{ ref: string; cnt: number }>(
+      "SELECT ref, COUNT(*) AS cnt FROM files GROUP BY ref",
+    )
+    .toArray()) {
+    setOwn(filesCountByRef, fc.ref, fc.cnt);
+  }
+
+  const artifactCount =
+    sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM artifacts").toArray()[0]
+      ?.cnt ?? 0;
+  const openStagesCount =
+    sql
+      .exec<{ cnt: number }>(
+        "SELECT COUNT(*) AS cnt FROM stages WHERE status = 'open'",
+      )
+      .toArray()[0]?.cnt ?? 0;
+  const ticketsCount =
+    sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM tickets").toArray()[0]
+      ?.cnt ?? 0;
+  const notesCount =
+    sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM notes").toArray()[0]
+      ?.cnt ?? 0;
+  const alertsCount =
+    sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM alerts").toArray()[0]
+      ?.cnt ?? 0;
+  const approvalsCount =
+    sql
+      .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM approvals")
+      .toArray()[0]?.cnt ?? 0;
+
+  return ok({
+    bedstoneId: policyRow.bedstone_id,
+    inceptionDigest: policyRow.inception_digest,
+    rpId: policyRow.rp_id,
+    allowedOrigins,
+    refs,
+    activePolicyDigest: policyRow.active_policy_digest,
+    artifactCount,
+    filesCountByRef,
+    openStagesCount,
+    ticketsCount,
+    notesCount,
+    alertsCount,
+    approvalsCount,
   });
 }
 

@@ -1,10 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
 import {
+  ARTIFACT_KINDS,
   bytesToHex,
   canonicalizeJcs,
   createFixedClock,
   createSystemClock,
   createWebCryptoPort,
+  diffTrees,
   digestManifest,
   encodeBundleStream,
   err,
@@ -16,6 +18,7 @@ import {
   validateSignedArtifact,
   verifyArtifactIncremental,
   verifyRepository,
+  type ArtifactKind,
   type ArtifactVerificationContext,
   type BedstoneError,
   type BlobStorePort,
@@ -38,8 +41,10 @@ import {
   writeInlineBlobSync,
 } from "./blobs.js";
 import {
+  buildArtifactSummary,
   buildClaimCheckEvent,
   createQueueOutboxEmitter,
+  extractArtifactRef,
   outboxRowToClaimCheck,
   type OutboxRow,
 } from "./events.js";
@@ -47,10 +52,11 @@ import {
   applyVerifiedArtifactSync,
   detectProjectionDivergenceSync,
   querySearchFtsSync,
+  readRefsSummarySync,
   readRepoStateResponseSync,
   rebuildDerivedProjectionsSync,
 } from "./projection-sql.js";
-import { initializeSchema } from "./schema.js";
+import { initializeSchema, sqlBlobToUint8Array } from "./schema.js";
 import {
   extractBearerToken,
   requiredScopeForArtifactKind,
@@ -59,12 +65,19 @@ import {
 import {
   bedstoneErrorToHttpStatus,
   INLINE_BLOB_MAX_BYTES,
+  LIST_FILES_DEFAULT_LIMIT,
+  LIST_FILES_MAX_INLINE_BYTES,
+  LIST_FILES_MAX_INLINE_FILES,
+  LIST_FILES_MAX_META_FILES,
   type AdminRequest,
   type BedstoneEnv,
   type BedstoneOutboxEmitter,
   type CapabilityScope,
   type CapabilityTokenVerifierConfig,
   type ClaimCheckEvent,
+  type DiffEndpointInfo,
+  type DiffRequest,
+  type DiffResponse,
   type DrainOutboxRequest,
   type DrainOutboxResult,
   type ExportBundleResponse,
@@ -74,11 +87,20 @@ import {
   type GetBlobResponse,
   type GetFileRequest,
   type GetFileResponse,
+  type GetHistoryRequest,
+  type GetStateRequest,
+  type HistoryEntry,
+  type HistoryResponse,
   type InceptionRequest,
+  type ListedFileEntry,
+  type ListFilesRequest,
+  type ListFilesResponse,
   type PutBlobRequest,
   type PutBlobResponse,
   type ReadRequest,
+  type RefsSummaryResponse,
   type RepoStateResponse,
+  type RepoStateWithoutTreesResponse,
   type SearchEntityKind,
   type SearchRequest,
   type SearchResponse,
@@ -89,6 +111,207 @@ import {
 
 const DEFAULT_PROTECTED_REFS = new Set(["main", "policy"]);
 const MAX_SAFE_ALARM_MS = Date.UTC(2180, 0, 1);
+const REF_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$/;
+const HEX_PREFIX_RE = /^[0-9a-f]{6,63}$/;
+const STRICT_POS_INT_RE = /^[1-9]d*$/;
+const RESERVED_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const ARTIFACT_KIND_SET = new Set<string>(ARTIFACT_KINDS);
+const HISTORY_DEFAULT_LIMIT = 50;
+const HISTORY_MAX_LIMIT = 500;
+
+function isValidRefName(ref: string): boolean {
+  return (
+    REF_NAME_RE.test(ref) &&
+    !ref.includes("..") &&
+    !ref.includes("//") &&
+    !ref.endsWith("/") &&
+    !RESERVED_PROTO_KEYS.has(ref)
+  );
+}
+
+function isValidNormalizedPath(filePath: string): boolean {
+  if (filePath.length === 0 || filePath.startsWith("/") || filePath.endsWith("/")) {
+    return false;
+  }
+  if (filePath.includes("\\") || filePath.includes("\0")) {
+    return false;
+  }
+  for (let i = 0; i < filePath.length; i++) {
+    if (filePath.charCodeAt(i) < 0x20) {
+      return false;
+    }
+  }
+  for (const seg of filePath.split("/")) {
+    if (seg.length === 0 || seg === "." || seg === ".." || RESERVED_PROTO_KEYS.has(seg)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function validatePathPrefix(prefix: string): Result<string, BedstoneError> {
+  if (prefix.length === 0) {
+    return ok("");
+  }
+  if (prefix.startsWith("/") || prefix.includes("\\") || prefix.includes("\0") || prefix.includes("//")) {
+    return err({
+      code: "InvalidManifest",
+      message: `Invalid file path prefix "${prefix}"`,
+      path: "prefix",
+    });
+  }
+  for (let i = 0; i < prefix.length; i++) {
+    if (prefix.charCodeAt(i) < 0x20) {
+      return err({
+        code: "InvalidManifest",
+        message: `Invalid control character in file path prefix "${prefix}"`,
+        path: "prefix",
+      });
+    }
+  }
+  const trimmed = prefix.endsWith("/") ? prefix.slice(0, -1) : prefix;
+  if (trimmed.length === 0) {
+    return err({
+      code: "InvalidManifest",
+      message: `Invalid file path prefix "${prefix}"`,
+      path: "prefix",
+    });
+  }
+  for (const seg of trimmed.split("/")) {
+    if (seg.length === 0 || seg === "." || seg === ".." || RESERVED_PROTO_KEYS.has(seg)) {
+      return err({
+        code: "InvalidManifest",
+        message: `Invalid path segment "${seg}" in prefix "${prefix}"`,
+        path: "prefix",
+      });
+    }
+  }
+  return ok(prefix);
+}
+
+/**
+ * Computes the smallest string strictly greater than every string starting with `prefix`
+ * in SQLite BINARY (UTF-8 byte / Unicode scalar value) collation order.
+ */
+function computePrefixUpperBound(prefix: string): string | null {
+  const cps = Array.from(prefix, (ch) => ch.codePointAt(0)!);
+  for (let i = cps.length - 1; i >= 0; i--) {
+    const cp = cps[i]!;
+    if (cp < 0x10ffff) {
+      const next = cp === 0xd7ff ? 0xe000 : cp + 1;
+      return String.fromCodePoint(...cps.slice(0, i)) + String.fromCodePoint(next);
+    }
+  }
+  return null;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const CHUNK = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.byteLength; i += CHUNK) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, i + CHUNK)));
+  }
+  return btoa(parts.join(""));
+}
+
+function encodeInlineBlobContent(
+  bytes: Uint8Array,
+): { readonly encoding: "utf8" | "base64"; readonly content: string } {
+  for (let i = 0; i < bytes.byteLength; i++) {
+    if (bytes[i] === 0) {
+      return { encoding: "base64", content: bytesToBase64(bytes) };
+    }
+  }
+  try {
+    const content = new TextDecoder("utf-8", {
+      fatal: true,
+      ignoreBOM: true,
+    }).decode(bytes);
+    return { encoding: "utf8", content };
+  } catch {
+    return { encoding: "base64", content: bytesToBase64(bytes) };
+  }
+}
+
+function parseStrictPosIntParam(
+  raw: string | null,
+  paramName: string,
+): Result<number | undefined, BedstoneError> {
+  if (raw === null) return ok(undefined);
+  if (!STRICT_POS_INT_RE.test(raw)) {
+    return err({
+      code: "InvalidManifest",
+      message: `Query parameter "${paramName}" must be a positive integer`,
+      path: paramName,
+    });
+  }
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 1) {
+    return err({
+      code: "InvalidManifest",
+      message: `Query parameter "${paramName}" must be a positive safe integer`,
+      path: paramName,
+    });
+  }
+  return ok(n);
+}
+
+function parseStrictBoolParam(
+  raw: string | null,
+  paramName: string,
+  defaultValue: boolean,
+): Result<boolean, BedstoneError> {
+  if (raw === null) return ok(defaultValue);
+  if (raw === "true") return ok(true);
+  if (raw === "false") return ok(false);
+  return err({
+    code: "InvalidManifest",
+    message: `Query parameter "${paramName}" must be "true" or "false"`,
+    path: paramName,
+  });
+}
+
+function parseEtagOpaque(raw: string): string | null {
+  const trimmed = raw.trim();
+  const body = trimmed.startsWith("W/") ? trimmed.slice(2) : trimmed;
+  if (body.length >= 2 && body.startsWith('"') && body.endsWith('"')) {
+    return body.slice(1, -1);
+  }
+  return null;
+}
+
+function ifNoneMatchMatches(request: Request, strongEtag: string): boolean {
+  const header = request.headers.get("if-none-match");
+  if (!header) return false;
+  const target = parseEtagOpaque(strongEtag);
+  if (target === null) return false;
+  for (const part of header.split(",")) {
+    const trimmed = part.trim();
+    if (trimmed === "*") return true;
+    const candidate = parseEtagOpaque(trimmed);
+    if (candidate !== null && candidate === target) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractArtifactMessage(artifact: SignedArtifact): string | undefined {
+  switch (artifact.kind) {
+    case "commit":
+      return artifact.message;
+    case "promote":
+      return artifact.message;
+    case "policy":
+      return artifact.reason;
+    case "stage":
+      return artifact.summary;
+    case "alert":
+      return artifact.message;
+    default:
+      return undefined;
+  }
+}
 
 function isProtectedRef(ref: string, policy: Policy): boolean {
   if (policy.protectedRefs !== undefined) {
@@ -1448,10 +1671,10 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     });
   }
 
-  /** Returns current derived repository projection state. */
-  async getState(
+  /** Returns a compact ref/policy/entity-count summary without loading file trees. */
+  async getRefs(
     req: ReadRequest = {},
-  ): Promise<Result<RepoStateResponse, BedstoneError>> {
+  ): Promise<Result<RefsSummaryResponse, BedstoneError>> {
     const bedstoneId = this.getInitializedBedstoneIdSync();
     const authRes = await this.authorize({
       token: req.token,
@@ -1460,7 +1683,825 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     });
     if (!authRes.ok) return authRes;
 
-    return readRepoStateResponseSync(this.sql);
+    if (bedstoneId === null) {
+      return err({
+        code: "InvalidManifest",
+        message: "Repository has not been initialized with an inception artifact",
+      });
+    }
+
+    return readRefsSummarySync(this.sql);
+  }
+
+  private async computeRefsEtag(summary: RefsSummaryResponse): Promise<string> {
+    const hashPayload = {
+      refs: summary.refs,
+      artifactCount: summary.artifactCount,
+      filesCountByRef: summary.filesCountByRef,
+      openStagesCount: summary.openStagesCount,
+      ticketsCount: summary.ticketsCount,
+      notesCount: summary.notesCount,
+      alertsCount: summary.alertsCount,
+      approvalsCount: summary.approvalsCount,
+    };
+    const jcs = canonicalizeJcs(hashPayload);
+    const refsHash = await sha256Hex(
+      jcs.ok ? jcs.value : JSON.stringify(hashPayload),
+      this.cryptoPort,
+    );
+    return `"${summary.activePolicyDigest}:${refsHash}"`;
+  }
+
+  /** Returns current derived repository projection state (optionally omitting heavy trees). */
+  async getState(
+    req?: GetStateRequest & { readonly includeTrees?: true },
+  ): Promise<Result<RepoStateResponse, BedstoneError>>;
+  async getState(
+    req: GetStateRequest & { readonly includeTrees: false },
+  ): Promise<Result<RepoStateWithoutTreesResponse, BedstoneError>>;
+  async getState(
+    req?: GetStateRequest,
+  ): Promise<Result<RepoStateResponse | RepoStateWithoutTreesResponse, BedstoneError>>;
+  async getState(
+    req: GetStateRequest = {},
+  ): Promise<Result<RepoStateResponse | RepoStateWithoutTreesResponse, BedstoneError>> {
+    const bedstoneId = this.getInitializedBedstoneIdSync();
+    const authRes = await this.authorize({
+      token: req.token,
+      requiredScope: "read",
+      expectedBedstoneId: bedstoneId ?? undefined,
+    });
+    if (!authRes.ok) return authRes;
+
+    return readRepoStateResponseSync(this.sql, {
+      includeTrees: req.includeTrees !== false,
+    });
+  }
+
+  /**
+   * Lists sorted file entries on a ref filtered by optional normalized path prefix,
+   * optionally batch-hydrating inline blobs (<= 64 KiB) directly from SQLite with cursor pagination.
+   */
+  async listFiles(
+    req: ListFilesRequest = {},
+  ): Promise<Result<ListFilesResponse | null, BedstoneError>> {
+    const bedstoneId = this.getInitializedBedstoneIdSync();
+    const authRes = await this.authorize({
+      token: req.token,
+      requiredScope: "read",
+      expectedBedstoneId: bedstoneId ?? undefined,
+    });
+    if (!authRes.ok) return authRes;
+
+    if (bedstoneId === null) {
+      return err({
+        code: "InvalidManifest",
+        message: "Repository has not been initialized with an inception artifact",
+      });
+    }
+
+    const ref = req.ref ?? "main";
+    if (!isValidRefName(ref)) {
+      return err({
+        code: "InvalidManifest",
+        message: `Invalid ref name "${ref}"`,
+        path: "ref",
+      });
+    }
+
+    const prefixRes = validatePathPrefix(req.prefix ?? "");
+    if (!prefixRes.ok) return prefixRes;
+    const prefix = prefixRes.value;
+
+    const cursor = req.cursor;
+    if (cursor !== undefined && !isValidNormalizedPath(cursor)) {
+      return err({
+        code: "InvalidManifest",
+        message: `Invalid cursor path "${cursor}"`,
+        path: "cursor",
+      });
+    }
+
+    const inline = req.inline === true;
+    const maxLimit = inline ? LIST_FILES_MAX_INLINE_FILES : LIST_FILES_MAX_META_FILES;
+    let limit: number = LIST_FILES_DEFAULT_LIMIT;
+    if (req.limit !== undefined) {
+      if (!Number.isSafeInteger(req.limit) || req.limit < 1) {
+        return err({
+          code: "InvalidManifest",
+          message: "limit must be a positive safe integer",
+          path: "limit",
+        });
+      }
+      limit = Math.min(req.limit, maxLimit);
+    } else {
+      limit = Math.min(LIST_FILES_DEFAULT_LIMIT, maxLimit);
+    }
+
+    const refRow = this.sql
+      .exec<{ ref: string }>("SELECT ref FROM refs WHERE ref = ? LIMIT 1", ref)
+      .toArray()[0];
+    if (!refRow) {
+      return ok(null);
+    }
+
+    const clauses: string[] = ["f.ref = ?"];
+    const params: unknown[] = [ref];
+    if (prefix.length > 0) {
+      clauses.push("f.path >= ?");
+      params.push(prefix);
+      const upper = computePrefixUpperBound(prefix);
+      if (upper !== null) {
+        clauses.push("f.path < ?");
+        params.push(upper);
+      }
+    }
+    if (cursor !== undefined) {
+      clauses.push("f.path > ?");
+      params.push(cursor);
+    }
+    params.push(limit + 1);
+
+    if (!inline) {
+      const rows = this.sql
+        .exec<{ path: string; sha256: string; size: number; mode: string }>(
+          `SELECT f.path, f.sha256, f.size, f.mode
+           FROM files f
+           WHERE ${clauses.join(" AND ")}
+           ORDER BY f.path ASC
+           LIMIT ?`,
+          ...params,
+        )
+        .toArray();
+
+      const hasMore = rows.length > limit;
+      const pageRows = hasMore ? rows.slice(0, limit) : rows;
+      const entries: ListedFileEntry[] = pageRows.map((r) => ({
+        path: r.path,
+        sha256: r.sha256,
+        size: r.size,
+        mode: r.mode,
+      }));
+      const nextCursor =
+        hasMore && entries.length > 0 ? entries[entries.length - 1]!.path : null;
+
+      return ok({
+        bedstoneId,
+        ref,
+        prefix,
+        entries,
+        count: entries.length,
+        inline: false,
+        inlineBytes: 0,
+        truncated: hasMore,
+        nextCursor,
+      });
+    }
+
+    const rows = this.sql
+      .exec<{
+        path: string;
+        sha256: string;
+        size: number;
+        mode: string;
+        inline_bytes: ArrayBuffer | null;
+      }>(
+        `SELECT f.path, f.sha256, f.size, f.mode,
+                CASE WHEN f.size <= ${INLINE_BLOB_MAX_BYTES} THEN b.bytes ELSE NULL END AS inline_bytes
+         FROM files f
+         LEFT JOIN inline_blobs b ON b.sha256 = f.sha256
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY f.path ASC
+         LIMIT ?`,
+        ...params,
+      )
+      .toArray();
+
+    let hasMore = rows.length > limit;
+    const candidateRows = hasMore ? rows.slice(0, limit) : rows;
+
+    const selectedRows: Array<{
+      readonly path: string;
+      readonly sha256: string;
+      readonly size: number;
+      readonly mode: string;
+      readonly bytes: Uint8Array | null;
+    }> = [];
+    let inlineBytes = 0;
+
+    for (const row of candidateRows) {
+      if (row.size <= INLINE_BLOB_MAX_BYTES) {
+        if (
+          selectedRows.length > 0 &&
+          inlineBytes + row.size > LIST_FILES_MAX_INLINE_BYTES
+        ) {
+          hasMore = true;
+          break;
+        }
+        if (row.inline_bytes === null) {
+          return err({
+            code: "DigestMismatch",
+            message: `Missing inline blob ${row.sha256} for file "${row.path}" on ref "${ref}"`,
+            expected: row.sha256,
+            target: `file:${ref}:${row.path}`,
+          });
+        }
+        const bytes = sqlBlobToUint8Array(row.inline_bytes);
+        if (bytes.byteLength !== row.size) {
+          return err({
+            code: "DigestMismatch",
+            message: `Size mismatch for inline file "${row.path}": expected ${row.size}, got ${bytes.byteLength}`,
+            expected: String(row.size),
+            actual: String(bytes.byteLength),
+            target: `file:${ref}:${row.path}`,
+          });
+        }
+        inlineBytes += bytes.byteLength;
+        selectedRows.push({
+          path: row.path,
+          sha256: row.sha256,
+          size: row.size,
+          mode: row.mode,
+          bytes,
+        });
+      } else {
+        selectedRows.push({
+          path: row.path,
+          sha256: row.sha256,
+          size: row.size,
+          mode: row.mode,
+          bytes: null,
+        });
+      }
+    }
+
+    // Verify SHA-256 digests of all selected inline blobs in parallel (fail closed on tamper)
+    const digestChecks = await Promise.all(
+      selectedRows.map(async (item) => {
+        if (item.bytes === null) return null;
+        const actualSha = await sha256Hex(item.bytes, this.cryptoPort);
+        if (actualSha !== item.sha256) {
+          return {
+            path: item.path,
+            expected: item.sha256,
+            actual: actualSha,
+          };
+        }
+        return null;
+      }),
+    );
+    for (const mismatch of digestChecks) {
+      if (mismatch !== null) {
+        this.verifiedBlobSizes.clear();
+        return err({
+          code: "DigestMismatch",
+          message: `Inline SQLite blob digest mismatch for ${mismatch.expected}`,
+          expected: mismatch.expected,
+          actual: mismatch.actual,
+          target: `inline_blob:${mismatch.expected}`,
+        });
+      }
+    }
+
+    const entries: ListedFileEntry[] = selectedRows.map((item) => {
+      if (item.bytes === null) {
+        return {
+          path: item.path,
+          sha256: item.sha256,
+          size: item.size,
+          mode: item.mode,
+          storage: "r2",
+          inline: false,
+        };
+      }
+      const encoded = encodeInlineBlobContent(item.bytes);
+      return {
+        path: item.path,
+        sha256: item.sha256,
+        size: item.size,
+        mode: item.mode,
+        storage: "inline",
+        inline: true,
+        encoding: encoded.encoding,
+        content: encoded.content,
+      };
+    });
+
+    const nextCursor =
+      hasMore && entries.length > 0 ? entries[entries.length - 1]!.path : null;
+
+    return ok({
+      bedstoneId,
+      ref,
+      prefix,
+      entries,
+      count: entries.length,
+      inline: true,
+      inlineBytes,
+      truncated: hasMore,
+      nextCursor,
+    });
+  }
+
+  /**
+   * Returns verified artifact log metadata directly from SQLite in reverse chronological order
+   * (or oldest-first when reverse=true) without downloading blobs or full bundles.
+   */
+  async getHistory(
+    req: GetHistoryRequest = {},
+  ): Promise<Result<HistoryResponse, BedstoneError>> {
+    const bedstoneId = this.getInitializedBedstoneIdSync();
+    const authRes = await this.authorize({
+      token: req.token,
+      requiredScope: "read",
+      expectedBedstoneId: bedstoneId ?? undefined,
+    });
+    if (!authRes.ok) return authRes;
+
+    if (bedstoneId === null) {
+      return err({
+        code: "InvalidManifest",
+        message: "Repository has not been initialized with an inception artifact",
+      });
+    }
+
+    if (req.ref !== undefined && !isValidRefName(req.ref)) {
+      return err({
+        code: "InvalidManifest",
+        message: `Invalid ref name "${req.ref}"`,
+        path: "ref",
+      });
+    }
+
+    let kindFilter: Set<ArtifactKind> | null = null;
+    if (req.kind !== undefined) {
+      const kinds = Array.isArray(req.kind) ? req.kind : [req.kind];
+      if (kinds.length > 0) {
+        kindFilter = new Set<ArtifactKind>();
+        for (const k of kinds) {
+          if (typeof k !== "string" || !ARTIFACT_KIND_SET.has(k)) {
+            return err({
+              code: "InvalidManifest",
+              message: `Unknown artifact kind "${String(k)}"`,
+              path: "kind",
+            });
+          }
+          kindFilter.add(k as ArtifactKind);
+        }
+      }
+    }
+
+    let limit = HISTORY_DEFAULT_LIMIT;
+    if (req.limit !== undefined) {
+      if (!Number.isSafeInteger(req.limit) || req.limit < 1) {
+        return err({
+          code: "InvalidManifest",
+          message: "limit must be a positive safe integer",
+          path: "limit",
+        });
+      }
+      limit = Math.min(req.limit, HISTORY_MAX_LIMIT);
+    }
+
+    if (
+      req.cursor !== undefined &&
+      (!Number.isSafeInteger(req.cursor) || req.cursor < 1)
+    ) {
+      return err({
+        code: "InvalidManifest",
+        message: "cursor must be a positive safe integer seq",
+        path: "cursor",
+      });
+    }
+
+    const reverse = req.reverse === true;
+    const totalArtifacts =
+      this.sql
+        .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM artifacts")
+        .toArray()[0]?.cnt ?? 0;
+
+    const toHistoryEntry = (row: {
+      readonly seq: number;
+      readonly digest: string;
+      readonly raw_json: string;
+    }): Result<HistoryEntry, BedstoneError> => {
+      let artifact: SignedArtifact;
+      try {
+        artifact = JSON.parse(row.raw_json) as SignedArtifact;
+      } catch {
+        return err({
+          code: "CorruptProjection",
+          message: `Corrupted raw_json in artifact seq=${row.seq}`,
+          field: "artifacts",
+        });
+      }
+      const ref = extractArtifactRef(artifact);
+      const message = extractArtifactMessage(artifact);
+      const signers = Array.from(
+        new Set(artifact.signatures.map((s) => s.signer_id)),
+      );
+      return ok({
+        seq: row.seq,
+        digest: row.digest,
+        kind: artifact.kind,
+        ...(ref !== undefined ? { ref } : {}),
+        parents: artifact.kind === "inception" ? [] : [...artifact.parents],
+        ...("policy_ref" in artifact && artifact.policy_ref !== undefined
+          ? { policyRef: artifact.policy_ref }
+          : {}),
+        signedAt: artifact.signed_at,
+        summary: buildArtifactSummary(artifact),
+        ...(message !== undefined ? { message } : {}),
+        signers,
+        ...(artifact.kind === "stage"
+          ? { stageId: artifact.stage_id, baseCommit: artifact.base_commit }
+          : {}),
+        ...(artifact.kind === "promote"
+          ? { stageDigest: artifact.stage_digest }
+          : {}),
+        ...(artifact.kind === "ticket_delta"
+          ? { ticketId: artifact.ticket_id }
+          : {}),
+      });
+    };
+
+    const orderDir = reverse ? "ASC" : "DESC";
+    const entries: HistoryEntry[] = [];
+    let hasMore = false;
+
+    if (req.ref === undefined) {
+      const clauses: string[] = [];
+      const params: unknown[] = [];
+      if (kindFilter !== null) {
+        const placeholders = Array.from(kindFilter, () => "?").join(", ");
+        clauses.push(`kind IN (${placeholders})`);
+        params.push(...kindFilter);
+      }
+      if (req.cursor !== undefined) {
+        clauses.push(reverse ? "seq > ?" : "seq < ?");
+        params.push(req.cursor);
+      }
+      params.push(limit + 1);
+      const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      const rows = this.sql
+        .exec<{ seq: number; digest: string; raw_json: string }>(
+          `SELECT seq, digest, raw_json FROM artifacts ${whereSql} ORDER BY seq ${orderDir} LIMIT ?`,
+          ...params,
+        )
+        .toArray();
+
+      hasMore = rows.length > limit;
+      const page = hasMore ? rows.slice(0, limit) : rows;
+      for (const r of page) {
+        const eRes = toHistoryEntry(r);
+        if (!eRes.ok) return eRes;
+        entries.push(eRes.value);
+      }
+    } else {
+      // Compute ancestor set of refs[req.ref] without reading raw_json for skipped rows
+      const refAncestors = new Set<string>();
+      const refHead = this.sql
+        .exec<{ head_digest: string }>(
+          "SELECT head_digest FROM refs WHERE ref = ? LIMIT 1",
+          req.ref,
+        )
+        .toArray()[0]?.head_digest;
+
+      if (refHead) {
+        const parentsByDigest = new Map<string, string[]>();
+        for (const row of this.sql
+          .exec<{ digest: string; parent_digests: string }>(
+            "SELECT digest, parent_digests FROM artifacts",
+          )
+          .toArray()) {
+          try {
+            parentsByDigest.set(
+              row.digest,
+              JSON.parse(row.parent_digests) as string[],
+            );
+          } catch {
+            parentsByDigest.set(row.digest, []);
+          }
+        }
+        const stack = [refHead];
+        while (stack.length > 0) {
+          const cur = stack.pop()!;
+          if (refAncestors.has(cur)) continue;
+          refAncestors.add(cur);
+          const parents = parentsByDigest.get(cur);
+          if (parents) {
+            for (const p of parents) {
+              stack.push(p);
+            }
+          }
+        }
+      }
+
+      const clauses: string[] = [];
+      const params: unknown[] = [];
+      if (kindFilter !== null) {
+        const placeholders = Array.from(kindFilter, () => "?").join(", ");
+        clauses.push(`kind IN (${placeholders})`);
+        params.push(...kindFilter);
+      }
+      if (req.cursor !== undefined) {
+        clauses.push(reverse ? "seq > ?" : "seq < ?");
+        params.push(req.cursor);
+      }
+      const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      const candidates = this.sql
+        .exec<{ seq: number; digest: string; kind: string; raw_json: string }>(
+          `SELECT seq, digest, kind, raw_json FROM artifacts ${whereSql} ORDER BY seq ${orderDir}`,
+          ...params,
+        )
+        .toArray();
+
+      for (const r of candidates) {
+        const inAncestors = refAncestors.has(r.digest);
+        if (!inAncestors && !r.raw_json.includes(req.ref)) {
+          continue;
+        }
+        const eRes = toHistoryEntry(r);
+        if (!eRes.ok) return eRes;
+        if (inAncestors || eRes.value.ref === req.ref) {
+          if (entries.length >= limit) {
+            hasMore = true;
+            break;
+          }
+          entries.push(eRes.value);
+        }
+      }
+    }
+
+    const nextCursor =
+      hasMore && entries.length > 0 ? entries[entries.length - 1]!.seq : null;
+
+    return ok({
+      bedstoneId,
+      totalArtifacts,
+      count: entries.length,
+      entries,
+      nextCursor,
+    });
+  }
+
+  private resolveTreeAtArtifactSync(
+    digest: string,
+  ): Result<{ readonly kind: "stage" | "artifact"; readonly tree: FileTree } | null, BedstoneError> {
+    const stageRow = this.sql
+      .exec<{ tree_json: string }>(
+        "SELECT tree_json FROM stages WHERE digest = ? LIMIT 1",
+        digest,
+      )
+      .toArray()[0];
+    if (stageRow) {
+      try {
+        return ok({
+          kind: "stage",
+          tree: JSON.parse(stageRow.tree_json) as FileTree,
+        });
+      } catch {
+        return err({
+          code: "CorruptProjection",
+          message: `Corrupt tree_json in stages for ${digest}`,
+          field: "stages",
+        });
+      }
+    }
+
+    let cursor: string | undefined = digest;
+    const visited = new Set<string>();
+    let firstKind: "stage" | "artifact" | null = null;
+
+    while (cursor && !visited.has(cursor)) {
+      visited.add(cursor);
+      const row = this.sql
+        .exec<{ raw_json: string }>(
+          "SELECT raw_json FROM artifacts WHERE digest = ? LIMIT 1",
+          cursor,
+        )
+        .toArray()[0];
+      if (!row) {
+        return firstKind === null
+          ? ok(null)
+          : err({
+              code: "CorruptProjection",
+              message: `Missing ancestor artifact ${cursor} while resolving tree for ${digest}`,
+              field: "artifacts",
+            });
+      }
+      let art: SignedArtifact;
+      try {
+        art = JSON.parse(row.raw_json) as SignedArtifact;
+      } catch {
+        return err({
+          code: "CorruptProjection",
+          message: `Corrupted raw_json in artifact ${cursor}`,
+          field: "artifacts",
+        });
+      }
+      if (firstKind === null) {
+        firstKind = art.kind === "stage" ? "stage" : "artifact";
+      }
+      if (art.kind === "inception") {
+        return ok({ kind: firstKind, tree: art.initial_tree ?? {} });
+      }
+      if (art.kind === "commit" || art.kind === "stage") {
+        return ok({ kind: firstKind, tree: art.tree });
+      }
+      if (art.kind === "promote") {
+        if (art.tree !== undefined) {
+          return ok({ kind: firstKind, tree: art.tree });
+        }
+        const promotedStage = this.sql
+          .exec<{ tree_json: string }>(
+            "SELECT tree_json FROM stages WHERE digest = ? LIMIT 1",
+            art.stage_digest,
+          )
+          .toArray()[0];
+        if (promotedStage) {
+          try {
+            return ok({
+              kind: firstKind,
+              tree: JSON.parse(promotedStage.tree_json) as FileTree,
+            });
+          } catch {
+            return err({
+              code: "CorruptProjection",
+              message: `Corrupt tree_json in stages for ${art.stage_digest}`,
+              field: "stages",
+            });
+          }
+        }
+        const stageArtRow = this.sql
+          .exec<{ raw_json: string }>(
+            "SELECT raw_json FROM artifacts WHERE digest = ? LIMIT 1",
+            art.stage_digest,
+          )
+          .toArray()[0];
+        if (stageArtRow) {
+          const stArt = JSON.parse(stageArtRow.raw_json) as SignedArtifact;
+          if (stArt.kind === "stage") {
+            return ok({ kind: firstKind, tree: stArt.tree });
+          }
+        }
+      }
+      cursor = art.parents[0];
+    }
+
+    return ok(null);
+  }
+
+  private resolveDiffTargetSync(
+    spec: string,
+    paramName: "from" | "to",
+  ):
+    | {
+        readonly ok: true;
+        readonly info: DiffEndpointInfo;
+        readonly tree: FileTree;
+      }
+    | {
+        readonly ok: false;
+        readonly error: BedstoneError;
+        readonly notFound?: boolean;
+      } {
+    if (typeof spec !== "string" || spec.trim().length === 0) {
+      return {
+        ok: false,
+        error: {
+          code: "InvalidManifest",
+          message: `Diff parameter "${paramName}" must be a non-empty ref name or artifact digest`,
+          path: paramName,
+        },
+      };
+    }
+
+    // 1. Try ref name match
+    const refRow = this.sql
+      .exec<{ head_digest: string }>(
+        "SELECT head_digest FROM refs WHERE ref = ? LIMIT 1",
+        spec,
+      )
+      .toArray()[0];
+    if (refRow) {
+      const tree = this.loadRefTreeSync(spec) ?? {};
+      return {
+        ok: true,
+        info: { label: spec, kind: "ref", digest: refRow.head_digest },
+        tree,
+      };
+    }
+
+    // 2. Try exact 64-hex artifact / stage digest
+    if (isValidSha256Hex(spec)) {
+      const resolved = this.resolveTreeAtArtifactSync(spec);
+      if (!resolved.ok) return { ok: false, error: resolved.error };
+      if (resolved.value !== null) {
+        return {
+          ok: true,
+          info: { label: spec, kind: resolved.value.kind, digest: spec },
+          tree: resolved.value.tree,
+        };
+      }
+    }
+
+    // 3. Try unambiguous 6..63-hex digest prefix
+    if (HEX_PREFIX_RE.test(spec)) {
+      const upper = computePrefixUpperBound(spec);
+      const matches = upper
+        ? this.sql
+            .exec<{ digest: string }>(
+              "SELECT digest FROM artifacts WHERE digest >= ? AND digest < ? LIMIT 2",
+              spec,
+              upper,
+            )
+            .toArray()
+        : this.sql
+            .exec<{ digest: string }>(
+              "SELECT digest FROM artifacts WHERE digest >= ? LIMIT 2",
+              spec,
+            )
+            .toArray();
+      if (matches.length > 1) {
+        return {
+          ok: false,
+          error: {
+            code: "InvalidManifest",
+            message: `Ambiguous digest prefix "${spec}" for "${paramName}"`,
+            path: paramName,
+          },
+        };
+      }
+      if (matches.length === 1) {
+        const fullDigest = matches[0]!.digest;
+        const resolved = this.resolveTreeAtArtifactSync(fullDigest);
+        if (!resolved.ok) return { ok: false, error: resolved.error };
+        if (resolved.value !== null) {
+          return {
+            ok: true,
+            info: {
+              label: fullDigest,
+              kind: resolved.value.kind,
+              digest: fullDigest,
+            },
+            tree: resolved.value.tree,
+          };
+        }
+      }
+    }
+
+    return {
+      ok: false,
+      notFound: true,
+      error: {
+        code: "InvalidManifest",
+        message: `Diff target "${spec}" not found (not a known ref, committed artifact digest, or stage digest)`,
+        path: paramName,
+      },
+    };
+  }
+
+  private async diffInternal(
+    req: DiffRequest,
+  ): Promise<
+    | { readonly ok: true; readonly value: DiffResponse }
+    | { readonly ok: false; readonly error: BedstoneError; readonly notFound?: boolean }
+  > {
+    const bedstoneId = this.getInitializedBedstoneIdSync();
+    const authRes = await this.authorize({
+      token: req.token,
+      requiredScope: "read",
+      expectedBedstoneId: bedstoneId ?? undefined,
+    });
+    if (!authRes.ok) return authRes;
+
+    if (bedstoneId === null) {
+      return err({
+        code: "InvalidManifest",
+        message: "Repository has not been initialized with an inception artifact",
+      });
+    }
+
+    const fromRes = this.resolveDiffTargetSync(req.from, "from");
+    if (!fromRes.ok) return fromRes;
+
+    const toRes = this.resolveDiffTargetSync(req.to, "to");
+    if (!toRes.ok) return toRes;
+
+    return ok({
+      bedstoneId,
+      from: fromRes.info,
+      to: toRes.info,
+      diff: diffTrees(fromRes.tree, toRes.tree),
+    });
+  }
+
+  /** Computes server-side diffTrees(from, to) across ref names, committed artifact digests, and stage digests. */
+  async diff(req: DiffRequest): Promise<Result<DiffResponse, BedstoneError>> {
+    const res = await this.diffInternal(req);
+    if (!res.ok) return err(res.error);
+    return ok(res.value);
   }
 
   /** Returns a file entry (and optional digest-verified bytes) for a path on a ref. */
@@ -2222,7 +3263,10 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
    * Streams GET /bundle via encodeBundleStream -> ReadableStream to avoid double-buffering
    * giant NDJSON bundles in Workers isolate RAM while failing closed and emitting x-bedstone-bundle-sha256.
    */
-  private async handleGetBundleHttp(token?: string): Promise<Response> {
+  private async handleGetBundleHttp(
+    request: Request,
+    token?: string,
+  ): Promise<Response> {
     const existingBedstoneId = this.getInitializedBedstoneIdSync();
     const authRes = await this.authorize({
       token,
@@ -2246,10 +3290,24 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     if (typeof DigestStreamCtor !== "function") {
       const res = await this.exportBundle({ token });
       if (!res.ok) return resultToHttpResponse(res);
+      const etag = `"${res.value.sha256}"`;
+      if (ifNoneMatchMatches(request, etag)) {
+        return new Response(null, {
+          status: 304,
+          headers: {
+            etag,
+            "cache-control": "no-cache",
+            "x-bedstone-id": res.value.bedstoneId,
+            "x-bedstone-bundle-sha256": res.value.sha256,
+          },
+        });
+      }
       return new Response(res.value.ndjson, {
         status: 200,
         headers: {
           "content-type": "application/x-ndjson; charset=utf-8",
+          etag,
+          "cache-control": "no-cache",
           "x-bedstone-id": res.value.bedstoneId,
           "x-bedstone-bundle-sha256": res.value.sha256,
         },
@@ -2308,6 +3366,19 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       }
       await writer.close();
       const bundleSha = bytesToHex(new Uint8Array(await digestStream.digest));
+      const etag = `"${bundleSha}"`;
+
+      if (ifNoneMatchMatches(request, etag)) {
+        return new Response(null, {
+          status: 304,
+          headers: {
+            etag,
+            "cache-control": "no-cache",
+            "x-bedstone-id": bedstoneId,
+            "x-bedstone-bundle-sha256": bundleSha,
+          },
+        });
+      }
 
       // Pass 2: lazy ReadableStream directly from encodeBundleStream (zero full-bundle buffering).
       const missingPass2 = { sha: null as string | null };
@@ -2364,6 +3435,8 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         status: 200,
         headers: {
           "content-type": "application/x-ndjson; charset=utf-8",
+          etag,
+          "cache-control": "no-cache",
           "x-bedstone-id": bedstoneId,
           "x-bedstone-bundle-sha256": bundleSha,
         },
@@ -2463,24 +3536,135 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             404,
           );
         }
+        const etag = `"${res.value.sha256}"`;
+        const cacheControl = "public, max-age=31536000, immutable";
+        if (ifNoneMatchMatches(request, etag)) {
+          return new Response(null, {
+            status: 304,
+            headers: {
+              etag,
+              "cache-control": cacheControl,
+              "x-bedstone-sha256": res.value.sha256,
+              "x-bedstone-storage": res.value.storage,
+            },
+          });
+        }
         return new Response(res.value.bytes, {
           status: 200,
           headers: {
             "content-type": "application/octet-stream",
+            etag,
+            "cache-control": cacheControl,
             "x-bedstone-sha256": res.value.sha256,
             "x-bedstone-storage": res.value.storage,
           },
         });
       }
 
+      if (method === "GET" && pathname === "/refs") {
+        const res = await this.getRefs({ token });
+        if (!res.ok) return resultToHttpResponse(res);
+        const etag = await this.computeRefsEtag(res.value);
+        if (ifNoneMatchMatches(request, etag)) {
+          return new Response(null, {
+            status: 304,
+            headers: {
+              etag,
+              "cache-control": "no-cache",
+            },
+          });
+        }
+        return jsonResponse(res, 200, {
+          etag,
+          "cache-control": "no-cache",
+        });
+      }
+
       if (method === "GET" && pathname === "/state") {
-        return resultToHttpResponse(await this.getState({ token }));
+        const includeTreesRes = parseStrictBoolParam(
+          url.searchParams.get("includeTrees"),
+          "includeTrees",
+          true,
+        );
+        if (!includeTreesRes.ok) return resultToHttpResponse(includeTreesRes);
+        return resultToHttpResponse(
+          await this.getState({ token, includeTrees: includeTreesRes.value }),
+        );
+      }
+
+      if (method === "GET" && pathname === "/files") {
+        const ref = url.searchParams.get("ref") ?? "main";
+        const prefix = url.searchParams.get("prefix") ?? undefined;
+        const inlineRes = parseStrictBoolParam(
+          url.searchParams.get("inline"),
+          "inline",
+          false,
+        );
+        if (!inlineRes.ok) return resultToHttpResponse(inlineRes);
+        const limitRes = parseStrictPosIntParam(
+          url.searchParams.get("limit"),
+          "limit",
+        );
+        if (!limitRes.ok) return resultToHttpResponse(limitRes);
+        const cursor = url.searchParams.get("cursor") ?? undefined;
+        const res = await this.listFiles({
+          ref,
+          ...(prefix !== undefined ? { prefix } : {}),
+          inline: inlineRes.value,
+          ...(limitRes.value !== undefined ? { limit: limitRes.value } : {}),
+          ...(cursor !== undefined ? { cursor } : {}),
+          token,
+        });
+        if (!res.ok) return resultToHttpResponse(res);
+        if (res.value === null) {
+          return jsonResponse(
+            { ok: false, error: { code: "InvalidManifest", message: `Ref "${ref}" not found` } },
+            404,
+          );
+        }
+        return jsonResponse(res, 200);
       }
 
       if (method === "GET" && pathname.startsWith("/files/")) {
         const filePath = decodeURIComponent(pathname.slice("/files/".length));
         const ref = url.searchParams.get("ref") ?? "main";
         const includeContent = url.searchParams.get("meta") !== "true";
+
+        // Fast-path conditional revalidation before pulling inline/R2 blob bytes
+        if (request.headers.get("if-none-match") !== null) {
+          const metaRes = await this.getFile({
+            ref,
+            path: filePath,
+            includeContent: false,
+            token,
+          });
+          if (!metaRes.ok) return resultToHttpResponse(metaRes);
+          if (metaRes.value === null) {
+            return jsonResponse(
+              { ok: false, error: { code: "InvalidManifest", message: "File not found" } },
+              404,
+            );
+          }
+          const etag = `"${metaRes.value.entry.sha256}"`;
+          if (ifNoneMatchMatches(request, etag)) {
+            return new Response(null, {
+              status: 304,
+              headers: {
+                etag,
+                "cache-control": "no-cache",
+                "x-bedstone-sha256": metaRes.value.entry.sha256,
+                "x-bedstone-mode": metaRes.value.entry.mode,
+              },
+            });
+          }
+          if (!includeContent) {
+            return jsonResponse(metaRes, 200, {
+              etag,
+              "cache-control": "no-cache",
+            });
+          }
+        }
+
         const res = await this.getFile({
           ref,
           path: filePath,
@@ -2494,11 +3678,14 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             404,
           );
         }
+        const etag = `"${res.value.entry.sha256}"`;
         if (includeContent && res.value.bytes) {
           return new Response(res.value.bytes, {
             status: 200,
             headers: {
               "content-type": "application/octet-stream",
+              etag,
+              "cache-control": "no-cache",
               "x-bedstone-sha256": res.value.entry.sha256,
               "x-bedstone-mode": res.value.entry.mode,
               ...(res.value.storage
@@ -2507,7 +3694,84 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             },
           });
         }
-        return jsonResponse(res, 200);
+        return jsonResponse(res, 200, {
+          etag,
+          "cache-control": "no-cache",
+        });
+      }
+
+      if (method === "GET" && pathname === "/history") {
+        const refParam = url.searchParams.get("ref") ?? undefined;
+        const kindParams = url.searchParams.getAll("kind");
+        const kinds: string[] = [];
+        for (const kp of kindParams) {
+          for (const part of kp.split(",")) {
+            const trimmed = part.trim();
+            if (trimmed.length > 0) kinds.push(trimmed);
+          }
+        }
+        const limitRes = parseStrictPosIntParam(
+          url.searchParams.get("limit"),
+          "limit",
+        );
+        if (!limitRes.ok) return resultToHttpResponse(limitRes);
+        const cursorRes = parseStrictPosIntParam(
+          url.searchParams.get("cursor"),
+          "cursor",
+        );
+        if (!cursorRes.ok) return resultToHttpResponse(cursorRes);
+        const reverseRes = parseStrictBoolParam(
+          url.searchParams.get("reverse"),
+          "reverse",
+          false,
+        );
+        if (!reverseRes.ok) return resultToHttpResponse(reverseRes);
+
+        return resultToHttpResponse(
+          await this.getHistory({
+            ...(refParam !== undefined ? { ref: refParam } : {}),
+            ...(kinds.length > 0 ? { kind: kinds as ArtifactKind[] } : {}),
+            ...(limitRes.value !== undefined ? { limit: limitRes.value } : {}),
+            ...(cursorRes.value !== undefined ? { cursor: cursorRes.value } : {}),
+            reverse: reverseRes.value,
+            token,
+          }),
+        );
+      }
+
+      if (method === "GET" && pathname === "/diff") {
+        const fromParam = url.searchParams.get("from");
+        const toParam = url.searchParams.get("to");
+        if (fromParam === null || fromParam.trim().length === 0) {
+          return resultToHttpResponse(
+            err({
+              code: "InvalidManifest",
+              message: 'Missing required query parameter "from"',
+              path: "from",
+            }),
+          );
+        }
+        if (toParam === null || toParam.trim().length === 0) {
+          return resultToHttpResponse(
+            err({
+              code: "InvalidManifest",
+              message: 'Missing required query parameter "to"',
+              path: "to",
+            }),
+          );
+        }
+        const diffRes = await this.diffInternal({
+          from: fromParam,
+          to: toParam,
+          token,
+        });
+        if (!diffRes.ok) {
+          return jsonResponse(
+            { ok: false, error: diffRes.error },
+            diffRes.notFound ? 404 : bedstoneErrorToHttpStatus(diffRes.error),
+          );
+        }
+        return jsonResponse({ ok: true, value: diffRes.value }, 200);
       }
 
       if (method === "GET" && pathname === "/search") {
@@ -2558,7 +3822,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       }
 
       if (method === "GET" && pathname === "/bundle") {
-        return this.handleGetBundleHttp(token);
+        return this.handleGetBundleHttp(request, token);
       }
 
       return jsonResponse(

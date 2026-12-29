@@ -363,7 +363,43 @@ describe("Handwritten strict manifest validators & tools.json", () => {
     expect(byName.get("bedstone_verify_artifact")?.inputSchema.properties?.["mode"]).toBeTruthy();
     expect(byName.get("bedstone_verify_artifact")?.inputSchema.properties?.["requireActivePolicyHead"]).toBeTruthy();
 
-    expect(catalog.tools.length).toBeGreaterThanOrEqual(11);
+    const expectedManifestDefs = [
+      "InceptionManifest",
+      "PolicyManifest",
+      "CommitManifest",
+      "StageManifest",
+      "PromoteManifest",
+      "TicketDeltaManifest",
+      "NoteManifest",
+      "AlertManifest",
+      "ApprovalManifest",
+    ] as const;
+    const allDefs = catalog.$defs as Record<string, { required?: string[]; oneOf?: Array<{ $ref?: string }> }>;
+    for (const defName of expectedManifestDefs) {
+      expect(allDefs[defName]).toBeTruthy();
+      expect(allDefs[defName]?.required).toContain("format");
+      expect(allDefs[defName]?.required).toContain("kind");
+      expect(allDefs[defName]?.required).toContain("signatures");
+    }
+    expect(allDefs["SignedArtifact"]?.oneOf?.map((b) => b.$ref)).toEqual(
+      expectedManifestDefs.map((d) => `#/$defs/${d}`),
+    );
+
+    const commitTool = byName.get("bedstone_commit");
+    expect(commitTool).toBeTruthy();
+    expect(commitTool?.inputSchema.required).toEqual([
+      "bedstone_id",
+      "ref",
+      "parents",
+      "signed_at",
+      "tree",
+      "tree_digest",
+      "message",
+    ]);
+    expect(commitTool?.inputSchema.properties?.["trailers"]).toBeTruthy();
+    expect(commitTool?.inputSchema.properties?.["signatures"]).toBeTruthy();
+
+    expect(catalog.tools.length).toBe(14);
     for (const tool of catalog.tools) {
       expect(tool.name.startsWith("bedstone_")).toBe(true);
       expect(tool.description.length).toBeGreaterThan(5);

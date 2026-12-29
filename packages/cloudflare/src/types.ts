@@ -10,11 +10,21 @@ import type {
   SignedArtifact,
   StageProjection,
   TicketProjection,
+  TreeDiff,
   VerifiedRepoState,
 } from "@bedstone/core";
 
 /** Blobs <= 64 KiB store inline in DO SQLite; blobs > 64 KiB spill to R2. */
 export const INLINE_BLOB_MAX_BYTES = 65_536 as const;
+
+/** Default page size for GET /files prefix listing. */
+export const LIST_FILES_DEFAULT_LIMIT = 256 as const;
+/** Maximum entries per page when GET /files uses inline=true. */
+export const LIST_FILES_MAX_INLINE_FILES = 256 as const;
+/** Maximum entries per page when GET /files uses inline=false. */
+export const LIST_FILES_MAX_META_FILES = 1000 as const;
+/** Maximum cumulative raw inline payload bytes returned in a single GET /files?inline=true page (4 MiB). */
+export const LIST_FILES_MAX_INLINE_BYTES = 4 * 1024 * 1024;
 
 export const CAPABILITY_SCOPES = ["read", "stage", "append", "promote"] as const;
 export type CapabilityScope = (typeof CAPABILITY_SCOPES)[number];
@@ -144,6 +154,109 @@ export interface GetBlobResponse {
 
 export interface ReadRequest extends AuthContext {}
 
+export interface GetStateRequest extends ReadRequest {
+  /** When false, omits the heavy trees map while keeping refs, policy, stages, tickets, notes, alerts, and approvals. Defaults to true. */
+  readonly includeTrees?: boolean;
+}
+
+export interface RefsSummaryResponse {
+  readonly bedstoneId: string;
+  readonly inceptionDigest: string;
+  readonly rpId: string;
+  readonly allowedOrigins: readonly string[];
+  readonly refs: Readonly<Record<string, string>>;
+  readonly activePolicyDigest: string;
+  readonly artifactCount: number;
+  readonly filesCountByRef: Readonly<Record<string, number>>;
+  readonly openStagesCount: number;
+  readonly ticketsCount: number;
+  readonly notesCount: number;
+  readonly alertsCount: number;
+  readonly approvalsCount: number;
+}
+
+export interface ListFilesRequest extends ReadRequest {
+  readonly ref?: string;
+  readonly prefix?: string;
+  readonly inline?: boolean;
+  readonly limit?: number;
+  readonly cursor?: string;
+}
+
+export interface ListedFileEntry {
+  readonly path: string;
+  readonly sha256: string;
+  readonly size: number;
+  readonly mode: string;
+  readonly storage?: "inline" | "r2";
+  readonly inline?: boolean;
+  readonly encoding?: "utf8" | "base64";
+  readonly content?: string;
+}
+
+export interface ListFilesResponse {
+  readonly bedstoneId: string;
+  readonly ref: string;
+  readonly prefix: string;
+  readonly entries: readonly ListedFileEntry[];
+  readonly count: number;
+  readonly inline: boolean;
+  readonly inlineBytes: number;
+  readonly truncated: boolean;
+  readonly nextCursor: string | null;
+}
+
+export interface GetHistoryRequest extends ReadRequest {
+  readonly ref?: string;
+  readonly kind?: ArtifactKind | readonly ArtifactKind[];
+  readonly limit?: number;
+  readonly cursor?: number;
+  readonly reverse?: boolean;
+}
+
+export interface HistoryEntry {
+  readonly seq: number;
+  readonly digest: string;
+  readonly kind: ArtifactKind;
+  readonly ref?: string;
+  readonly parents: readonly string[];
+  readonly policyRef?: string;
+  readonly signedAt: number;
+  readonly summary: string;
+  readonly message?: string;
+  readonly signers: readonly string[];
+  readonly stageId?: string;
+  readonly baseCommit?: string;
+  readonly stageDigest?: string;
+  readonly ticketId?: string;
+}
+
+export interface HistoryResponse {
+  readonly bedstoneId: string;
+  readonly totalArtifacts: number;
+  readonly count: number;
+  readonly entries: readonly HistoryEntry[];
+  readonly nextCursor: number | null;
+}
+
+export interface DiffRequest extends ReadRequest {
+  readonly from: string;
+  readonly to: string;
+}
+
+export interface DiffEndpointInfo {
+  readonly label: string;
+  readonly kind: "ref" | "stage" | "artifact";
+  readonly digest: string;
+}
+
+export interface DiffResponse {
+  readonly bedstoneId: string;
+  readonly from: DiffEndpointInfo;
+  readonly to: DiffEndpointInfo;
+  readonly diff: TreeDiff;
+}
+
 export interface AdminRequest extends AuthContext {}
 
 export interface GetFileRequest extends AuthContext {
@@ -201,6 +314,8 @@ export interface RepoStateResponse {
   readonly artifactCount: number;
   readonly pendingOutboxCount: number;
 }
+
+export type RepoStateWithoutTreesResponse = Omit<RepoStateResponse, "trees">;
 
 export interface VerifyAndRebuildResult {
   readonly bedstoneId: string;

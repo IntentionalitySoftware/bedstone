@@ -135,11 +135,17 @@ async function main(): Promise<void> {
           t.scenarios.rootDirectOnly.bytesTransferred +
           "B (" +
           t.scenarios.rootDirectOnly.coldLatencyMs +
-          "ms cold) | nested14(c8)=" +
-          t.scenarios.nestedChildPkgConcurrent.bytesTransferred +
+          "ms cold) | root+refs=" +
+          t.scenarios.rootPlusRefs.bytesTransferred +
           "B (" +
-          t.scenarios.nestedChildPkgConcurrent.coldLatencyMs +
-          "ms cold) | fts+top5=" +
+          t.scenarios.rootPlusRefs.warmLatency.p50Ms +
+          "ms warm) | nestedBatch(1-RTT)=" +
+          t.scenarios.nestedChildPkgBatchInline.bytesTransferred +
+          "B (" +
+          t.scenarios.nestedChildPkgBatchInline.warmLatency.p50Ms +
+          "ms warm vs c8 " +
+          t.scenarios.nestedChildPkgConcurrent.warmLatency.p50Ms +
+          "ms) | fts+top5=" +
           t.scenarios.searchFtsPlusTop5.bytesTransferred +
           "B (" +
           t.scenarios.searchFtsPlusTop5.coldLatencyMs +

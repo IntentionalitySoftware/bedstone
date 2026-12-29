@@ -1,5 +1,6 @@
 import { ARTIFACT_KINDS, err, ok, type ArtifactKind, type SignedArtifact } from "@bedstone/core";
 import type { CliIo } from "../io.js";
+import { fetchRemoteHistory } from "../remote.js";
 import {
   loadRepoForRead,
   mergeGlobalOptions,
@@ -66,7 +67,8 @@ export async function runLogCommand(
       });
     }
   }
-  const kindFilter = kinds.length > 0 ? new Set<ArtifactKind>(kinds as ArtifactKind[]) : null;
+  const kindList = kinds as ArtifactKind[];
+  const kindFilter = kindList.length > 0 ? new Set<ArtifactKind>(kindList) : null;
 
   const limitRes = parseIntFlag(values["limit"], "limit", 1);
   if (!limitRes.ok) return limitRes;
@@ -74,6 +76,43 @@ export async function runLogCommand(
 
   const refFilter = typeof values["ref"] === "string" ? values["ref"] : undefined;
   const reverse = values["reverse"] === true;
+
+  if (globals.remote) {
+    const historyOutcome = await fetchRemoteHistory(
+      globals.remote,
+      {
+        ...(refFilter !== undefined ? { ref: refFilter } : {}),
+        ...(kindList.length > 0 ? { kinds: kindList } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+        reverse,
+      },
+      io,
+    );
+    if (historyOutcome.status === "error") {
+      return err(historyOutcome.error);
+    }
+    if (historyOutcome.status === "ok") {
+      const h = historyOutcome.value;
+      const data = {
+        bedstoneId: h.bedstoneId,
+        totalArtifacts: h.totalArtifacts,
+        count: h.count,
+        entries: h.entries,
+        ...(h.nextCursor !== null ? { nextCursor: h.nextCursor } : {}),
+      };
+      const human =
+        h.entries.length === 0
+          ? "(no matching artifacts)"
+          : h.entries
+              .map(
+                (e) =>
+                  `#${e.seq} ${e.digest.slice(0, 12)} [${e.kind}]${e.ref ? ` (${e.ref})` : ""} by ${e.signers.join(",")} — ${e.summary ?? ""}`,
+              )
+              .join("\n");
+      return ok({ data, human });
+    }
+    // route_unavailable -> clean fallback to GET /bundle
+  }
 
   const loadedRes = await loadRepoForRead(globals, io, positionals[0]);
   if (!loadedRes.ok) return loadedRes;

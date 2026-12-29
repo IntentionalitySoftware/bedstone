@@ -7,6 +7,7 @@ import {
   type AlertSeverity,
 } from "@bedstone/core";
 import { resolveArtifactDigestPrefix, type CliIo } from "../io.js";
+import { fetchRemoteStateWithoutTrees } from "../remote.js";
 import {
   loadRepoForRead,
   loadRepoForWrite,
@@ -53,11 +54,28 @@ export async function runAlertsCommand(
       });
     }
 
-    const loaded = await loadRepoForRead(globals, io);
-    if (!loaded.ok) return loaded;
-    const { state } = loaded.value;
+    let bedstoneId: string;
+    let alertMap: Readonly<Record<string, import("@bedstone/core").AlertProjection>>;
+    if (globals.remote) {
+      const st = await fetchRemoteStateWithoutTrees(globals.remote, io);
+      if (st.status === "error") return err(st.error);
+      if (st.status === "ok") {
+        bedstoneId = st.value.bedstoneId;
+        alertMap = st.value.alerts;
+      } else {
+        const loaded = await loadRepoForRead(globals, io);
+        if (!loaded.ok) return loaded;
+        bedstoneId = loaded.value.state.bedstoneId;
+        alertMap = loaded.value.state.alerts;
+      }
+    } else {
+      const loaded = await loadRepoForRead(globals, io);
+      if (!loaded.ok) return loaded;
+      bedstoneId = loaded.value.state.bedstoneId;
+      alertMap = loaded.value.state.alerts;
+    }
 
-    let alerts = Object.values(state.alerts).sort(
+    let alerts = Object.values(alertMap).sort(
       (a, b) => a.signedAt - b.signedAt || a.digest.localeCompare(b.digest),
     );
     if (sevFilter !== undefined) {
@@ -71,7 +89,7 @@ export async function runAlertsCommand(
     }
 
     const data = {
-      bedstoneId: state.bedstoneId,
+      bedstoneId,
       count: alerts.length,
       alerts,
     };

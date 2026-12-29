@@ -1,3 +1,4 @@
+import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
   diffTrees,
@@ -6,6 +7,7 @@ import {
   type BedstoneError,
   type FileTree,
   type Result,
+  type TreeDiff,
   type VerifiedRepoState,
 } from "@bedstone/core";
 import {
@@ -13,6 +15,12 @@ import {
   resolveArtifactDigestPrefix,
   type CliIo,
 } from "../io.js";
+import {
+  fetchRemoteDiff,
+  fetchRemoteFileTree,
+  fetchRemoteRefs,
+  fetchRemoteStateWithoutTrees,
+} from "../remote.js";
 import { scanDirectoryTree } from "../tree.js";
 import {
   loadRepoForRead,
@@ -27,6 +35,33 @@ interface ResolvedDiffEndpoint {
   readonly kind: "ref" | "stage" | "artifact" | "workdir";
   readonly digest?: string;
   readonly tree: FileTree;
+}
+
+function formatDiffHuman(fromLabel: string, toLabel: string, diff: TreeDiff): string {
+  const lines = [
+    `Diff ${fromLabel} -> ${toLabel} (+${diff.stats.added} ~${diff.stats.modified} -${diff.stats.removed}, ${diff.stats.unchanged} unchanged)`,
+    ...diff.entries.map((e) => {
+      const sym = e.kind === "added" ? "+" : e.kind === "removed" ? "-" : "~";
+      const info =
+        e.kind === "added"
+          ? `${e.after!.sha256.slice(0, 12)} (${e.after!.size}B)`
+          : e.kind === "removed"
+            ? `${e.before!.sha256.slice(0, 12)} (${e.before!.size}B)`
+            : `${e.before!.sha256.slice(0, 12)} -> ${e.after!.sha256.slice(0, 12)}`;
+      return `  ${sym} ${e.path}  ${info}`;
+    }),
+  ];
+  return lines.join("\n");
+}
+
+async function isExistingDirectory(spec: string, cwd: string): Promise<boolean> {
+  if (spec === "workdir" || spec === ".") return true;
+  try {
+    const info = await stat(resolve(cwd, spec));
+    return info.isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 async function resolveDiffEndpoint(
@@ -119,10 +154,6 @@ export async function runDiffCommand(
   const { values, positionals } = parsed.value;
   const globals = mergeGlobalOptions(baseGlobals, values, io);
 
-  const loadedRes = await loadRepoForRead(globals, io);
-  if (!loadedRes.ok) return loadedRes;
-  const { state } = loadedRes.value;
-
   let fromSpec = typeof values["from"] === "string" ? values["from"] : positionals[0];
   let toSpec =
     typeof values["to"] === "string"
@@ -132,6 +163,112 @@ export async function runDiffCommand(
         : typeof values["workdir"] === "string"
           ? values["workdir"]
           : positionals[1];
+
+  // Lightweight remote fast-path: use GET /diff for remote-vs-remote diffs, or GET /files for remote-ref-vs-workdir
+  if (globals.remote) {
+    const remote = globals.remote;
+    let remoteFrom = fromSpec;
+    let remoteTo = toSpec;
+
+    // Resolve single-argument stage diff via lightweight /state?includeTrees=false
+    if (remoteFrom !== undefined && remoteTo === undefined) {
+      const stRes = await fetchRemoteStateWithoutTrees(remote, io);
+      if (stRes.status === "error") return err(stRes.error);
+      if (stRes.status === "ok") {
+        const matchedStage = Object.values(stRes.value.stages).find(
+          (s) => s.digest === remoteFrom || s.digest.startsWith(remoteFrom!),
+        );
+        if (matchedStage) {
+          remoteFrom = matchedStage.baseCommit;
+          remoteTo = matchedStage.digest;
+        } else {
+          remoteTo = "workdir";
+        }
+      }
+    } else if (remoteFrom === undefined && remoteTo === undefined) {
+      remoteFrom = "main";
+      remoteTo = "workdir";
+    } else if (remoteFrom === undefined && remoteTo !== undefined) {
+      const stRes = await fetchRemoteStateWithoutTrees(remote, io);
+      if (stRes.status === "error") return err(stRes.error);
+      if (stRes.status === "ok") {
+        const matchedStage = Object.values(stRes.value.stages).find(
+          (s) => s.digest === remoteTo || s.digest.startsWith(remoteTo!),
+        );
+        remoteFrom = matchedStage ? matchedStage.baseCommit : "main";
+      } else {
+        remoteFrom = "main";
+      }
+    }
+
+    if (remoteFrom !== undefined && remoteTo !== undefined) {
+      const fromIsDir = await isExistingDirectory(remoteFrom, io.cwd);
+      const toIsDir = await isExistingDirectory(remoteTo, io.cwd);
+
+      if (!fromIsDir && !toIsDir) {
+        const remoteDiff = await fetchRemoteDiff(
+          remote,
+          { from: remoteFrom, to: remoteTo },
+          io,
+        );
+        if (remoteDiff.status === "error") return err(remoteDiff.error);
+        if (remoteDiff.status === "ok") {
+          const r = remoteDiff.value;
+          const data = {
+            bedstoneId: r.bedstoneId,
+            from: r.from,
+            to: r.to,
+            diff: r.diff,
+          };
+          return ok({
+            data,
+            human: formatDiffHuman(r.from.label, r.to.label, r.diff),
+          });
+        }
+        // route_unavailable -> fall through to GET /bundle
+      } else if (!fromIsDir && toIsDir) {
+        // Remote ref vs local workdir using lightweight GET /refs + GET /files?inline=false
+        const refsRes = await fetchRemoteRefs(remote, io);
+        if (refsRes.status === "error") return err(refsRes.error);
+        if (refsRes.status === "ok" && refsRes.value.refs[remoteFrom] !== undefined) {
+          const treeRes = await fetchRemoteFileTree(remote, remoteFrom, io);
+          if (treeRes.status === "error") return err(treeRes.error);
+          if (treeRes.status === "ok") {
+            const targetDir =
+              remoteTo === "workdir" || remoteTo === "."
+                ? globals.dir
+                : resolve(io.cwd, remoteTo);
+            const scanned = await scanDirectoryTree(targetDir);
+            if (!scanned.ok) return scanned;
+            const diff = diffTrees(treeRes.value.tree, scanned.value.tree);
+            const toLabel =
+              remoteTo === "workdir" || remoteTo === "." ? remoteTo : targetDir;
+            const data = {
+              bedstoneId: refsRes.value.bedstoneId,
+              from: {
+                label: remoteFrom,
+                kind: "ref" as const,
+                digest: refsRes.value.refs[remoteFrom]!,
+              },
+              to: {
+                label: toLabel,
+                kind: "workdir" as const,
+              },
+              diff,
+            };
+            return ok({
+              data,
+              human: formatDiffHuman(remoteFrom, toLabel, diff),
+            });
+          }
+        }
+      }
+    }
+  }
+
+  const loadedRes = await loadRepoForRead(globals, io);
+  if (!loadedRes.ok) return loadedRes;
+  const { state } = loadedRes.value;
 
   // Single positional stage digest: diff stage.baseCommit -> stageDigest
   if (fromSpec !== undefined && toSpec === undefined) {
@@ -178,19 +315,8 @@ export async function runDiffCommand(
     diff,
   };
 
-  const lines = [
-    `Diff ${fromRes.value.label} -> ${toRes.value.label} (+${diff.stats.added} ~${diff.stats.modified} -${diff.stats.removed}, ${diff.stats.unchanged} unchanged)`,
-    ...diff.entries.map((e) => {
-      const sym = e.kind === "added" ? "+" : e.kind === "removed" ? "-" : "~";
-      const info =
-        e.kind === "added"
-          ? `${e.after!.sha256.slice(0, 12)} (${e.after!.size}B)`
-          : e.kind === "removed"
-            ? `${e.before!.sha256.slice(0, 12)} (${e.before!.size}B)`
-            : `${e.before!.sha256.slice(0, 12)} -> ${e.after!.sha256.slice(0, 12)}`;
-      return `  ${sym} ${e.path}  ${info}`;
-    }),
-  ];
-
-  return ok({ data, human: lines.join("\n") });
+  return ok({
+    data,
+    human: formatDiffHuman(fromRes.value.label, toRes.value.label, diff),
+  });
 }

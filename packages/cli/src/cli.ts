@@ -4,6 +4,7 @@ import { runAlertsCommand } from "./commands/alerts.js";
 import type { CommandResult, GlobalOptions } from "./commands/common.js";
 import { runDiffCommand } from "./commands/diff.js";
 import { runExportCommand } from "./commands/export.js";
+import { runFilesCommand } from "./commands/files.js";
 import { runInitCommand } from "./commands/init.js";
 import { runInspectCommand } from "./commands/inspect.js";
 import { runKeygenCommand } from "./commands/keygen.js";
@@ -34,6 +35,7 @@ Commands:
   inspect    Inspect repository identity, refs/heads, active policy, and projection counts
   log        List verified artifact DAG entries (--kind, --ref, --limit, --reverse)
   diff       Deterministic tree diff between refs, commits, stage digests, or working directory
+  files      List prefix-filtered files on a ref (with optional --inline batch hydration)
   tickets    List/show tickets and append signed ticket_delta artifacts (list|show|add|update)
   notes      List/show notes and append signed note artifacts (list|show|add)
   alerts     List/show alerts and append signed alert artifacts (list|show|add --resolves)
@@ -249,6 +251,7 @@ export async function runCli(
           "inspect",
           "log",
           "diff",
+          "files",
           "tickets",
           "notes",
           "alerts",
@@ -288,6 +291,9 @@ export async function runCli(
         break;
       case "diff":
         res = await runDiffCommand(split.rest, split.globals, io);
+        break;
+      case "files":
+        res = await runFilesCommand(split.rest, split.globals, io);
         break;
       case "tickets":
         res = await runTicketsCommand(split.rest, split.globals, io);

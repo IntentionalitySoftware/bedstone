@@ -5,7 +5,10 @@ import {
   decodeBundle,
   type SignedArtifact,
 } from "../../../packages/core/dist/index.js";
-import type { SearchResponse } from "../../../packages/cloudflare/dist/types.js";
+import type {
+  ListFilesResponse,
+  SearchResponse,
+} from "../../../packages/cloudflare/dist/types.js";
 import {
   generateSeedSpecRepo,
   type TierId,
@@ -56,12 +59,16 @@ export interface HydrationTierResult {
     readonly fullZipUnpackMs: number;
     readonly stateEndpointBytes: number;
     readonly stateEndpointColdMs: number;
+    readonly refsEndpointBytes: number;
+    readonly refsEndpointColdMs: number;
   };
   readonly scenarios: {
     readonly rootPlusState: HydrationScenarioResult;
+    readonly rootPlusRefs: HydrationScenarioResult;
     readonly rootDirectOnly: HydrationScenarioResult;
     readonly nestedChildPkgSequential: HydrationScenarioResult;
     readonly nestedChildPkgConcurrent: HydrationScenarioResult;
+    readonly nestedChildPkgBatchInline: HydrationScenarioResult;
     readonly r2ChildPkgConcurrent: HydrationScenarioResult;
     readonly searchFtsPlusTop5: HydrationScenarioResult;
   };
@@ -212,6 +219,30 @@ async function runSingleHydrationTier(opts: {
       b1aWarm.push((await runB1a(wB1a)).totalMs);
     }
 
+    // Scenario B1c (v0.1): Cold root bootstrap via lightweight GET /refs + SPEC.md + seedspec.yaml
+    const wB1c = await restartColdWorker();
+    const runB1c = async (
+      w: WorkerHandle,
+    ): Promise<{ totalMs: number; totalBytes: number; refsBytes: number; refsMs: number }> => {
+      const tStart = performance.now();
+      const rf = await fetchBytes(w, baseUrl + "/refs");
+      const [spec, yaml] = await Promise.all([
+        fetchBytes(w, baseUrl + "/files/" + encodeURIComponent("SPEC.md") + "?ref=main"),
+        fetchBytes(w, baseUrl + "/files/" + encodeURIComponent("seedspec.yaml") + "?ref=main"),
+      ]);
+      return {
+        totalMs: performance.now() - tStart,
+        totalBytes: rf.bytes.byteLength + spec.bytes.byteLength + yaml.bytes.byteLength,
+        refsBytes: rf.bytes.byteLength,
+        refsMs: rf.elapsedMs,
+      };
+    };
+    const b1cCold = await runB1c(wB1c);
+    const b1cWarm: number[] = [];
+    for (let r = 0; r < 5; r++) {
+      b1cWarm.push((await runB1c(wB1c)).totalMs);
+    }
+
     // Scenario B1b: Cold root SPEC.md + seedspec.yaml directly (without full /state tree payload)
     const wB1b = await restartColdWorker();
     const runB1b = async (
@@ -275,6 +306,49 @@ async function runSingleHydrationTier(opts: {
     const b2ConcWarm: number[] = [];
     for (let r = 0; r < 5; r++) {
       b2ConcWarm.push((await runNestedConc(wB2Conc)).totalMs);
+    }
+
+    // Scenario B2a-batch (v0.1): Single-RTT prefix-filtered batch inline hydration (GET /files?ref=main&prefix=...&inline=true)
+    const wB2Batch = await restartColdWorker();
+    const batchUrl =
+      baseUrl +
+      "/files?ref=main&prefix=" +
+      encodeURIComponent(nestedPrefix) +
+      "&inline=true";
+    const runNestedBatch = async (
+      w: WorkerHandle,
+    ): Promise<{ totalMs: number; totalBytes: number; inlineCount: number }> => {
+      const tStart = performance.now();
+      const res = await fetchBytes(w, batchUrl);
+      const parsed = JSON.parse(new TextDecoder().decode(res.bytes)) as {
+        ok: true;
+        value: ListFilesResponse;
+      };
+      const inlineCount = parsed.value.entries.filter(
+        (e) => e.inline === true && typeof e.content === "string",
+      ).length;
+      if (parsed.value.truncated || parsed.value.count !== nestedPaths.length || inlineCount !== nestedPaths.length) {
+        throw new Error(
+          "Batch inline hydration mismatch: expected " +
+            nestedPaths.length +
+            ", got count=" +
+            parsed.value.count +
+            " inline=" +
+            inlineCount +
+            " truncated=" +
+            parsed.value.truncated,
+        );
+      }
+      return {
+        totalMs: performance.now() - tStart,
+        totalBytes: res.bytes.byteLength,
+        inlineCount,
+      };
+    };
+    const b2BatchCold = await runNestedBatch(wB2Batch);
+    const b2BatchWarm: number[] = [];
+    for (let r = 0; r < 5; r++) {
+      b2BatchWarm.push((await runNestedBatch(wB2Batch)).totalMs);
     }
 
     // Scenario B2b (Concurrent c=8): Larger child package including R2 spillover fixtures
@@ -365,6 +439,25 @@ async function runSingleHydrationTier(opts: {
         " B) because it serializes the entire FileTree map.",
     });
 
+    const rootPlusRefs = makeScenarioResult({
+      label: "B1c (v0.1): GET /refs + SPEC.md + seedspec.yaml",
+      filesFetched: 2,
+      httpRequests: 3,
+      bytesTransferred: b1cCold.totalBytes,
+      coldLatencyMs: b1cCold.totalMs,
+      warmSamples: b1cWarm,
+      fullBundleBytes,
+      fullZipBytes,
+      notes:
+        "GET /refs is only " +
+        b1cCold.refsBytes +
+        " B vs. " +
+        b1aCold.stateBytes +
+        " B for GET /state (" +
+        round2(b1aCold.stateBytes / b1cCold.refsBytes) +
+        "x smaller metadata bootstrap).",
+    });
+
     const rootDirectOnly = makeScenarioResult({
       label: "B1b: Direct SPEC.md + seedspec.yaml (no /state)",
       filesFetched: 2,
@@ -396,6 +489,24 @@ async function runSingleHydrationTier(opts: {
       warmSamples: b2ConcWarm,
       fullBundleBytes,
       fullZipBytes,
+    });
+
+    const nestedChildPkgBatchInline = makeScenarioResult({
+      label:
+        "B2a-batch (v0.1): Single-RTT GET /files?prefix=...&inline=true (" +
+        nestedPaths.length +
+        " inline files)",
+      filesFetched: nestedPaths.length,
+      httpRequests: 1,
+      bytesTransferred: b2BatchCold.totalBytes,
+      coldLatencyMs: b2BatchCold.totalMs,
+      warmSamples: b2BatchWarm,
+      fullBundleBytes,
+      fullZipBytes,
+      notes:
+        "Hydrates all " +
+        nestedPaths.length +
+        " nested child package files in 1 HTTP request without needing prior path discovery.",
     });
 
     const r2ChildPkgConcurrent = makeScenarioResult({
@@ -443,12 +554,16 @@ async function runSingleHydrationTier(opts: {
         fullZipUnpackMs: zipUnpack.unpackMs,
         stateEndpointBytes: b1aCold.stateBytes,
         stateEndpointColdMs: round2(b1aCold.stateMs),
+        refsEndpointBytes: b1cCold.refsBytes,
+        refsEndpointColdMs: round2(b1cCold.refsMs),
       },
       scenarios: {
         rootPlusState,
+        rootPlusRefs,
         rootDirectOnly,
         nestedChildPkgSequential,
         nestedChildPkgConcurrent,
+        nestedChildPkgBatchInline,
         r2ChildPkgConcurrent,
         searchFtsPlusTop5,
       },
@@ -456,6 +571,8 @@ async function runSingleHydrationTier(opts: {
         b3Cold.hitFiles === 5 &&
         zipUnpack.fileCount === repo.stats.fileCount &&
         b1bCold.totalBytes < fullZipBytes &&
+        b1cCold.totalBytes < b1aCold.totalBytes &&
+        b2BatchCold.inlineCount === nestedPaths.length &&
         b2ConcCold.totalBytes < fullZipBytes,
     };
   } finally {
@@ -483,12 +600,7 @@ export async function runWorkloadB(opts: {
     name: "workload_b_partial_hydration",
     passed: tiers.every((t) => t.passed),
     tiers,
-    ergonomicsGaps: [
-      "GET /state serializes the full trees map (~175 KiB on Tier L, ~550+ KiB on Tier XL) even when a cold sandbox only needs ref heads and activePolicyDigest -> add lightweight GET /refs or GET /state?includeTrees=false.",
-      "No prefix-filtered subtree listing endpoint (GET /files?ref=main&prefix=bundled-packages/...) -> sandboxes currently must fetch full /state just to discover paths under a child package.",
-      "No batch multi-file read endpoint (POST /files/batch or GET /files?prefix=...&inline=true) -> fetching 14 small inline files requires 14 separate HTTP round-trips instead of 1 batched SQLite query.",
-      "GET /files/:path returns x-bedstone-sha256 but does not yet emit ETag / honor If-None-Match 304 for zero-byte warm sandbox revalidation.",
-    ],
+    ergonomicsGaps: [],
     collectedManifestCount: opts.manifestsOut.length - beforeCount,
   };
 }

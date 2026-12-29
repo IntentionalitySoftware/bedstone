@@ -2,8 +2,8 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://bedstone.dev/schemas/tools-v0.json",
   "title": "Bedstone v0 Tool Catalog",
-  "description": "Declarative JSON Schema catalog of Bedstone cryptographic artifact repository operations for CLI, MCP, and agent integrations.",
-  "version": "0.0.1",
+  "description": "Declarative JSON Schema catalog of Bedstone cryptographic artifact repository operations and signed manifest schemas for CLI, MCP, and agent integrations.",
+  "version": "0.1.0",
   "$defs": {
     "Sha256Hex": {
       "type": "string",
@@ -52,6 +52,49 @@
         "stage",
         "observer",
         "approver"
+      ]
+    },
+    "TicketStatus": {
+      "type": "string",
+      "enum": [
+        "open",
+        "in_progress",
+        "blocked",
+        "resolved",
+        "closed"
+      ]
+    },
+    "TicketFieldValue": {
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "AlertSeverity": {
+      "type": "string",
+      "enum": [
+        "info",
+        "low",
+        "medium",
+        "high",
+        "critical"
+      ]
+    },
+    "ApprovalDecision": {
+      "type": "string",
+      "enum": [
+        "approved",
+        "rejected"
       ]
     },
     "VerificationMode": {
@@ -434,6 +477,568 @@
         }
       }
     },
+    "PolicyManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "kind",
+        "bedstone_id",
+        "ref",
+        "parents",
+        "signed_at",
+        "policy",
+        "signatures"
+      ],
+      "properties": {
+        "format": {
+          "const": 1
+        },
+        "kind": {
+          "const": "policy"
+        },
+        "bedstone_id": {
+          "$ref": "#/$defs/BedstoneId"
+        },
+        "ref": {
+          "$ref": "#/$defs/RefName"
+        },
+        "parents": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/Sha256Hex"
+          }
+        },
+        "policy_ref": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "signed_at": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "policy": {
+          "$ref": "#/$defs/Policy"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "signatures": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/ArtifactSignature"
+          }
+        }
+      }
+    },
+    "CommitManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "kind",
+        "bedstone_id",
+        "ref",
+        "parents",
+        "signed_at",
+        "tree",
+        "tree_digest",
+        "message",
+        "signatures"
+      ],
+      "properties": {
+        "format": {
+          "const": 1
+        },
+        "kind": {
+          "const": "commit"
+        },
+        "bedstone_id": {
+          "$ref": "#/$defs/BedstoneId"
+        },
+        "ref": {
+          "$ref": "#/$defs/RefName"
+        },
+        "parents": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/Sha256Hex"
+          }
+        },
+        "policy_ref": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "signed_at": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "tree": {
+          "$ref": "#/$defs/FileTree"
+        },
+        "tree_digest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "message": {
+          "type": "string"
+        },
+        "trailers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "signatures": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/ArtifactSignature"
+          }
+        }
+      }
+    },
+    "StageManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "kind",
+        "bedstone_id",
+        "policy_ref",
+        "stage_id",
+        "base_commit",
+        "parents",
+        "signed_at",
+        "tree",
+        "tree_digest",
+        "summary",
+        "signatures"
+      ],
+      "properties": {
+        "format": {
+          "const": 1
+        },
+        "kind": {
+          "const": "stage"
+        },
+        "bedstone_id": {
+          "$ref": "#/$defs/BedstoneId"
+        },
+        "policy_ref": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "stage_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "base_commit": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "parents": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/Sha256Hex"
+          }
+        },
+        "signed_at": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "tree": {
+          "$ref": "#/$defs/FileTree"
+        },
+        "tree_digest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "ttl_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "target_ref": {
+          "$ref": "#/$defs/RefName"
+        },
+        "signatures": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/ArtifactSignature"
+          }
+        }
+      }
+    },
+    "PromoteManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "kind",
+        "bedstone_id",
+        "ref",
+        "parents",
+        "signed_at",
+        "stage_digest",
+        "tree_digest",
+        "signatures"
+      ],
+      "properties": {
+        "format": {
+          "const": 1
+        },
+        "kind": {
+          "const": "promote"
+        },
+        "bedstone_id": {
+          "$ref": "#/$defs/BedstoneId"
+        },
+        "ref": {
+          "$ref": "#/$defs/RefName"
+        },
+        "parents": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/Sha256Hex"
+          }
+        },
+        "policy_ref": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "signed_at": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "stage_digest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "tree": {
+          "$ref": "#/$defs/FileTree"
+        },
+        "tree_digest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "message": {
+          "type": "string"
+        },
+        "signatures": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/ArtifactSignature"
+          }
+        }
+      }
+    },
+    "TicketDeltaManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "kind",
+        "bedstone_id",
+        "policy_ref",
+        "parents",
+        "signed_at",
+        "ticket_id",
+        "signatures"
+      ],
+      "properties": {
+        "format": {
+          "const": 1
+        },
+        "kind": {
+          "const": "ticket_delta"
+        },
+        "bedstone_id": {
+          "$ref": "#/$defs/BedstoneId"
+        },
+        "policy_ref": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "parents": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/Sha256Hex"
+          }
+        },
+        "signed_at": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "ticket_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "$ref": "#/$defs/TicketStatus"
+        },
+        "fields": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/TicketFieldValue"
+          }
+        },
+        "linked_digests": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/Sha256Hex"
+          }
+        },
+        "comment": {
+          "type": "string"
+        },
+        "signatures": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/ArtifactSignature"
+          }
+        }
+      }
+    },
+    "NoteManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "kind",
+        "bedstone_id",
+        "policy_ref",
+        "parents",
+        "signed_at",
+        "body",
+        "signatures"
+      ],
+      "properties": {
+        "format": {
+          "const": 1
+        },
+        "kind": {
+          "const": "note"
+        },
+        "bedstone_id": {
+          "$ref": "#/$defs/BedstoneId"
+        },
+        "policy_ref": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "parents": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/Sha256Hex"
+          }
+        },
+        "signed_at": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "title": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target_digests": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/Sha256Hex"
+          }
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "signatures": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/ArtifactSignature"
+          }
+        }
+      }
+    },
+    "AlertManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "kind",
+        "bedstone_id",
+        "policy_ref",
+        "parents",
+        "signed_at",
+        "severity",
+        "code",
+        "message",
+        "target_digests",
+        "signatures"
+      ],
+      "properties": {
+        "format": {
+          "const": 1
+        },
+        "kind": {
+          "const": "alert"
+        },
+        "bedstone_id": {
+          "$ref": "#/$defs/BedstoneId"
+        },
+        "policy_ref": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "parents": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/Sha256Hex"
+          }
+        },
+        "signed_at": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "severity": {
+          "$ref": "#/$defs/AlertSeverity"
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target_digests": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/Sha256Hex"
+          }
+        },
+        "evidence_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "resolves_alert": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "signatures": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/ArtifactSignature"
+          }
+        }
+      }
+    },
+    "ApprovalManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "kind",
+        "bedstone_id",
+        "policy_ref",
+        "parents",
+        "signed_at",
+        "target_digest",
+        "decision",
+        "signatures"
+      ],
+      "properties": {
+        "format": {
+          "const": 1
+        },
+        "kind": {
+          "const": "approval"
+        },
+        "bedstone_id": {
+          "$ref": "#/$defs/BedstoneId"
+        },
+        "policy_ref": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "parents": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/Sha256Hex"
+          }
+        },
+        "signed_at": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "target_digest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "decision": {
+          "$ref": "#/$defs/ApprovalDecision"
+        },
+        "scope": {
+          "type": "string",
+          "minLength": 1
+        },
+        "comment": {
+          "type": "string"
+        },
+        "signatures": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/ArtifactSignature"
+          }
+        }
+      }
+    },
+    "SignedArtifact": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/InceptionManifest"
+        },
+        {
+          "$ref": "#/$defs/PolicyManifest"
+        },
+        {
+          "$ref": "#/$defs/CommitManifest"
+        },
+        {
+          "$ref": "#/$defs/StageManifest"
+        },
+        {
+          "$ref": "#/$defs/PromoteManifest"
+        },
+        {
+          "$ref": "#/$defs/TicketDeltaManifest"
+        },
+        {
+          "$ref": "#/$defs/NoteManifest"
+        },
+        {
+          "$ref": "#/$defs/AlertManifest"
+        },
+        {
+          "$ref": "#/$defs/ApprovalManifest"
+        }
+      ]
+    },
     "BedstoneError": {
       "type": "object",
       "required": [
@@ -520,7 +1125,7 @@
             "type": "array",
             "minItems": 1,
             "items": {
-              "type": "object"
+              "$ref": "#/$defs/SignedArtifact"
             }
           },
           "mode": {
@@ -546,7 +1151,7 @@
         ],
         "properties": {
           "artifact": {
-            "type": "object"
+            "$ref": "#/$defs/SignedArtifact"
           },
           "rawJson": {
             "type": "string"
@@ -598,8 +1203,7 @@
           "ref",
           "parents",
           "signed_at",
-          "policy",
-          "signatures"
+          "policy"
         ],
         "properties": {
           "bedstone_id": {
@@ -611,6 +1215,7 @@
           "parents": {
             "type": "array",
             "minItems": 1,
+            "uniqueItems": true,
             "items": {
               "$ref": "#/$defs/Sha256Hex"
             }
@@ -626,6 +1231,67 @@
           },
           "reason": {
             "type": "string"
+          },
+          "signatures": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/$defs/ArtifactSignature"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "bedstone_commit",
+      "description": "Append a direct signed commit artifact carrying a complete file tree onto a target ref authorized by parent policy.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "bedstone_id",
+          "ref",
+          "parents",
+          "signed_at",
+          "tree",
+          "tree_digest",
+          "message"
+        ],
+        "properties": {
+          "bedstone_id": {
+            "$ref": "#/$defs/BedstoneId"
+          },
+          "ref": {
+            "$ref": "#/$defs/RefName"
+          },
+          "parents": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "$ref": "#/$defs/Sha256Hex"
+            }
+          },
+          "policy_ref": {
+            "$ref": "#/$defs/Sha256Hex"
+          },
+          "signed_at": {
+            "$ref": "#/$defs/TimestampMs"
+          },
+          "tree": {
+            "$ref": "#/$defs/FileTree"
+          },
+          "tree_digest": {
+            "$ref": "#/$defs/Sha256Hex"
+          },
+          "message": {
+            "type": "string"
+          },
+          "trailers": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
           },
           "signatures": {
             "type": "array",
@@ -691,6 +1357,7 @@
           "parents": {
             "type": "array",
             "minItems": 1,
+            "uniqueItems": true,
             "items": {
               "$ref": "#/$defs/Sha256Hex"
             }
@@ -713,6 +1380,13 @@
           },
           "target_ref": {
             "$ref": "#/$defs/RefName"
+          },
+          "signatures": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/$defs/ArtifactSignature"
+            }
           }
         }
       }
@@ -729,8 +1403,7 @@
           "parents",
           "signed_at",
           "stage_digest",
-          "tree_digest",
-          "signatures"
+          "tree_digest"
         ],
         "properties": {
           "bedstone_id": {
@@ -742,6 +1415,7 @@
           "parents": {
             "type": "array",
             "minItems": 1,
+            "uniqueItems": true,
             "items": {
               "$ref": "#/$defs/Sha256Hex"
             }
@@ -797,6 +1471,7 @@
           "parents": {
             "type": "array",
             "minItems": 1,
+            "uniqueItems": true,
             "items": {
               "$ref": "#/$defs/Sha256Hex"
             }
@@ -813,26 +1488,30 @@
             "minLength": 1
           },
           "status": {
-            "type": "string",
-            "enum": [
-              "open",
-              "in_progress",
-              "blocked",
-              "resolved",
-              "closed"
-            ]
+            "$ref": "#/$defs/TicketStatus"
           },
           "fields": {
-            "type": "object"
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/$defs/TicketFieldValue"
+            }
           },
           "linked_digests": {
             "type": "array",
+            "uniqueItems": true,
             "items": {
               "$ref": "#/$defs/Sha256Hex"
             }
           },
           "comment": {
             "type": "string"
+          },
+          "signatures": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/$defs/ArtifactSignature"
+            }
           }
         }
       }
@@ -860,6 +1539,7 @@
           "parents": {
             "type": "array",
             "minItems": 1,
+            "uniqueItems": true,
             "items": {
               "$ref": "#/$defs/Sha256Hex"
             }
@@ -876,6 +1556,7 @@
           },
           "target_digests": {
             "type": "array",
+            "uniqueItems": true,
             "items": {
               "$ref": "#/$defs/Sha256Hex"
             }
@@ -885,6 +1566,13 @@
             "items": {
               "type": "string",
               "minLength": 1
+            }
+          },
+          "signatures": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/$defs/ArtifactSignature"
             }
           }
         }
@@ -916,6 +1604,7 @@
           "parents": {
             "type": "array",
             "minItems": 1,
+            "uniqueItems": true,
             "items": {
               "$ref": "#/$defs/Sha256Hex"
             }
@@ -924,14 +1613,7 @@
             "$ref": "#/$defs/TimestampMs"
           },
           "severity": {
-            "type": "string",
-            "enum": [
-              "info",
-              "low",
-              "medium",
-              "high",
-              "critical"
-            ]
+            "$ref": "#/$defs/AlertSeverity"
           },
           "code": {
             "type": "string",
@@ -944,6 +1626,7 @@
           "target_digests": {
             "type": "array",
             "minItems": 1,
+            "uniqueItems": true,
             "items": {
               "$ref": "#/$defs/Sha256Hex"
             }
@@ -954,6 +1637,13 @@
           },
           "resolves_alert": {
             "$ref": "#/$defs/Sha256Hex"
+          },
+          "signatures": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/$defs/ArtifactSignature"
+            }
           }
         }
       }
@@ -982,6 +1672,7 @@
           "parents": {
             "type": "array",
             "minItems": 1,
+            "uniqueItems": true,
             "items": {
               "$ref": "#/$defs/Sha256Hex"
             }
@@ -993,11 +1684,7 @@
             "$ref": "#/$defs/Sha256Hex"
           },
           "decision": {
-            "type": "string",
-            "enum": [
-              "approved",
-              "rejected"
-            ]
+            "$ref": "#/$defs/ApprovalDecision"
           },
           "scope": {
             "type": "string",
@@ -1005,6 +1692,13 @@
           },
           "comment": {
             "type": "string"
+          },
+          "signatures": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/$defs/ArtifactSignature"
+            }
           }
         }
       }
@@ -1023,7 +1717,7 @@
             "type": "array",
             "minItems": 1,
             "items": {
-              "type": "object"
+              "$ref": "#/$defs/SignedArtifact"
             }
           }
         }

@@ -4,9 +4,19 @@ import {
   err,
   ok,
   verifyRepository,
+  type AlertProjection,
+  type ApprovalProjection,
+  type ArtifactKind,
   type BedstoneError,
+  type FileEntry,
+  type FileTree,
+  type NoteProjection,
+  type Policy,
   type Result,
   type SignedArtifact,
+  type StageProjection,
+  type TicketProjection,
+  type TreeDiff,
   type VerifyOptions,
 } from "@bedstone/core";
 import type { CliIo } from "./io.js";
@@ -16,6 +26,108 @@ export interface RemoteConfig {
   readonly url: string;
   readonly token?: string;
 }
+
+export interface RemoteRefsSummary {
+  readonly bedstoneId: string;
+  readonly inceptionDigest: string;
+  readonly rpId: string;
+  readonly allowedOrigins: readonly string[];
+  readonly refs: Readonly<Record<string, string>>;
+  readonly activePolicyDigest: string;
+  readonly artifactCount: number;
+  readonly filesCountByRef: Readonly<Record<string, number>>;
+  readonly openStagesCount: number;
+  readonly ticketsCount: number;
+  readonly notesCount: number;
+  readonly alertsCount: number;
+  readonly approvalsCount: number;
+}
+
+export interface RemoteStateWithoutTrees {
+  readonly bedstoneId: string;
+  readonly rpId: string;
+  readonly allowedOrigins: readonly string[];
+  readonly inceptionDigest: string;
+  readonly refs: Readonly<Record<string, string>>;
+  readonly activePolicy: Policy;
+  readonly activePolicyDigest: string;
+  readonly policyByRef: Readonly<Record<string, Policy>>;
+  readonly stages: Readonly<Record<string, StageProjection>>;
+  readonly tickets: Readonly<Record<string, TicketProjection>>;
+  readonly notes: readonly NoteProjection[];
+  readonly alerts: Readonly<Record<string, AlertProjection>>;
+  readonly approvals: readonly ApprovalProjection[];
+  readonly artifactCount: number;
+  readonly pendingOutboxCount: number;
+}
+
+export interface RemoteHistoryEntry {
+  readonly seq: number;
+  readonly digest: string;
+  readonly kind: ArtifactKind;
+  readonly ref?: string;
+  readonly parents: readonly string[];
+  readonly policyRef?: string;
+  readonly signedAt: number;
+  readonly summary: string;
+  readonly message?: string;
+  readonly signers: readonly string[];
+  readonly stageId?: string;
+  readonly baseCommit?: string;
+  readonly stageDigest?: string;
+  readonly ticketId?: string;
+}
+
+export interface RemoteHistoryResponse {
+  readonly bedstoneId: string;
+  readonly totalArtifacts: number;
+  readonly count: number;
+  readonly entries: readonly RemoteHistoryEntry[];
+  readonly nextCursor: number | null;
+}
+
+export interface RemoteDiffResponse {
+  readonly bedstoneId: string;
+  readonly from: {
+    readonly label: string;
+    readonly kind: "ref" | "stage" | "artifact";
+    readonly digest: string;
+  };
+  readonly to: {
+    readonly label: string;
+    readonly kind: "ref" | "stage" | "artifact";
+    readonly digest: string;
+  };
+  readonly diff: TreeDiff;
+}
+
+export interface RemoteListedFileEntry {
+  readonly path: string;
+  readonly sha256: string;
+  readonly size: number;
+  readonly mode: string;
+  readonly storage?: "inline" | "r2";
+  readonly inline?: boolean;
+  readonly encoding?: "utf8" | "base64";
+  readonly content?: string;
+}
+
+export interface RemoteListFilesResponse {
+  readonly bedstoneId: string;
+  readonly ref: string;
+  readonly prefix: string;
+  readonly entries: readonly RemoteListedFileEntry[];
+  readonly count: number;
+  readonly inline: boolean;
+  readonly inlineBytes: number;
+  readonly truncated: boolean;
+  readonly nextCursor: string | null;
+}
+
+export type RemoteJsonOutcome<T> =
+  | { readonly status: "ok"; readonly value: T; readonly etag?: string }
+  | { readonly status: "route_unavailable" }
+  | { readonly status: "error"; readonly error: BedstoneError };
 
 function normalizeBaseUrl(url: string): string {
   return url.endsWith("/") ? url.slice(0, -1) : url;
@@ -52,6 +164,237 @@ function extractBedstoneError(
   return {
     code: "InvalidManifest",
     message: fallbackMessage,
+  };
+}
+
+function isUnknownRoute404(body: unknown): boolean {
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    return true;
+  }
+  const obj = body as Record<string, unknown>;
+  const errObj =
+    obj["error"] && typeof obj["error"] === "object"
+      ? (obj["error"] as Record<string, unknown>)
+      : null;
+  if (!errObj || typeof errObj["message"] !== "string") {
+    return true;
+  }
+  return errObj["message"].startsWith("Unknown route ");
+}
+
+async function fetchRemoteJson<T>(
+  remote: RemoteConfig,
+  pathAndQuery: string,
+  io: CliIo,
+): Promise<RemoteJsonOutcome<T>> {
+  const fetchFn = io.fetch;
+  if (!fetchFn) {
+    return {
+      status: "error",
+      error: {
+        code: "InvalidManifest",
+        message: "HTTP fetch is unavailable in this environment",
+      },
+    };
+  }
+
+  const endpoint = `${normalizeBaseUrl(remote.url)}${pathAndQuery}`;
+  let response: Response;
+  try {
+    response = await fetchFn(endpoint, {
+      method: "GET",
+      headers: buildHeaders(remote.token, {
+        Accept: "application/json",
+      }),
+    });
+  } catch (e) {
+    return {
+      status: "error",
+      error: {
+        code: "InvalidManifest",
+        message: `Failed to reach remote endpoint "${endpoint}": ${e instanceof Error ? e.message : String(e)}`,
+      },
+    };
+  }
+
+  let parsed: unknown = null;
+  try {
+    parsed = await response.json();
+  } catch {
+    parsed = null;
+  }
+
+  if (response.status === 405 || response.status === 501) {
+    return { status: "route_unavailable" };
+  }
+  if (response.status === 404 && isUnknownRoute404(parsed)) {
+    return { status: "route_unavailable" };
+  }
+
+  if (!response.ok) {
+    return {
+      status: "error",
+      error: extractBedstoneError(
+        parsed,
+        `Remote GET ${endpoint} failed with HTTP ${response.status}`,
+      ),
+    };
+  }
+
+  if (
+    parsed &&
+    typeof parsed === "object" &&
+    !Array.isArray(parsed) &&
+    (parsed as Record<string, unknown>)["ok"] === true &&
+    "value" in (parsed as Record<string, unknown>)
+  ) {
+    const etag = response.headers.get("etag") ?? undefined;
+    return {
+      status: "ok",
+      value: (parsed as { value: T }).value,
+      ...(etag ? { etag } : {}),
+    };
+  }
+
+  return {
+    status: "error",
+    error: extractBedstoneError(
+      parsed,
+      `Unexpected JSON response from GET ${endpoint}`,
+    ),
+  };
+}
+
+export async function fetchRemoteRefs(
+  remote: RemoteConfig,
+  io: CliIo,
+): Promise<RemoteJsonOutcome<RemoteRefsSummary>> {
+  return fetchRemoteJson<RemoteRefsSummary>(remote, "/refs", io);
+}
+
+export async function fetchRemoteStateWithoutTrees(
+  remote: RemoteConfig,
+  io: CliIo,
+): Promise<RemoteJsonOutcome<RemoteStateWithoutTrees>> {
+  return fetchRemoteJson<RemoteStateWithoutTrees>(
+    remote,
+    "/state?includeTrees=false",
+    io,
+  );
+}
+
+export async function fetchRemoteHistory(
+  remote: RemoteConfig,
+  query: {
+    readonly ref?: string;
+    readonly kinds?: readonly ArtifactKind[];
+    readonly limit?: number;
+    readonly cursor?: number;
+    readonly reverse?: boolean;
+  },
+  io: CliIo,
+): Promise<RemoteJsonOutcome<RemoteHistoryResponse>> {
+  const params = new URLSearchParams();
+  if (query.ref !== undefined) params.set("ref", query.ref);
+  if (query.kinds && query.kinds.length > 0) {
+    params.set("kind", query.kinds.join(","));
+  }
+  if (query.limit !== undefined) params.set("limit", String(query.limit));
+  if (query.cursor !== undefined) params.set("cursor", String(query.cursor));
+  if (query.reverse === true) params.set("reverse", "true");
+  const qs = params.toString();
+  return fetchRemoteJson<RemoteHistoryResponse>(
+    remote,
+    qs ? `/history?${qs}` : "/history",
+    io,
+  );
+}
+
+export async function fetchRemoteDiff(
+  remote: RemoteConfig,
+  query: { readonly from: string; readonly to: string },
+  io: CliIo,
+): Promise<RemoteJsonOutcome<RemoteDiffResponse>> {
+  const params = new URLSearchParams();
+  params.set("from", query.from);
+  params.set("to", query.to);
+  return fetchRemoteJson<RemoteDiffResponse>(
+    remote,
+    `/diff?${params.toString()}`,
+    io,
+  );
+}
+
+export async function fetchRemoteFiles(
+  remote: RemoteConfig,
+  query: {
+    readonly ref?: string;
+    readonly prefix?: string;
+    readonly inline?: boolean;
+    readonly limit?: number;
+    readonly cursor?: string;
+  },
+  io: CliIo,
+): Promise<RemoteJsonOutcome<RemoteListFilesResponse>> {
+  const params = new URLSearchParams();
+  if (query.ref !== undefined) params.set("ref", query.ref);
+  if (query.prefix !== undefined && query.prefix.length > 0) {
+    params.set("prefix", query.prefix);
+  }
+  if (query.inline === true) params.set("inline", "true");
+  if (query.limit !== undefined) params.set("limit", String(query.limit));
+  if (query.cursor !== undefined) params.set("cursor", query.cursor);
+  const qs = params.toString();
+  return fetchRemoteJson<RemoteListFilesResponse>(
+    remote,
+    qs ? `/files?${qs}` : "/files",
+    io,
+  );
+}
+
+/**
+ * Reconstructs a ref's FileTree metadata from a remote BedstoneDO via paginated
+ * GET /files?ref=<ref>&inline=false without downloading blobs or full bundles.
+ */
+export async function fetchRemoteFileTree(
+  remote: RemoteConfig,
+  ref: string,
+  io: CliIo,
+): Promise<RemoteJsonOutcome<{ readonly bedstoneId: string; readonly tree: FileTree }>> {
+  const tree: Record<string, FileEntry> = {};
+  let cursor: string | undefined;
+  let bedstoneId = "";
+
+  for (let page = 0; page < 1000; page++) {
+    const res = await fetchRemoteFiles(
+      remote,
+      { ref, inline: false, limit: 1000, ...(cursor ? { cursor } : {}) },
+      io,
+    );
+    if (res.status !== "ok") {
+      return res;
+    }
+    bedstoneId = res.value.bedstoneId;
+    for (const entry of res.value.entries) {
+      Object.defineProperty(tree, entry.path, {
+        value: { sha256: entry.sha256, size: entry.size, mode: entry.mode },
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    if (!res.value.nextCursor) {
+      return { status: "ok", value: { bedstoneId, tree } };
+    }
+    cursor = res.value.nextCursor;
+  }
+
+  return {
+    status: "error",
+    error: {
+      code: "InvalidManifest",
+      message: "Exceeded maximum page count while listing remote files",
+    },
   };
 }
 

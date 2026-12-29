@@ -5,6 +5,7 @@ import {
   type NoteManifestUnsigned,
 } from "@bedstone/core";
 import { resolveArtifactDigestPrefix, type CliIo } from "../io.js";
+import { fetchRemoteStateWithoutTrees } from "../remote.js";
 import {
   loadRepoForRead,
   loadRepoForWrite,
@@ -39,23 +40,49 @@ export async function runNotesCommand(
     if (!parsed.ok) return parsed;
     const { values } = parsed.value;
     const globals = mergeGlobalOptions(baseGlobals, values, io);
-    const loaded = await loadRepoForRead(globals, io);
-    if (!loaded.ok) return loaded;
-    const { state } = loaded.value;
+    let bedstoneId: string;
+    let notes: import("@bedstone/core").NoteProjection[];
+    let loadedState: import("@bedstone/core").VerifiedRepoState | null = null;
+    if (globals.remote) {
+      const st = await fetchRemoteStateWithoutTrees(globals.remote, io);
+      if (st.status === "error") return err(st.error);
+      if (st.status === "ok") {
+        bedstoneId = st.value.bedstoneId;
+        notes = [...st.value.notes];
+      } else {
+        const loaded = await loadRepoForRead(globals, io);
+        if (!loaded.ok) return loaded;
+        loadedState = loaded.value.state;
+        bedstoneId = loadedState.bedstoneId;
+        notes = [...loadedState.notes];
+      }
+    } else {
+      const loaded = await loadRepoForRead(globals, io);
+      if (!loaded.ok) return loaded;
+      loadedState = loaded.value.state;
+      bedstoneId = loadedState.bedstoneId;
+      notes = [...loadedState.notes];
+    }
 
-    let notes = [...state.notes];
     if (typeof values["tag"] === "string") {
       const tag = values["tag"];
       notes = notes.filter((n) => n.tags.includes(tag));
     }
     if (typeof values["target"] === "string") {
-      const resolved = resolveArtifactDigestPrefix(state, values["target"]);
-      const targetDigest = resolved.ok ? resolved.digest : values["target"];
-      notes = notes.filter((n) => n.targetDigests.includes(targetDigest));
+      const targetQuery = values["target"];
+      const targetDigest = loadedState
+        ? (() => {
+            const resolved = resolveArtifactDigestPrefix(loadedState, targetQuery);
+            return resolved.ok ? resolved.digest : targetQuery;
+          })()
+        : targetQuery;
+      notes = notes.filter((n) =>
+        n.targetDigests.some((d) => d === targetDigest || d.startsWith(targetQuery)),
+      );
     }
 
     const data = {
-      bedstoneId: state.bedstoneId,
+      bedstoneId,
       count: notes.length,
       notes,
     };

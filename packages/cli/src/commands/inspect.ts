@@ -1,9 +1,13 @@
-import { ok } from "@bedstone/core";
+import { err, ok } from "@bedstone/core";
 import {
   computeProjectionDigest,
   summarizePolicy,
   type CliIo,
 } from "../io.js";
+import {
+  fetchRemoteRefs,
+  fetchRemoteStateWithoutTrees,
+} from "../remote.js";
 import {
   loadRepoForRead,
   mergeGlobalOptions,
@@ -25,6 +29,87 @@ export async function runInspectCommand(
   const { values, positionals } = parsed.value;
   const globals = mergeGlobalOptions(baseGlobals, values, io);
   const ref = typeof values["ref"] === "string" ? values["ref"] : "main";
+
+  if (globals.remote) {
+    const [refsOutcome, stateOutcome] = await Promise.all([
+      fetchRemoteRefs(globals.remote, io),
+      fetchRemoteStateWithoutTrees(globals.remote, io),
+    ]);
+
+    if (refsOutcome.status === "error") {
+      return err(refsOutcome.error);
+    }
+
+    if (refsOutcome.status === "ok") {
+      const summary = refsOutcome.value;
+      const lightweightState =
+        stateOutcome.status === "ok" ? stateOutcome.value : null;
+      const policy = lightweightState
+        ? summarizePolicy(lightweightState.activePolicy)
+        : null;
+      const stages = lightweightState ? Object.values(lightweightState.stages) : [];
+      const alerts = lightweightState ? Object.values(lightweightState.alerts) : [];
+      const openAlerts = alerts.filter((a) => !a.resolved);
+
+      const counts = {
+        artifacts: summary.artifactCount,
+        files: summary.filesCountByRef[ref] ?? 0,
+        filesByRef: summary.filesCountByRef,
+        ...(lightweightState ? { stages: stages.length } : {}),
+        openStages: summary.openStagesCount,
+        tickets: summary.ticketsCount,
+        notes: summary.notesCount,
+        alerts: summary.alertsCount,
+        ...(lightweightState ? { openAlerts: openAlerts.length } : {}),
+        approvals: summary.approvalsCount,
+      };
+
+      const data = {
+        source: "remote" as const,
+        endpoint: lightweightState ? "refs+state" : "refs",
+        bedstoneId: summary.bedstoneId,
+        inceptionDigest: summary.inceptionDigest,
+        rpId: summary.rpId,
+        allowedOrigins: summary.allowedOrigins,
+        activePolicyDigest: summary.activePolicyDigest,
+        ref,
+        refs: summary.refs,
+        heads: summary.refs,
+        ...(policy ? { activePolicy: policy } : {}),
+        counts,
+        ...(refsOutcome.etag ? { etag: refsOutcome.etag } : {}),
+      };
+
+      const lines = [
+        `Repository: ${summary.bedstoneId}`,
+        `  rp_id:      ${summary.rpId}`,
+        `  origins:    ${summary.allowedOrigins.join(", ")}`,
+        `  policy_ref: ${summary.activePolicyDigest}`,
+        `  source:     remote`,
+        `  refs:`,
+        ...Object.entries(summary.refs)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([r, d]) => `    ${r}: ${d}`),
+      ];
+      if (policy) {
+        lines.push(
+          `  policy (promotion quorum k=${policy.promotionQuorum.k}${policy.promotionQuorum.distinctFromAuthor ? ", distinctFromAuthor" : ""}):`,
+        );
+        for (const s of policy.signers) {
+          lines.push(
+            `    ${s.id} (${s.algorithm}) [${s.roles.join(", ")}]${s.revoked ? " REVOKED" : ""}`,
+          );
+        }
+      }
+      lines.push(`  counts (ref=${ref}):`);
+      lines.push(
+        `    artifacts=${counts.artifacts} files=${counts.files} openStages=${counts.openStages} tickets=${counts.tickets} notes=${counts.notes} alerts=${counts.alerts}${lightweightState ? ` (open=${openAlerts.length})` : ""} approvals=${counts.approvals}`,
+      );
+
+      return ok({ data, human: lines.join("\n") });
+    }
+    // route_unavailable -> clean fallback to GET /bundle verification
+  }
 
   const loadedRes = await loadRepoForRead(globals, io, positionals[0]);
   if (!loadedRes.ok) return loadedRes;

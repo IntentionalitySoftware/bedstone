@@ -50,6 +50,20 @@ export {
 } from "./tree.js";
 export {
   fetchAndVerifyRemoteRepo,
+  fetchRemoteDiff,
+  fetchRemoteFiles,
+  fetchRemoteFileTree,
+  fetchRemoteHistory,
+  fetchRemoteRefs,
+  fetchRemoteStateWithoutTrees,
   submitRemoteArtifact,
   type RemoteConfig,
+  type RemoteDiffResponse,
+  type RemoteHistoryEntry,
+  type RemoteHistoryResponse,
+  type RemoteJsonOutcome,
+  type RemoteListedFileEntry,
+  type RemoteListFilesResponse,
+  type RemoteRefsSummary,
+  type RemoteStateWithoutTrees,
 } from "./remote.js";
