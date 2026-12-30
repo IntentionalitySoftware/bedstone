@@ -1,12 +1,16 @@
-import { join } from "node:path";
+import { readFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import {
   DELEGATABLE_ARTIFACT_KINDS,
   err,
   FORMAT_VERSION,
   isProtectedRef,
+  isValidApprovalScope,
   ok,
   ROLES,
+  validateApprovalGate,
   validateDelegationAuthority,
+  type ApprovalGate,
   type DelegatableArtifactKind,
   type DelegationAuthority,
   type EmergencyRevocationRule,
@@ -95,7 +99,8 @@ export async function runPolicyCommand(
     first === "show" ||
     first === "admit" ||
     first === "revoke" ||
-    first === "quorum"
+    first === "quorum" ||
+    first === "gates"
   ) {
     sub = first;
     rest = args.slice(1);
@@ -149,11 +154,30 @@ export async function runPolicyCommand(
             `  emergencyRevocation: k=${summary.emergencyRevocation.k} roles=[${summary.emergencyRevocation.roles.join(", ")}]`,
           ]
         : []),
+      ...(summary.approvalGateExecutorRoles
+        ? [
+            `  approvalGateExecutorRoles: [${summary.approvalGateExecutorRoles.join(", ")}]`,
+          ]
+        : []),
+      ...(summary.approvalGates && summary.approvalGates.length > 0
+        ? [
+            `  approvalGates (${summary.approvalGates.length}):`,
+            ...summary.approvalGates.map(
+              (g) =>
+                `    ${g.scope}: k=${g.k}${g.refs ? ` refs=[${g.refs.join(",")}]` : " refs=[protected]"}${g.requireWebAuthn ? " webauthn" : ""}${g.deviceBoundOnly ? " deviceBound" : ""}${g.distinctFromAuthor ? " distinctFromAuthor" : ""}`,
+            ),
+          ]
+        : []),
+      ...(summary.policySource
+        ? [
+            `  policySource: ${summary.policySource.bedstoneId}@${summary.policySource.artifactDigest.slice(0, 12)}${summary.policySource.profile ? ` (${summary.policySource.profile})` : ""}`,
+          ]
+        : []),
       `  deviceBoundOnly: ${summary.deviceBoundOnly}`,
       `  signers (${summary.activeSignerCount} active / ${summary.signerCount} total):`,
       ...summary.signers.map(
         (s) =>
-          `    ${s.id} (${s.algorithm}) [${s.roles.join(", ")}]${s.revoked ? " REVOKED" : ""}${s.notAfter !== undefined ? ` expires=${s.notAfter}` : ""}${s.delegation ? ` delegate=[${s.delegation.allowedKinds.join(",")}] maxTtl=${s.delegation.maxTtlMs}ms` : ""}`,
+          `    ${s.id} (${s.algorithm}) [${s.roles.join(", ")}]${s.revoked ? " REVOKED" : ""}${s.notAfter !== undefined ? ` expires=${s.notAfter}` : ""}${s.approvalScopes ? ` scopes=[${s.approvalScopes.join(",")}]` : ""}${s.delegation ? ` delegate=[${s.delegation.allowedKinds.join(",")}] maxTtl=${s.delegation.maxTtlMs}ms` : ""}`,
       ),
     ].join("\n");
     return ok({ data, human });
@@ -175,6 +199,7 @@ export async function runPolicyCommand(
       "delegate-max-ttl-ms": { type: "string" },
       "delegate-paths": { type: "string", multiple: true },
       "delegate-refs": { type: "string", multiple: true },
+      "approval-scopes": { type: "string", multiple: true },
       reason: { type: "string" },
       ref: { type: "string" },
       key: { type: "string", multiple: true },
@@ -348,6 +373,26 @@ export async function runPolicyCommand(
         ? values["credential-id"]
         : undefined;
 
+    const approvalScopesRaw = parseCommaOrRepeatList(values["approval-scopes"]);
+    let approvalScopes: readonly string[] | undefined;
+    if (approvalScopesRaw.length > 0) {
+      const seenScopes = new Set<string>();
+      const outScopes: string[] = [];
+      for (const sc of approvalScopesRaw) {
+        if (!isValidApprovalScope(sc)) {
+          return err({
+            code: "InvalidManifest",
+            message: `Invalid approval scope "${sc}" (must match /^[a-z0-9][a-z0-9._:+-]{0,63}$/)`,
+          });
+        }
+        if (!seenScopes.has(sc)) {
+          seenScopes.add(sc);
+          outScopes.push(sc);
+        }
+      }
+      approvalScopes = outScopes;
+    }
+
     const signerEntry: SignerEntry = {
       id: targetKeyId,
       algorithm,
@@ -357,6 +402,7 @@ export async function runPolicyCommand(
       ...(notBeforeRes.value !== undefined ? { notBefore: notBeforeRes.value } : {}),
       ...(notAfterRes.value !== undefined ? { notAfter: notAfterRes.value } : {}),
       ...(delegationAuthority !== undefined ? { delegation: delegationAuthority } : {}),
+      ...(approvalScopes !== undefined ? { approvalScopes } : {}),
     };
 
     const nextPolicy: Policy = {
@@ -412,6 +458,7 @@ export async function runPolicyCommand(
       publicKey,
       roles: rolesParsed.roles,
       ...(delegationAuthority !== undefined ? { delegation: delegationAuthority } : {}),
+      ...(approvalScopes !== undefined ? { approvalScopes } : {}),
       ...(generatedKeyPath ? { keyPath: generatedKeyPath } : {}),
       signers: committed.value.signers,
       policy: summarizePolicy(committed.value.state.activePolicy),
@@ -516,6 +563,165 @@ export async function runPolicyCommand(
     return ok({ data, human });
   }
 
+  if (sub === "gates") {
+    const parsed = parseCommandArgs(rest, {
+      add: { type: "string" },
+      remove: { type: "string", multiple: true },
+      "set-json": { type: "string" },
+      k: { type: "string" },
+      roles: { type: "string", multiple: true },
+      refs: { type: "string", multiple: true },
+      "require-webauthn": { type: "boolean" },
+      "device-bound-only": { type: "boolean" },
+      "distinct-from-author": { type: "boolean" },
+      "executor-roles": { type: "string", multiple: true },
+      "clear-executor-roles": { type: "boolean" },
+      reason: { type: "string" },
+      ref: { type: "string" },
+      key: { type: "string", multiple: true },
+      "signature-file": { type: "string", multiple: true },
+      "signed-at": { type: "string" },
+    });
+    if (!parsed.ok) return parsed;
+    const { values } = parsed.value;
+    const globals = mergeGlobalOptions(baseGlobals, values, io);
+
+    const signedAtRes = parseIntFlag(values["signed-at"], "signed-at", 0);
+    if (!signedAtRes.ok) return signedAtRes;
+    const kRes = parseIntFlag(values["k"], "k", 1);
+    if (!kRes.ok) return kRes;
+
+    const repoRes = await loadRepoForWrite(globals, io);
+    if (!repoRes.ok) return repoRes;
+    const repo = repoRes.value;
+    const state = repo.state;
+    const { ref, parentDigest, parentPolicy, parentPolicyDigest } =
+      resolvePolicyUpdateTarget(
+        state,
+        typeof values["ref"] === "string" ? values["ref"] : undefined,
+      );
+
+    let nextGates: ApprovalGate[] = [...(parentPolicy.approvalGates ?? [])];
+    if (typeof values["set-json"] === "string") {
+      let rawText = values["set-json"].trim();
+      if (!rawText.startsWith("[")) {
+        try {
+          rawText = await readFile(resolve(io.cwd, rawText), "utf8");
+        } catch (e) {
+          return err({
+            code: "InvalidManifest",
+            message: `Failed to read --set-json file "${values["set-json"]}": ${e instanceof Error ? e.message : String(e)}`,
+          });
+        }
+      }
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(rawText);
+      } catch {
+        return err({
+          code: "InvalidManifest",
+          message: "--set-json must be valid JSON array of ApprovalGate objects",
+        });
+      }
+      if (!Array.isArray(parsedJson)) {
+        return err({
+          code: "InvalidManifest",
+          message: "--set-json must be a JSON array of ApprovalGate objects",
+        });
+      }
+      nextGates = [];
+      for (let i = 0; i < parsedJson.length; i++) {
+        const gRes = validateApprovalGate(parsedJson[i], `approvalGates[${i}]`);
+        if (!gRes.ok) return gRes;
+        nextGates.push(gRes.value);
+      }
+    }
+
+    const removeScopes = new Set(parseCommaOrRepeatList(values["remove"]));
+    if (removeScopes.size > 0) {
+      nextGates = nextGates.filter((g) => !removeScopes.has(g.scope));
+    }
+
+    if (typeof values["add"] === "string") {
+      const addScope = values["add"];
+      const rolesRaw = parseCommaOrRepeatList(values["roles"]);
+      let gateRoles: readonly Role[] | undefined;
+      if (rolesRaw.length > 0) {
+        const rp = parseRoles(rolesRaw);
+        if (!rp.ok) return err({ code: "InvalidManifest", message: rp.message });
+        gateRoles = rp.roles;
+      }
+      const refsRaw = parseCommaOrRepeatList(values["refs"]);
+      const candidateGate: ApprovalGate = {
+        scope: addScope,
+        k: kRes.value ?? 1,
+        ...(gateRoles !== undefined ? { roles: gateRoles } : {}),
+        ...(refsRaw.length > 0 ? { refs: refsRaw } : {}),
+        ...(values["require-webauthn"] === true ? { requireWebAuthn: true } : {}),
+        ...(values["device-bound-only"] === true ? { deviceBoundOnly: true } : {}),
+        ...(values["distinct-from-author"] === true ? { distinctFromAuthor: true } : {}),
+      };
+      const gRes = validateApprovalGate(candidateGate, "approvalGate");
+      if (!gRes.ok) return gRes;
+      nextGates.push(gRes.value);
+    }
+
+    const execRolesRaw = parseCommaOrRepeatList(values["executor-roles"]);
+    let nextExecRoles: readonly Role[] | undefined =
+      parentPolicy.approvalGateExecutorRoles;
+    if (values["clear-executor-roles"] === true) {
+      nextExecRoles = undefined;
+    } else if (execRolesRaw.length > 0) {
+      const parsedExec = parseRoles(execRolesRaw);
+      if (!parsedExec.ok) {
+        return err({ code: "InvalidManifest", message: parsedExec.message });
+      }
+      nextExecRoles = parsedExec.roles;
+    }
+
+    const { approvalGates: _oldGates, approvalGateExecutorRoles: _oldExec, ...restParentPolicy } = parentPolicy;
+    const nextPolicy: Policy = {
+      ...restParentPolicy,
+      ...(nextGates.length > 0 ? { approvalGates: nextGates } : {}),
+      ...(nextExecRoles !== undefined ? { approvalGateExecutorRoles: nextExecRoles } : {}),
+    };
+
+    const unsigned: PolicyManifestUnsigned = {
+      format: FORMAT_VERSION,
+      kind: "policy",
+      bedstone_id: state.bedstoneId,
+      ref,
+      parents: [parentDigest],
+      policy_ref: parentPolicyDigest,
+      signed_at: signedAtRes.value ?? io.now(),
+      policy: nextPolicy,
+      reason:
+        typeof values["reason"] === "string"
+          ? values["reason"]
+          : `Update approval gates (${nextGates.length} configured)`,
+    };
+
+    const committed = await signAndCommitArtifact({
+      unsigned,
+      keySpecs: parseCommaOrRepeatList(values["key"]),
+      signatureFiles: parseStringList(values["signature-file"]),
+      repo,
+      globals,
+      io,
+    });
+    if (!committed.ok) return committed;
+
+    const data = {
+      bedstoneId: state.bedstoneId,
+      digest: committed.value.digest,
+      ref,
+      signers: committed.value.signers,
+      policy: summarizePolicy(committed.value.state.activePolicy),
+    };
+    const human = `Updated approval gates (${nextGates.length} configured) via ${committed.value.digest}`;
+    return ok({ data, human });
+  }
+
   // quorum
   const parsed = parseCommandArgs(rest, {
     k: { type: "string" },
@@ -524,6 +730,7 @@ export async function runPolicyCommand(
     "device-bound-only": { type: "string" },
     "emergency-revocation-k": { type: "string" },
     "emergency-revocation-roles": { type: "string", multiple: true },
+    "executor-roles": { type: "string", multiple: true },
     reason: { type: "string" },
     ref: { type: "string" },
     key: { type: "string", multiple: true },
@@ -554,6 +761,15 @@ export async function runPolicyCommand(
       return err({ code: "InvalidManifest", message: parsedEmergRoles.message });
     }
     emergRoles = parsedEmergRoles.roles;
+  }
+  const execRolesRaw = parseCommaOrRepeatList(values["executor-roles"]);
+  let execRoles: readonly Role[] | undefined;
+  if (execRolesRaw.length > 0) {
+    const parsedExec = parseRoles(execRolesRaw);
+    if (!parsedExec.ok) {
+      return err({ code: "InvalidManifest", message: parsedExec.message });
+    }
+    execRoles = parsedExec.roles;
   }
   const signedAtRes = parseIntFlag(values["signed-at"], "signed-at", 0);
   if (!signedAtRes.ok) return signedAtRes;
@@ -617,6 +833,7 @@ export async function runPolicyCommand(
       : {}),
     ...(emergencyRevocation !== undefined ? { emergencyRevocation } : {}),
     ...(deviceBoundVal !== undefined ? { deviceBoundOnly: deviceBoundVal } : {}),
+    ...(execRoles !== undefined ? { approvalGateExecutorRoles: execRoles } : {}),
   };
 
   const unsigned: PolicyManifestUnsigned = {

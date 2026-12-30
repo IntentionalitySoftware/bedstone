@@ -402,7 +402,13 @@ describe("Handwritten strict manifest validators & tools.json", () => {
     expect(commitTool?.inputSchema.properties?.["trailers"]).toBeTruthy();
     expect(commitTool?.inputSchema.properties?.["signatures"]).toBeTruthy();
 
-    expect(catalog.tools.length).toBe(14);
+    expect(allDefs["ApprovalScope"]).toBeTruthy();
+    expect(allDefs["ApprovalGate"]).toBeTruthy();
+    expect(allDefs["PolicySource"]).toBeTruthy();
+    expect(allDefs["StageGateEvaluation"]).toBeTruthy();
+    expect(byName.get("bedstone_evaluate_stage_gates")).toBeTruthy();
+    expect(byName.get("bedstone_promote_stage")?.inputSchema.properties?.["approval_digests"]).toBeTruthy();
+    expect(catalog.tools.length).toBe(15);
     for (const tool of catalog.tools) {
       expect(tool.name.startsWith("bedstone_")).toBe(true);
       expect(tool.description.length).toBeGreaterThan(5);

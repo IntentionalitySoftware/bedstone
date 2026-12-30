@@ -334,6 +334,15 @@
         },
         "delegation": {
           "$ref": "#/$defs/DelegationAuthority"
+        },
+        "approvalScopes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 256,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/ApprovalScope"
+          }
         }
       }
     },
@@ -435,6 +444,24 @@
         },
         "deviceBoundOnly": {
           "type": "boolean"
+        },
+        "approvalGates": {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "$ref": "#/$defs/ApprovalGate"
+          }
+        },
+        "approvalGateExecutorRoles": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/Role"
+          }
+        },
+        "policySource": {
+          "$ref": "#/$defs/PolicySource"
         }
       }
     },
@@ -1083,6 +1110,15 @@
           "items": {
             "$ref": "#/$defs/ArtifactSignature"
           }
+        },
+        "approval_digests": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 256,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/Sha256Hex"
+          }
         }
       }
     },
@@ -1346,8 +1382,7 @@
           "$ref": "#/$defs/ApprovalDecision"
         },
         "scope": {
-          "type": "string",
-          "minLength": 1
+          "$ref": "#/$defs/ApprovalScope"
         },
         "comment": {
           "type": "string"
@@ -1404,6 +1439,198 @@
         },
         "message": {
           "type": "string"
+        }
+      }
+    },
+    "ApprovalScope": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._:+-]{0,63}$"
+    },
+    "ApprovalGate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scope",
+        "k"
+      ],
+      "properties": {
+        "scope": {
+          "$ref": "#/$defs/ApprovalScope"
+        },
+        "k": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "roles": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/Role"
+          }
+        },
+        "refs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 256,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/RefName"
+          }
+        },
+        "requireWebAuthn": {
+          "type": "boolean"
+        },
+        "deviceBoundOnly": {
+          "type": "boolean"
+        },
+        "distinctFromAuthor": {
+          "type": "boolean"
+        }
+      }
+    },
+    "PolicySource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bedstoneId",
+        "artifactDigest"
+      ],
+      "properties": {
+        "bedstoneId": {
+          "$ref": "#/$defs/BedstoneId"
+        },
+        "artifactDigest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "profile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        }
+      }
+    },
+    "StageGateApprovalDetail": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "digest",
+        "signerId",
+        "algorithm",
+        "deviceBound",
+        "signedAt"
+      ],
+      "properties": {
+        "digest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "signerId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "algorithm": {
+          "type": "string",
+          "enum": [
+            "ed25519",
+            "webauthn-es256"
+          ]
+        },
+        "deviceBound": {
+          "type": "boolean"
+        },
+        "signedAt": {
+          "$ref": "#/$defs/TimestampMs"
+        }
+      }
+    },
+    "StageGateStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scope",
+        "required",
+        "achieved",
+        "satisfied",
+        "requireWebAuthn",
+        "deviceBoundOnly",
+        "distinctFromAuthor",
+        "approvals",
+        "rejectedBy"
+      ],
+      "properties": {
+        "scope": {
+          "$ref": "#/$defs/ApprovalScope"
+        },
+        "required": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "achieved": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "satisfied": {
+          "type": "boolean"
+        },
+        "requireWebAuthn": {
+          "type": "boolean"
+        },
+        "deviceBoundOnly": {
+          "type": "boolean"
+        },
+        "distinctFromAuthor": {
+          "type": "boolean"
+        },
+        "approvals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StageGateApprovalDetail"
+          }
+        },
+        "rejectedBy": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "StageGateEvaluation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bedstoneId",
+        "ready",
+        "stageDigest",
+        "targetRef",
+        "missingScopes",
+        "gates"
+      ],
+      "properties": {
+        "bedstoneId": {
+          "$ref": "#/$defs/BedstoneId"
+        },
+        "ready": {
+          "type": "boolean"
+        },
+        "stageDigest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "targetRef": {
+          "$ref": "#/$defs/RefName"
+        },
+        "missingScopes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ApprovalScope"
+          }
+        },
+        "gates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StageGateStatus"
+          }
         }
       }
     }
@@ -1745,8 +1972,33 @@
       }
     },
     {
+      "name": "bedstone_evaluate_stage_gates",
+      "description": "Evaluate scoped approval gate readiness for a staged proposal against the governing active policy (GET /stages/:digest/gates, CLI `bedstone stage status`).",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "stage_digest"
+        ],
+        "properties": {
+          "stage_digest": {
+            "$ref": "#/$defs/Sha256Hex"
+          },
+          "ref": {
+            "$ref": "#/$defs/RefName"
+          },
+          "now_ms": {
+            "$ref": "#/$defs/TimestampMs"
+          }
+        }
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/StageGateEvaluation"
+      }
+    },
+    {
       "name": "bedstone_promote_stage",
-      "description": "Promote a verified stage_digest onto a committed ref with parent-head CAS, causal monotonicity (promote.signed_at >= stage.signed_at), and promoter quorum signatures.",
+      "description": "Promote a verified stage_digest onto a committed ref with parent-head CAS, causal monotonicity (promote.signed_at >= stage.signed_at), optional explicit approval_digests for scoped approval gates or approval-backed quorum, and promoter/executor authorization.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -1796,6 +2048,15 @@
             "minItems": 1,
             "items": {
               "$ref": "#/$defs/ArtifactSignature"
+            }
+          },
+          "approval_digests": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 256,
+            "uniqueItems": true,
+            "items": {
+              "$ref": "#/$defs/Sha256Hex"
             }
           }
         }
@@ -2040,8 +2301,7 @@
             "$ref": "#/$defs/ApprovalDecision"
           },
           "scope": {
-            "type": "string",
-            "minLength": 1
+            "$ref": "#/$defs/ApprovalScope"
           },
           "comment": {
             "type": "string"

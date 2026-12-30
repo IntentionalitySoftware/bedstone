@@ -13,13 +13,16 @@ import {
 import { createWebCryptoPort, type CryptoPort } from "./ports.js";
 import { err, ok, type BedstoneError, type Result } from "./result.js";
 import type {
+  ApprovalArtifact,
   DelegatedEd25519Signature,
   DelegationCertificate,
   DelegationCertificateUnsigned,
   EcdsaP256PublicKeyJwk,
   Ed25519PublicKeyJwk,
   Ed25519Signature,
+  KeyAlgorithm,
   UnsignedArtifact,
+  WebAuthnEs256Signature,
 } from "./types.js";
 import {
   isValidOriginForRpId,
@@ -649,6 +652,90 @@ const FLAG_UP = 0x01;
 const FLAG_UV = 0x04;
 const FLAG_BE = 0x08;
 const FLAG_BS = 0x10;
+
+export interface WebAuthnAuthenticatorFlags {
+  readonly up: boolean;
+  readonly uv: boolean;
+  readonly be: boolean;
+  readonly bs: boolean;
+  /** True iff BE === 0 (hardware/device-bound passkey, not backup-eligible). */
+  readonly deviceBound: boolean;
+}
+
+/**
+ * Parses WebAuthn authenticatorData flags (UP, UV, BE, BS) and derives deviceBound (BE === 0).
+ */
+export function extractWebAuthnAuthenticatorFlags(
+  authenticatorData: Uint8Array | string,
+): Result<WebAuthnAuthenticatorFlags, BedstoneError> {
+  const authDataRes = resolveBytes(authenticatorData, "authenticator_data");
+  if (!authDataRes.ok) {
+    return authDataRes;
+  }
+  const authData = authDataRes.value;
+  if (authData.byteLength < 37) {
+    return err({
+      code: "InvalidManifest",
+      message: "WebAuthn authenticatorData must be at least 37 bytes",
+      path: "authenticator_data",
+    });
+  }
+  const flagsByte = authData[32]!;
+  const up = (flagsByte & FLAG_UP) !== 0;
+  const uv = (flagsByte & FLAG_UV) !== 0;
+  const be = (flagsByte & FLAG_BE) !== 0;
+  const bs = (flagsByte & FLAG_BS) !== 0;
+  return ok({
+    up,
+    uv,
+    be,
+    bs,
+    deviceBound: !be,
+  });
+}
+
+/**
+ * Extracts whether a verified WebAuthn ES256 signature was produced by a device-bound key (BE === 0).
+ */
+export function isWebAuthnSignatureDeviceBound(
+  signature: WebAuthnEs256Signature,
+): Result<boolean, BedstoneError> {
+  const flagsRes = extractWebAuthnAuthenticatorFlags(
+    signature.authenticator_data,
+  );
+  if (!flagsRes.ok) {
+    return flagsRes;
+  }
+  return ok(flagsRes.value.deviceBound);
+}
+
+/**
+ * Derives projection-level assurance metadata (algorithm and deviceBound) from an approval artifact's signatures.
+ */
+export function extractApprovalAssurance(
+  artifact: ApprovalArtifact,
+): { readonly algorithm: KeyAlgorithm; readonly deviceBound: boolean } {
+  if (artifact.signatures.length === 0) {
+    return { algorithm: "ed25519", deviceBound: false };
+  }
+  let allWebAuthn = true;
+  let allDeviceBound = true;
+  for (const sig of artifact.signatures) {
+    if (sig.algorithm !== "webauthn-es256") {
+      allWebAuthn = false;
+      allDeviceBound = false;
+      break;
+    }
+    const dbRes = isWebAuthnSignatureDeviceBound(sig);
+    if (!dbRes.ok || !dbRes.value) {
+      allDeviceBound = false;
+    }
+  }
+  return {
+    algorithm: allWebAuthn ? "webauthn-es256" : "ed25519",
+    deviceBound: allWebAuthn && allDeviceBound,
+  };
+}
 
 /**
  * Verifies a WebAuthn ECDSA P-256 assertion per §4 V5:

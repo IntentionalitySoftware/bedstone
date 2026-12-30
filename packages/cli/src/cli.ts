@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import type { BedstoneError } from "@bedstone/core";
 import { runAlertsCommand } from "./commands/alerts.js";
+import { runApproveCommand } from "./commands/approve.js";
 import type { CommandResult, GlobalOptions } from "./commands/common.js";
 import { runDelegateCommand } from "./commands/delegate.js";
 import { runDiffCommand } from "./commands/diff.js";
@@ -40,11 +41,12 @@ Commands:
   tickets    List/show tickets and append signed ticket_delta artifacts (list|show|add|update)
   notes      List/show notes and append signed note artifacts (list|show|add)
   alerts     List/show alerts and append signed alert artifacts (list|show|add --resolves)
-  stage      Stage proposed file tree changes using a staging or delegated Ed25519 key -> stage_digest
-  promote    Promote a verified stage_digest onto a target ref with CAS & promoter quorum
+  stage      Stage proposed file tree changes using a staging or delegated Ed25519 key (or stage status <digest>)
+  approve    Record a signed scoped/unscoped approval or rejection for a stage_digest
+  promote    Promote a verified stage_digest onto a target ref with CAS, gates & promoter quorum
   export     Export a deterministic canonical NDJSON + blob bundle (never exports private keys)
   keygen     Generate a local Ed25519 signing keypair (mode 0600)
-  policy     Inspect or update signer policy (show|admit|revoke|quorum)
+  policy     Inspect or update signer policy (show|admit|revoke|quorum|gates)
   delegate   Issue 1-hop attenuated delegation certificates (issue)
 
 Global Options:
@@ -268,6 +270,7 @@ export async function runCli(
           "notes",
           "alerts",
           "stage",
+          "approve",
           "promote",
           "export",
           "keygen",
@@ -319,6 +322,9 @@ export async function runCli(
         break;
       case "stage":
         res = await runStageCommand(split.rest, split.globals, io);
+        break;
+      case "approve":
+        res = await runApproveCommand(split.rest, split.globals, io);
         break;
       case "promote":
         res = await runPromoteCommand(split.rest, split.globals, io);

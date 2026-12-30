@@ -57,6 +57,7 @@ export {
   fetchRemoteFileTree,
   fetchRemoteHistory,
   fetchRemoteRefs,
+  fetchRemoteStageGates,
   fetchRemoteStateWithoutTrees,
   submitRemoteArtifact,
   type RemoteConfig,

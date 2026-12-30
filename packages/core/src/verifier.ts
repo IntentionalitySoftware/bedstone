@@ -1,5 +1,6 @@
 import {
   computeDelegationCertDigest,
+  extractWebAuthnAuthenticatorFlags,
   verifyEd25519,
   verifyWebAuthnAssertion,
 } from "./crypto.js";
@@ -23,6 +24,8 @@ import { err, ok, type BedstoneError, type Result } from "./result.js";
 import {
   DELEGATABLE_ARTIFACT_KINDS,
   formatBedstoneId,
+  type ApprovalArtifact,
+  type ApprovalGate,
   type ArtifactKind,
   type DelegatableArtifactKind,
   type EcdsaP256PublicKeyJwk,
@@ -35,6 +38,9 @@ import {
   type Role,
   type SignedArtifact,
   type SignerEntry,
+  type StageGateApprovalDetail,
+  type StageGateEvaluation,
+  type StageGateStatus,
   type StageProjection,
   type VerifiedArtifactEntry,
   type VerifiedDelegationAttribution,
@@ -43,14 +49,18 @@ import {
 import {
   canonicalPublicKeyFingerprint,
   isPathPrefixWithin,
+  isProtectedRef,
   matchesPathPrefix,
   parseStrictCanonicalJson,
   validateSignedArtifact,
 } from "./validators.js";
 
-const INTRINSIC_PROTECTED_REFS = new Set(["main", "policy"]);
+export { isProtectedRef };
+
 /** Default maximum allowed future skew for artifact.signed_at relative to live host clock (5 minutes). */
 export const DEFAULT_MAX_FUTURE_SKEW_MS = 300_000;
+const REF_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$/;
+const RESERVED_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const COMMITTED_PARENT_KINDS = new Set<ArtifactKind>([
   "inception",
   "policy",
@@ -59,14 +69,18 @@ const COMMITTED_PARENT_KINDS = new Set<ArtifactKind>([
 ]);
 const DELEGATABLE_KIND_SET = new Set<string>(DELEGATABLE_ARTIFACT_KINDS);
 
-export function isProtectedRef(ref: string, policy: Policy): boolean {
-  if (INTRINSIC_PROTECTED_REFS.has(ref)) {
-    return true;
+/** Returns every configured ApprovalGate in policy that applies to ref. */
+export function getApplicableApprovalGates(
+  ref: string,
+  policy: Policy,
+): readonly ApprovalGate[] {
+  if (!policy.approvalGates || policy.approvalGates.length === 0) {
+    return [];
   }
-  if (policy.protectedRefs !== undefined) {
-    return policy.protectedRefs.includes(ref);
-  }
-  return false;
+  const isProtected = isProtectedRef(ref, policy);
+  return policy.approvalGates.filter((gate) =>
+    gate.refs !== undefined ? gate.refs.includes(ref) : isProtected,
+  );
 }
 
 function getOwn<T>(
@@ -114,6 +128,7 @@ export interface ArtifactVerificationContext {
   getPolicyDigestAtArtifact(digest: string): string | undefined;
   getStage(digest: string): StageProjection | undefined;
   getTreeAtArtifact?(digest: string): FileTree | undefined;
+  getApprovalDigestsForTarget?(targetDigest: string): readonly string[];
 }
 
 function createContextFromVerifiedState(
@@ -133,6 +148,10 @@ function createContextFromVerifiedState(
     getPolicyAtArtifact: (digest) => getOwn(state.policyAtArtifact, digest),
     getPolicyDigestAtArtifact: (digest) => getOwn(state.policyDigestAtArtifact, digest),
     getStage: (digest) => getOwn(state.stages, digest),
+    getApprovalDigestsForTarget: (targetDigest) =>
+      state.approvals
+        .filter((a) => a.targetDigest === targetDigest)
+        .map((a) => a.digest),
   };
 }
 
@@ -167,6 +186,10 @@ function createContextFromMutableAccumulator(
       getOwn(projection.policyDigestAtArtifact, digest),
     getStage: (digest) => getOwn(projection.stages, digest),
     getTreeAtArtifact: (digest) => getOwn(projection.treeAtArtifact, digest),
+    getApprovalDigestsForTarget: (targetDigest) =>
+      projection.approvals
+        .filter((a) => a.targetDigest === targetDigest)
+        .map((a) => a.digest),
   };
 }
 
@@ -313,6 +336,8 @@ function checkPolicySelfAuthorization(
   const requiredRoles = quorum.roles ?? ["promoter"];
   const parentEmergencyRoles = parentPolicy.emergencyRevocation?.roles;
   const nextEmergencyRoles = artifact.policy.emergencyRevocation?.roles;
+  const parentExecutorRoles = parentPolicy.approvalGateExecutorRoles;
+  const nextExecutorRoles = artifact.policy.approvalGateExecutorRoles;
 
   const isActive = (signer: SignerEntry | undefined): boolean => {
     if (!signer) return false;
@@ -368,6 +393,25 @@ function checkPolicySelfAuthorization(
         return err({
           code: "SelfAuthorization",
           message: `Signer "${sig.signer_id}" cannot authorize a policy artifact that grants or restores its own emergency revocation authority`,
+          artifactDigest,
+          signerId: sig.signer_id,
+        });
+      }
+    }
+
+    if (nextExecutorRoles !== undefined) {
+      const prevHasExecutorRole =
+        prev !== undefined &&
+        parentExecutorRoles !== undefined &&
+        hasAnyRole(prev.roles, parentExecutorRoles);
+      const prevAuthorizedForExecutor =
+        prevAuthorizedForPolicy || (prevHasExecutorRole && prevActive);
+      const nextHasExecutorRole =
+        next !== undefined && hasAnyRole(next.roles, nextExecutorRoles);
+      if (!prevAuthorizedForExecutor && nextHasExecutorRole && nextActive) {
+        return err({
+          code: "SelfAuthorization",
+          message: `Signer "${sig.signer_id}" cannot authorize a policy artifact that grants or restores its own approvalGateExecutorRoles authority`,
           artifactDigest,
           signerId: sig.signer_id,
         });
@@ -508,7 +552,380 @@ function isMonotonicEmergencyRevocation(
     }
   }
 
-  return newlyRevokedCount >= 1;
+  if (newlyRevokedCount < 1) {
+    return false;
+  }
+
+  if (prevPolicy.approvalGates !== undefined && prevPolicy.approvalGates.length > 0) {
+    const nextSigners = Object.values(nextPolicy.signers);
+    for (const gate of prevPolicy.approvalGates) {
+      const allowedRoles = gate.roles ?? ["approver", "promoter"];
+      const needWebAuthn =
+        gate.requireWebAuthn === true || gate.deviceBoundOnly === true;
+      const activeEligibleFps = new Set<string>();
+      for (const s of nextSigners) {
+        if (isRevokedInPolicy(s, signedAt)) continue;
+        if (!isWithinValidityWindow(s, signedAt)) continue;
+        if (!hasAnyRole(s.roles, allowedRoles)) continue;
+        if (!s.approvalScopes || !s.approvalScopes.includes(gate.scope)) {
+          continue;
+        }
+        if (needWebAuthn && s.algorithm !== "webauthn-es256") continue;
+        const fpRes = canonicalPublicKeyFingerprint(s.algorithm, s.public_key);
+        if (fpRes.ok) {
+          activeEligibleFps.add(fpRes.value);
+        }
+      }
+      if (activeEligibleFps.size < gate.k) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+interface StageAuthorExclusions {
+  readonly authorIds: Set<string>;
+  readonly authorKeyFps: Set<string>;
+}
+
+function collectStageAuthorExclusions(
+  stage: StageProjection,
+  stageEntry: VerifiedArtifactEntry | undefined,
+  stagePolicy: Policy | undefined,
+  effectivePolicy: Policy,
+): StageAuthorExclusions {
+  const authorIds = new Set<string>();
+  const authorKeyFps = new Set<string>();
+
+  const addRegisteredSignerFingerprints = (signerId: string) => {
+    const authorInStagePolicy = getOwn(stagePolicy?.signers, signerId);
+    if (authorInStagePolicy) {
+      const fp = canonicalPublicKeyFingerprint(
+        authorInStagePolicy.algorithm,
+        authorInStagePolicy.public_key,
+      );
+      if (fp.ok) authorKeyFps.add(fp.value);
+    }
+    const authorInEffectivePolicy = getOwn(effectivePolicy.signers, signerId);
+    if (authorInEffectivePolicy) {
+      const fp = canonicalPublicKeyFingerprint(
+        authorInEffectivePolicy.algorithm,
+        authorInEffectivePolicy.public_key,
+      );
+      if (fp.ok) authorKeyFps.add(fp.value);
+    }
+  };
+
+  for (const authorId of stage.authorIds) {
+    authorIds.add(authorId);
+    addRegisteredSignerFingerprints(authorId);
+  }
+
+  if (stage.delegation !== undefined) {
+    authorIds.add(stage.delegation.delegateId);
+    authorIds.add(stage.delegation.issuerId);
+    addRegisteredSignerFingerprints(stage.delegation.issuerId);
+  }
+
+  if (stageEntry !== undefined) {
+    for (const s of stageEntry.artifact.signatures) {
+      if (s.algorithm === "delegated-ed25519") {
+        authorIds.add(s.delegation.delegate_id);
+        authorIds.add(s.delegation.issuer_id);
+        const delegateFp = canonicalPublicKeyFingerprint(
+          "ed25519",
+          s.delegation.delegate_public_key,
+        );
+        if (delegateFp.ok) {
+          authorKeyFps.add(delegateFp.value);
+        }
+        addRegisteredSignerFingerprints(s.delegation.issuer_id);
+      } else {
+        authorIds.add(s.signer_id);
+        addRegisteredSignerFingerprints(s.signer_id);
+      }
+    }
+  }
+
+  return { authorIds, authorKeyFps };
+}
+
+interface RecordedStageRejection {
+  readonly keyFp: string;
+  readonly signerId: string;
+  readonly scope?: string;
+  readonly signedAt: number;
+}
+
+function collectStageRejections(
+  ctx: ArtifactVerificationContext,
+  stageDigest: string,
+  effectivePolicy: Policy,
+  maxTime?: number,
+): readonly RecordedStageRejection[] {
+  const digests = ctx.getApprovalDigestsForTarget?.(stageDigest) ?? [];
+  const rejections: RecordedStageRejection[] = [];
+  for (const d of digests) {
+    const entry = ctx.getArtifact(d);
+    if (!entry || entry.artifact.kind !== "approval") continue;
+    const art = entry.artifact;
+    if (art.decision !== "rejected") continue;
+    if (maxTime !== undefined && art.signed_at > maxTime) continue;
+    const rejPolicy = ctx.getPolicyAtArtifact(art.policy_ref);
+    for (const sig of art.signatures) {
+      if (sig.algorithm === "delegated-ed25519") continue;
+      const fps = new Set<string>();
+      const inRejPolicy = getOwn(rejPolicy?.signers, sig.signer_id);
+      if (inRejPolicy) {
+        const fp = canonicalPublicKeyFingerprint(
+          inRejPolicy.algorithm,
+          inRejPolicy.public_key,
+        );
+        if (fp.ok) fps.add(fp.value);
+      }
+      const inEffective = getOwn(effectivePolicy.signers, sig.signer_id);
+      if (inEffective) {
+        const fp = canonicalPublicKeyFingerprint(
+          inEffective.algorithm,
+          inEffective.public_key,
+        );
+        if (fp.ok) fps.add(fp.value);
+      }
+      for (const keyFp of fps) {
+        rejections.push({
+          keyFp,
+          signerId: sig.signer_id,
+          ...(art.scope !== undefined ? { scope: art.scope } : {}),
+          signedAt: art.signed_at,
+        });
+      }
+    }
+  }
+  return rejections;
+}
+
+function isInvalidatedByRejection(
+  keyFp: string,
+  approvalScope: string | undefined,
+  approvalSignedAt: number,
+  rejections: readonly RecordedStageRejection[],
+): boolean {
+  for (const rej of rejections) {
+    if (rej.keyFp !== keyFp) continue;
+    if (rej.signedAt < approvalSignedAt) continue;
+    if (rej.scope === undefined || rej.scope === approvalScope) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function checkApprovalSignerInPolicy(
+  ctx: ArtifactVerificationContext,
+  appArt: ApprovalArtifact,
+  sig: ApprovalArtifact["signatures"][number],
+  effectivePolicy: Policy,
+  evalTime: number | undefined,
+  clockNow: number | undefined,
+  activePolicySignedAt: number | undefined,
+): { readonly signer: SignerEntry; readonly keyFp: string } | null {
+  if (sig.algorithm === "delegated-ed25519") {
+    return null;
+  }
+  const signer = getOwn(effectivePolicy.signers, sig.signer_id);
+  if (!signer || signer.algorithm !== sig.algorithm) {
+    return null;
+  }
+  const fpRes = canonicalPublicKeyFingerprint(signer.algorithm, signer.public_key);
+  if (!fpRes.ok) {
+    return null;
+  }
+  const keyFp = fpRes.value;
+
+  // Ensure the key material that verified the approval under appArt.policy_ref has not been rotated out
+  const appPolicy = ctx.getPolicyAtArtifact(appArt.policy_ref);
+  if (appPolicy !== undefined) {
+    const appSigner = getOwn(appPolicy.signers, sig.signer_id);
+    if (appSigner !== undefined) {
+      const appFpRes = canonicalPublicKeyFingerprint(
+        appSigner.algorithm,
+        appSigner.public_key,
+      );
+      if (!appFpRes.ok || appFpRes.value !== keyFp) {
+        return null;
+      }
+    }
+  }
+
+  if (
+    isRevokedInPolicy(signer, appArt.signed_at) ||
+    (evalTime !== undefined && isRevokedInPolicy(signer, evalTime)) ||
+    (clockNow !== undefined && isRevokedInPolicy(signer, clockNow)) ||
+    (activePolicySignedAt !== undefined &&
+      activePolicySignedAt >= appArt.signed_at &&
+      isRevokedInPolicy(signer, activePolicySignedAt))
+  ) {
+    return null;
+  }
+
+  if (
+    !isWithinValidityWindow(signer, appArt.signed_at) ||
+    (evalTime !== undefined && !isWithinValidityWindow(signer, evalTime)) ||
+    (clockNow !== undefined && !isWithinValidityWindow(signer, clockNow))
+  ) {
+    return null;
+  }
+
+  return { signer, keyFp };
+}
+
+interface EvaluatedSingleGate {
+  readonly status: StageGateStatus;
+  readonly withoutDeviceBoundCount: number;
+  readonly withoutWebAuthnCount: number;
+  readonly uvFailed: boolean;
+}
+
+function evaluateSingleApprovalGate(
+  ctx: ArtifactVerificationContext,
+  gate: ApprovalGate,
+  candidateApprovedEntries: readonly { readonly digest: string; readonly artifact: ApprovalArtifact }[],
+  rejections: readonly RecordedStageRejection[],
+  effectivePolicy: Policy,
+  exclusions: StageAuthorExclusions,
+  evalTime: number | undefined,
+  clockNow: number | undefined,
+  activePolicySignedAt: number | undefined,
+): EvaluatedSingleGate {
+  const gateRoles = gate.roles ?? ["approver", "promoter"];
+  const gateDistinct =
+    gate.distinctFromAuthor ??
+    effectivePolicy.promotionQuorum.distinctFromAuthor ??
+    false;
+  const gateRequireWebAuthn =
+    gate.requireWebAuthn === true || gate.deviceBoundOnly === true;
+  const gateDeviceBoundOnly = gate.deviceBoundOnly === true;
+
+  const eligibleByKeyFp = new Map<string, StageGateApprovalDetail>();
+  const withoutDeviceBoundKeyFps = new Set<string>();
+  const withoutWebAuthnKeyFps = new Set<string>();
+  let uvFailed = false;
+
+  for (const appEntry of candidateApprovedEntries) {
+    const appArt = appEntry.artifact;
+    if (appArt.scope !== gate.scope) continue;
+    for (const sig of appArt.signatures) {
+      if (sig.algorithm === "delegated-ed25519") continue;
+      const checked = checkApprovalSignerInPolicy(
+        ctx,
+        appArt,
+        sig,
+        effectivePolicy,
+        evalTime,
+        clockNow,
+        activePolicySignedAt,
+      );
+      if (checked === null) continue;
+      if (!hasAnyRole(checked.signer.roles, gateRoles)) continue;
+      if (
+        !checked.signer.approvalScopes ||
+        !checked.signer.approvalScopes.includes(gate.scope)
+      ) {
+        continue;
+      }
+      if (
+        gateDistinct &&
+        (exclusions.authorIds.has(sig.signer_id) ||
+          exclusions.authorKeyFps.has(checked.keyFp))
+      ) {
+        continue;
+      }
+      if (
+        isInvalidatedByRejection(
+          checked.keyFp,
+          appArt.scope,
+          appArt.signed_at,
+          rejections,
+        )
+      ) {
+        continue;
+      }
+
+      const isWebAuthn = sig.algorithm === "webauthn-es256";
+      let deviceBound = false;
+      if (isWebAuthn) {
+        const flagsRes = extractWebAuthnAuthenticatorFlags(
+          sig.authenticator_data,
+        );
+        if (!flagsRes.ok) continue;
+        if (!flagsRes.value.up || !flagsRes.value.uv) {
+          uvFailed = true;
+          continue;
+        }
+        deviceBound = flagsRes.value.deviceBound;
+      }
+
+      withoutWebAuthnKeyFps.add(checked.keyFp);
+      if (!gateRequireWebAuthn || isWebAuthn) {
+        withoutDeviceBoundKeyFps.add(checked.keyFp);
+        if (!gateDeviceBoundOnly || deviceBound) {
+          const existing = eligibleByKeyFp.get(checked.keyFp);
+          if (!existing || appArt.signed_at >= existing.signedAt) {
+            eligibleByKeyFp.set(checked.keyFp, {
+              digest: appEntry.digest,
+              signerId: sig.signer_id,
+              algorithm: sig.algorithm,
+              deviceBound,
+              signedAt: appArt.signed_at,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  const rejectedBySet = new Set<string>();
+  for (const rej of rejections) {
+    const effectiveApproval = eligibleByKeyFp.get(rej.keyFp);
+    if (effectiveApproval !== undefined && effectiveApproval.signedAt > rej.signedAt) {
+      continue;
+    }
+    if (rej.scope === gate.scope) {
+      rejectedBySet.add(rej.signerId);
+    } else if (rej.scope === undefined) {
+      const s = getOwn(effectivePolicy.signers, rej.signerId);
+      if (
+        s !== undefined &&
+        hasAnyRole(s.roles, gateRoles) &&
+        s.approvalScopes !== undefined &&
+        s.approvalScopes.includes(gate.scope)
+      ) {
+        rejectedBySet.add(rej.signerId);
+      }
+    }
+  }
+
+  const approvals = Array.from(eligibleByKeyFp.values());
+  const achieved = eligibleByKeyFp.size;
+
+  return {
+    status: {
+      scope: gate.scope,
+      required: gate.k,
+      achieved,
+      satisfied: achieved >= gate.k,
+      requireWebAuthn: gateRequireWebAuthn,
+      deviceBoundOnly: gateDeviceBoundOnly,
+      distinctFromAuthor: gateDistinct,
+      approvals,
+      rejectedBy: Array.from(rejectedBySet),
+    },
+    withoutDeviceBoundCount: withoutDeviceBoundKeyFps.size,
+    withoutWebAuthnCount: withoutWebAuthnKeyFps.size,
+    uvFailed,
+  };
 }
 
 async function verifyTreeBlobs(
@@ -720,9 +1137,15 @@ async function verifyArtifactCore(
   let requiredRoles: readonly Role[];
   let requiredQuorumK = 1;
   let emergencyRevocationRule: EmergencyRevocationRule | undefined;
+  let gateExecutorRoles: readonly Role[] | undefined;
+  let promoteApplicableGates: readonly ApprovalGate[] = [];
+  let resolvedApprovalEntries: Array<{ readonly digest: string; readonly artifact: ApprovalArtifact }> = [];
+  let activePolicySignedAt: number | undefined;
   let distinctFromAuthor = false;
-  const stageAuthorIdSet = new Set<string>();
-  const stageAuthorKeyFingerprints = new Set<string>();
+  let stageAuthorExclusions: StageAuthorExclusions = {
+    authorIds: new Set<string>(),
+    authorKeyFps: new Set<string>(),
+  };
   let changedPathsForTreeMutation: readonly string[] = [];
   let stageChangedPaths: readonly string[] | undefined;
   let resultingTree: FileTree | undefined;
@@ -916,6 +1339,7 @@ async function verifyArtifactCore(
       });
     }
     const activePolicyEntry = ctx.getArtifact(ctx.activePolicyDigest);
+    activePolicySignedAt = activePolicyEntry?.artifact.signed_at;
 
     const firstParent = artifact.parents[0]!;
     const isBranchArtifact =
@@ -1191,6 +1615,20 @@ async function verifyArtifactCore(
             actualParent: firstParent,
           });
         }
+        const commitApplicableGates = getApplicableApprovalGates(
+          artifact.ref,
+          effectivePolicy,
+        );
+        if (commitApplicableGates.length > 0) {
+          return err({
+            code: "InsufficientRole",
+            message: `Direct commit to ref "${artifact.ref}" is not permitted while approval gates [${commitApplicableGates.map((g) => g.scope).join(", ")}] apply; use stage and approval-backed promote`,
+            artifactDigest,
+            requiredRoles: effectivePolicy.promotionQuorum.roles ?? ["promoter"],
+            kind: "commit",
+            ref: artifact.ref,
+          });
+        }
         const blobCheck = await verifyTreeBlobs(
           artifact.tree,
           ports,
@@ -1312,6 +1750,79 @@ async function verifyArtifactCore(
             expectedHead: currentHead,
             actualParent: firstParent,
           });
+        }
+        promoteApplicableGates = getApplicableApprovalGates(
+          artifact.ref,
+          effectivePolicy,
+        );
+        if (artifact.approval_digests !== undefined || promoteApplicableGates.length > 0) {
+          if (artifact.parents.length !== 1) {
+            return err({
+              code: "BindingMismatch",
+              message: "Approval-backed or gated promote must be fast-forward (parents.length === 1)",
+              artifactDigest,
+              field: "parents",
+              expected: "1",
+              actual: String(artifact.parents.length),
+            });
+          }
+          if (artifact.tree_digest !== stage.treeDigest) {
+            return err({
+              code: "BindingMismatch",
+              message: "Approval-backed or gated promote tree_digest must match promoted stage tree_digest",
+              artifactDigest,
+              field: "tree_digest",
+              expected: stage.treeDigest,
+              actual: artifact.tree_digest,
+            });
+          }
+        }
+        if (artifact.approval_digests !== undefined) {
+          resolvedApprovalEntries = [];
+          for (const appDigest of artifact.approval_digests) {
+            const appEntry = ctx.getArtifact(appDigest);
+            if (!appEntry || appEntry.artifact.kind !== "approval") {
+              return err({
+                code: "BindingMismatch",
+                message: `Referenced approval digest "${appDigest}" does not resolve to an existing verified approval artifact`,
+                artifactDigest,
+                field: "approval_digests",
+                actual: appDigest,
+              });
+            }
+            const appArt = appEntry.artifact;
+            if (appArt.decision !== "approved") {
+              return err({
+                code: "BindingMismatch",
+                message: `Referenced approval "${appDigest}" has decision "${appArt.decision}", expected "approved"`,
+                artifactDigest,
+                field: "approval_digests",
+                expected: "approved",
+                actual: appArt.decision,
+              });
+            }
+            if (appArt.target_digest !== artifact.stage_digest) {
+              return err({
+                code: "BindingMismatch",
+                message: `Referenced approval "${appDigest}" targets "${appArt.target_digest}", expected stage "${artifact.stage_digest}"`,
+                artifactDigest,
+                field: "approval_digests",
+                expected: artifact.stage_digest,
+                actual: appArt.target_digest,
+              });
+            }
+            if (appArt.signed_at < stage.signedAt || appArt.signed_at > artifact.signed_at) {
+              return err({
+                code: "BindingMismatch",
+                message: `Referenced approval "${appDigest}" signed_at (${appArt.signed_at}) must fall within [stage.signed_at (${stage.signedAt}), promote.signed_at (${artifact.signed_at})]`,
+                artifactDigest,
+                field: "approval_digests",
+                expected: `[${stage.signedAt}, ${artifact.signed_at}]`,
+                actual: String(appArt.signed_at),
+              });
+            }
+            resolvedApprovalEntries.push({ digest: appDigest, artifact: appArt });
+          }
         }
         if (artifact.parents.length === 1) {
           if (stage.baseCommit !== firstParent) {
@@ -1501,58 +2012,18 @@ async function verifyArtifactCore(
         requiredRoles = quorum.roles ?? ["promoter"];
         requiredQuorumK = quorum.k;
         distinctFromAuthor = quorum.distinctFromAuthor === true;
-        for (const authorId of stage.authorIds) {
-          stageAuthorIdSet.add(authorId);
+        if (
+          promoteApplicableGates.length > 0 &&
+          effectivePolicy.approvalGateExecutorRoles !== undefined
+        ) {
+          gateExecutorRoles = effectivePolicy.approvalGateExecutorRoles;
         }
-        if (distinctFromAuthor) {
-          const stagePolicy = ctx.getPolicyAtArtifact(stage.policyRef);
-          const addRegisteredSignerFingerprints = (signerId: string) => {
-            const authorInStagePolicy = getOwn(stagePolicy?.signers, signerId);
-            if (authorInStagePolicy) {
-              const fp = canonicalPublicKeyFingerprint(
-                authorInStagePolicy.algorithm,
-                authorInStagePolicy.public_key,
-              );
-              if (fp.ok) stageAuthorKeyFingerprints.add(fp.value);
-            }
-            const authorInEffectivePolicy = getOwn(effectivePolicy.signers, signerId);
-            if (authorInEffectivePolicy) {
-              const fp = canonicalPublicKeyFingerprint(
-                authorInEffectivePolicy.algorithm,
-                authorInEffectivePolicy.public_key,
-              );
-              if (fp.ok) stageAuthorKeyFingerprints.add(fp.value);
-            }
-          };
-
-          for (const authorId of stage.authorIds) {
-            addRegisteredSignerFingerprints(authorId);
-          }
-
-          if (stage.delegation !== undefined) {
-            stageAuthorIdSet.add(stage.delegation.delegateId);
-            stageAuthorIdSet.add(stage.delegation.issuerId);
-            addRegisteredSignerFingerprints(stage.delegation.issuerId);
-          }
-
-          const stageEntry = ctx.getArtifact(artifact.stage_digest);
-          if (stageEntry !== undefined) {
-            for (const s of stageEntry.artifact.signatures) {
-              if (s.algorithm === "delegated-ed25519") {
-                stageAuthorIdSet.add(s.delegation.delegate_id);
-                stageAuthorIdSet.add(s.delegation.issuer_id);
-                const delegateFp = canonicalPublicKeyFingerprint(
-                  "ed25519",
-                  s.delegation.delegate_public_key,
-                );
-                if (delegateFp.ok) {
-                  stageAuthorKeyFingerprints.add(delegateFp.value);
-                }
-                addRegisteredSignerFingerprints(s.delegation.issuer_id);
-              }
-            }
-          }
-        }
+        stageAuthorExclusions = collectStageAuthorExclusions(
+          stage,
+          ctx.getArtifact(artifact.stage_digest),
+          ctx.getPolicyAtArtifact(stage.policyRef),
+          effectivePolicy,
+        );
         break;
       }
 
@@ -2116,12 +2587,15 @@ async function verifyArtifactCore(
       });
     }
 
-    // Role check (also allows emergencyRevocation roles for strictly monotonic emergency revocations)
+    // Role check (also allows emergencyRevocation roles and approvalGateExecutorRoles when applicable)
     const hasPolicyOrKindRole = hasAnyRole(signer.roles, requiredRoles);
     const hasEmergencyRole =
       emergencyRevocationRule !== undefined &&
       hasAnyRole(signer.roles, emergencyRevocationRule.roles);
-    if (!hasPolicyOrKindRole && !hasEmergencyRole) {
+    const hasGateExecutorRole =
+      gateExecutorRoles !== undefined &&
+      hasAnyRole(signer.roles, gateExecutorRoles);
+    if (!hasPolicyOrKindRole && !hasEmergencyRole && !hasGateExecutorRole) {
       return err({
         code: "InsufficientRole",
         message: `Signer "${sig.signer_id}" lacks required role [${requiredRoles.join(", ")}] for "${artifact.kind}"`,
@@ -2241,8 +2715,99 @@ async function verifyArtifactCore(
     });
   }
 
-  // 6. V6 — Quorum distinctness (by both signer_id and canonical key fingerprint) & distinctFromAuthor enforcement
-  if (emergencyRevocationRule !== undefined) {
+  // 6. V6 — Scoped approval gates, approval-backed quorum, executor authorization & distinctFromAuthor enforcement
+  if (artifact.kind === "promote" && promoteApplicableGates.length > 0 && ctx !== null) {
+    const rejections = collectStageRejections(
+      ctx,
+      artifact.stage_digest,
+      effectivePolicy,
+      artifact.signed_at,
+    );
+    for (const gate of promoteApplicableGates) {
+      const gateEval = evaluateSingleApprovalGate(
+        ctx,
+        gate,
+        resolvedApprovalEntries,
+        rejections,
+        effectivePolicy,
+        stageAuthorExclusions,
+        artifact.signed_at,
+        clockNow,
+        activePolicySignedAt,
+      );
+      if (!gateEval.status.satisfied) {
+        if (
+          gateEval.status.deviceBoundOnly &&
+          gateEval.withoutDeviceBoundCount >= gate.k
+        ) {
+          return err({
+            code: "DeviceBoundKeyRequired",
+            message: `Approval gate "${gate.scope}" requires ${gate.k} device-bound WebAuthn approval(s) (BE = 0); synced passkeys are not accepted`,
+            artifactDigest,
+          });
+        }
+        if (
+          gateEval.status.requireWebAuthn &&
+          gateEval.uvFailed &&
+          gateEval.withoutWebAuthnCount >= gate.k
+        ) {
+          return err({
+            code: "UserVerificationRequired",
+            message: `Approval gate "${gate.scope}" requires WebAuthn User Verification (UV = 1)`,
+            artifactDigest,
+          });
+        }
+        return err({
+          code: "QuorumNotMet",
+          message: `Approval gate "${gate.scope}" requires ${gate.k} distinct eligible approval(s); got ${gateEval.status.achieved}`,
+          artifactDigest,
+          required: gate.k,
+          achieved: gateEval.status.achieved,
+          reason: "insufficient_signatures",
+        });
+      }
+    }
+
+    // All applicable gates satisfied; authorize promote.signatures via approvalGateExecutorRoles (k=1) OR promotionQuorum
+    const executorKeyFps = new Set<string>();
+    const promoKeyFps = new Set<string>();
+    let excludedAuthor = false;
+    for (const ve of verifiedEntries) {
+      if (gateExecutorRoles !== undefined && hasAnyRole(ve.roles, gateExecutorRoles)) {
+        executorKeyFps.add(ve.keyFp);
+      }
+      if (hasAnyRole(ve.roles, requiredRoles)) {
+        if (
+          distinctFromAuthor &&
+          (stageAuthorExclusions.authorIds.has(ve.signerId) ||
+            stageAuthorExclusions.authorKeyFps.has(ve.keyFp))
+        ) {
+          excludedAuthor = true;
+        } else {
+          promoKeyFps.add(ve.keyFp);
+        }
+      }
+    }
+    const authorized =
+      (gateExecutorRoles !== undefined && executorKeyFps.size >= 1) ||
+      promoKeyFps.size >= requiredQuorumK;
+    if (!authorized) {
+      return err({
+        code: "QuorumNotMet",
+        message: excludedAuthor
+          ? `Promotion quorum requires ${requiredQuorumK} distinct signer(s) excluding stage author; got ${promoKeyFps.size}`
+          : `Promotion quorum requires ${requiredQuorumK} distinct authorized signer(s); got ${promoKeyFps.size}`,
+        artifactDigest,
+        required: requiredQuorumK,
+        achieved: promoKeyFps.size,
+        reason: excludedAuthor
+          ? "distinctFromAuthor"
+          : artifact.signatures.length >= requiredQuorumK
+            ? "duplicate_signer_ids"
+            : "insufficient_signatures",
+      });
+    }
+  } else if (emergencyRevocationRule !== undefined) {
     const policyQuorumKeys = new Set<string>();
     const emergencyQuorumKeys = new Set<string>();
     for (const ve of verifiedEntries) {
@@ -2279,20 +2844,91 @@ async function verifyArtifactCore(
     }
   } else {
     const eligibleKeyFingerprints = new Set<string>();
+    const withoutDeviceBoundKeyFps = new Set<string>();
     let excludedAuthor = false;
     for (const ve of verifiedEntries) {
       if (
         distinctFromAuthor &&
-        (stageAuthorIdSet.has(ve.signerId) ||
-          stageAuthorKeyFingerprints.has(ve.keyFp))
+        (stageAuthorExclusions.authorIds.has(ve.signerId) ||
+          stageAuthorExclusions.authorKeyFps.has(ve.keyFp))
       ) {
         excludedAuthor = true;
         continue;
       }
       eligibleKeyFingerprints.add(ve.keyFp);
+      withoutDeviceBoundKeyFps.add(ve.keyFp);
+    }
+
+    // Rule 8: Unscoped approval-backed promotionQuorum when applicableGates.length === 0
+    if (artifact.kind === "promote" && resolvedApprovalEntries.length > 0 && ctx !== null) {
+      const rejections = collectStageRejections(
+        ctx,
+        artifact.stage_digest,
+        effectivePolicy,
+        artifact.signed_at,
+      );
+      const requireDeviceBound = effectivePolicy.deviceBoundOnly === true;
+      for (const appEntry of resolvedApprovalEntries) {
+        const appArt = appEntry.artifact;
+        for (const sig of appArt.signatures) {
+          if (sig.algorithm === "delegated-ed25519") continue;
+          const checked = checkApprovalSignerInPolicy(
+            ctx,
+            appArt,
+            sig,
+            effectivePolicy,
+            artifact.signed_at,
+            clockNow,
+            activePolicySignedAt,
+          );
+          if (checked === null) continue;
+          if (!hasAnyRole(checked.signer.roles, requiredRoles)) continue;
+          if (
+            distinctFromAuthor &&
+            (stageAuthorExclusions.authorIds.has(sig.signer_id) ||
+              stageAuthorExclusions.authorKeyFps.has(checked.keyFp))
+          ) {
+            excludedAuthor = true;
+            continue;
+          }
+          if (
+            isInvalidatedByRejection(
+              checked.keyFp,
+              appArt.scope,
+              appArt.signed_at,
+              rejections,
+            )
+          ) {
+            continue;
+          }
+          let deviceBoundOk = true;
+          if (requireDeviceBound) {
+            if (sig.algorithm === "webauthn-es256") {
+              const flagsRes = extractWebAuthnAuthenticatorFlags(sig.authenticator_data);
+              deviceBoundOk = flagsRes.ok && flagsRes.value.up && flagsRes.value.uv && flagsRes.value.deviceBound;
+            } else {
+              deviceBoundOk = false;
+            }
+          }
+          withoutDeviceBoundKeyFps.add(checked.keyFp);
+          if (deviceBoundOk) {
+            eligibleKeyFingerprints.add(checked.keyFp);
+          }
+        }
+      }
     }
 
     if (eligibleKeyFingerprints.size < requiredQuorumK) {
+      if (
+        effectivePolicy.deviceBoundOnly === true &&
+        withoutDeviceBoundKeyFps.size >= requiredQuorumK
+      ) {
+        return err({
+          code: "DeviceBoundKeyRequired",
+          message: "Policy requires device-bound WebAuthn approvals (BE = 0) to satisfy promotion quorum",
+          artifactDigest,
+        });
+      }
       return err({
         code: "QuorumNotMet",
         message: excludedAuthor
@@ -2536,4 +3172,155 @@ export async function verifyRepository(
     artifacts,
     artifactByDigest,
   });
+}
+
+function isValidTargetRefName(ref: string): boolean {
+  return (
+    REF_NAME_RE.test(ref) &&
+    !ref.includes("..") &&
+    !ref.includes("//") &&
+    !ref.endsWith("/") &&
+    !RESERVED_PROTO_KEYS.has(ref)
+  );
+}
+
+/**
+ * Evaluates all applicable scoped ApprovalGates for a stage using an indexed ArtifactVerificationContext.
+ * Uses the exact same governing-policy V4 checks, distinctFromAuthor exclusions (including delegated
+ * stage issuer + delegate), latest-decision-wins rejection rules, and WebAuthn BE=0 checks as verifyArtifactCore.
+ */
+export function evaluateStageGatesWithContext(
+  ctx: ArtifactVerificationContext,
+  stageDigest: string,
+  targetRef?: string,
+  nowMs?: number,
+): Result<StageGateEvaluation, BedstoneError> {
+  if (
+    nowMs !== undefined &&
+    (!Number.isSafeInteger(nowMs) || nowMs < 0)
+  ) {
+    return err({
+      code: "InvalidManifest",
+      message: "nowMs must be a non-negative safe integer",
+      path: "nowMs",
+    });
+  }
+  if (targetRef !== undefined && !isValidTargetRefName(targetRef)) {
+    return err({
+      code: "InvalidManifest",
+      message: `Invalid target ref "${targetRef}"`,
+      path: "ref",
+    });
+  }
+
+  const stage = ctx.getStage(stageDigest);
+  if (!stage) {
+    return err({
+      code: "BindingMismatch",
+      message: `Stage "${stageDigest}" does not exist in repository`,
+      field: "stage_digest",
+      actual: stageDigest,
+    });
+  }
+
+  if (targetRef !== undefined && stage.targetRef !== undefined && targetRef !== stage.targetRef) {
+    return err({
+      code: "BindingMismatch",
+      message: `Stage "${stageDigest}" targets ref "${stage.targetRef}", cannot evaluate for "${targetRef}"`,
+      field: "ref",
+      expected: stage.targetRef,
+      actual: targetRef,
+    });
+  }
+
+  const resolvedTargetRef = targetRef ?? stage.targetRef ?? "main";
+  const effectivePolicy =
+    ctx.activePolicy ?? ctx.getPolicyAtArtifact(ctx.activePolicyDigest);
+  if (!effectivePolicy) {
+    return err({
+      code: "CorruptProjection",
+      message: `No active policy recorded for activePolicyDigest "${ctx.activePolicyDigest}"`,
+      field: "activePolicy",
+    });
+  }
+
+  const activePolicyEntry = ctx.getArtifact(ctx.activePolicyDigest);
+  const activePolicySignedAt = activePolicyEntry?.artifact.signed_at;
+  const applicableGates = getApplicableApprovalGates(
+    resolvedTargetRef,
+    effectivePolicy,
+  );
+  const exclusions = collectStageAuthorExclusions(
+    stage,
+    ctx.getArtifact(stageDigest),
+    ctx.getPolicyAtArtifact(stage.policyRef),
+    effectivePolicy,
+  );
+  const rejections = collectStageRejections(
+    ctx,
+    stageDigest,
+    effectivePolicy,
+    nowMs,
+  );
+
+  const candidateApprovedEntries: Array<{
+    readonly digest: string;
+    readonly artifact: ApprovalArtifact;
+  }> = [];
+  const allApprovalDigests = ctx.getApprovalDigestsForTarget?.(stageDigest) ?? [];
+  for (const d of allApprovalDigests) {
+    const entry = ctx.getArtifact(d);
+    if (!entry || entry.artifact.kind !== "approval") continue;
+    const art = entry.artifact;
+    if (art.decision !== "approved") continue;
+    if (art.signed_at < stage.signedAt) continue;
+    if (nowMs !== undefined && art.signed_at > nowMs) continue;
+    candidateApprovedEntries.push({ digest: d, artifact: art });
+  }
+
+  const gates: StageGateStatus[] = [];
+  const missingScopes: string[] = [];
+  for (const gate of applicableGates) {
+    const evaluated = evaluateSingleApprovalGate(
+      ctx,
+      gate,
+      candidateApprovedEntries,
+      rejections,
+      effectivePolicy,
+      exclusions,
+      nowMs,
+      nowMs,
+      activePolicySignedAt,
+    );
+    gates.push(evaluated.status);
+    if (!evaluated.status.satisfied) {
+      missingScopes.push(gate.scope);
+    }
+  }
+
+  return ok({
+    bedstoneId: ctx.bedstoneId,
+    ready: missingScopes.length === 0,
+    stageDigest,
+    targetRef: resolvedTargetRef,
+    missingScopes,
+    gates,
+  });
+}
+
+/**
+ * Pure gate-readiness evaluator for a stage in a verified repository state.
+ */
+export function evaluateStageGates(
+  state: VerifiedRepoState,
+  stageDigest: string,
+  targetRef?: string,
+  nowMs?: number,
+): Result<StageGateEvaluation, BedstoneError> {
+  return evaluateStageGatesWithContext(
+    createContextFromVerifiedState(state),
+    stageDigest,
+    targetRef,
+    nowMs,
+  );
 }

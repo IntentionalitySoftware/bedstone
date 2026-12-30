@@ -3,6 +3,7 @@ import {
   compareUtf16CodeUnits,
   diffTrees,
   err,
+  extractApprovalAssurance,
   ok,
   verifyProjectionIntegrity,
   type AlertProjection,
@@ -417,8 +418,8 @@ export function rebuildDerivedProjectionsSync(
   for (const approval of state.approvals) {
     sql.exec(
       `INSERT INTO approvals (
-        digest, policy_ref, target_digest, decision, scope, comment, approver_ids_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        digest, policy_ref, target_digest, decision, scope, comment, approver_ids_json, algorithm, device_bound, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       approval.digest,
       approval.policyRef,
       approval.targetDigest,
@@ -426,6 +427,8 @@ export function rebuildDerivedProjectionsSync(
       approval.scope ?? null,
       approval.comment ?? null,
       JSON.stringify(approval.approverIds),
+      approval.algorithm,
+      approval.deviceBound ? 1 : 0,
       approval.signedAt,
     );
   }
@@ -973,10 +976,11 @@ export function applyVerifiedArtifactSync(
     }
 
     case "approval": {
+      const assurance = extractApprovalAssurance(artifact);
       sql.exec(
         `INSERT INTO approvals (
-          digest, policy_ref, target_digest, decision, scope, comment, approver_ids_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          digest, policy_ref, target_digest, decision, scope, comment, approver_ids_json, algorithm, device_bound, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         digest,
         artifact.policy_ref,
         artifact.target_digest,
@@ -984,6 +988,8 @@ export function applyVerifiedArtifactSync(
         artifact.scope ?? null,
         artifact.comment ?? null,
         JSON.stringify(verifiedSigners),
+        assurance.algorithm,
+        assurance.deviceBound ? 1 : 0,
         artifact.signed_at,
       );
       recordArtifactPolicySync(sql, digest, artifact.policy_ref);
@@ -1321,6 +1327,7 @@ export function readDerivedProjectionSync(
 
   const approvals: ApprovalProjection[] = [];
   try {
+    let approvalsCorrupt = false;
     for (const ap of sql
       .exec<{
         digest: string;
@@ -1330,9 +1337,15 @@ export function readDerivedProjectionSync(
         scope: string | null;
         comment: string | null;
         approver_ids_json: string;
+        algorithm: string | null;
+        device_bound: number;
         created_at: number;
       }>("SELECT * FROM approvals ORDER BY rowid ASC")
       .toArray()) {
+      if (ap.algorithm !== "ed25519" && ap.algorithm !== "webauthn-es256") {
+        approvalsCorrupt = true;
+        continue;
+      }
       approvals.push({
         digest: ap.digest,
         policyRef: ap.policy_ref,
@@ -1341,10 +1354,16 @@ export function readDerivedProjectionSync(
         ...(ap.scope !== null ? { scope: ap.scope } : {}),
         ...(ap.comment !== null ? { comment: ap.comment } : {}),
         approverIds: JSON.parse(ap.approver_ids_json) as string[],
+        algorithm: ap.algorithm,
+        deviceBound: ap.device_bound !== 0,
         signedAt: ap.created_at,
       });
     }
-    projection["approvals"] = approvals;
+    if (approvalsCorrupt) {
+      corruptFields.push("approvals");
+    } else {
+      projection["approvals"] = approvals;
+    }
   } catch {
     corruptFields.push("approvals");
   }

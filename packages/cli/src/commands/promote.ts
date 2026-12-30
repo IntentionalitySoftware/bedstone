@@ -2,6 +2,7 @@ import {
   buildWebAuthnChallenge,
   digestManifest,
   err,
+  evaluateStageGates,
   FORMAT_VERSION,
   ok,
   type PromoteManifestUnsigned,
@@ -32,6 +33,8 @@ export async function runPromoteCommand(
     key: { type: "string", multiple: true },
     "signature-file": { type: "string", multiple: true },
     "policy-ref": { type: "string" },
+    approval: { type: "string", multiple: true },
+    "auto-approvals": { type: "boolean" },
     "prepare-unsigned": { type: "boolean" },
     "signed-at": { type: "string" },
   });
@@ -100,6 +103,53 @@ export async function runPromoteCommand(
     policyRef = resolvedPolicy.digest;
   }
 
+  const promoteSignedAt = signedAtRes.value ?? io.now();
+  const approvalDigestSet = new Set<string>();
+  for (const rawApp of parseCommaOrRepeatList(values["approval"])) {
+    const resolvedApp = resolveArtifactDigestPrefix(state, rawApp);
+    if (!resolvedApp.ok) return err(resolvedApp.error);
+    approvalDigestSet.add(resolvedApp.digest);
+  }
+  if (values["auto-approvals"] === true) {
+    const evalRes = evaluateStageGates(state, stageDigest, ref, promoteSignedAt);
+    if (!evalRes.ok) return evalRes;
+    if (evalRes.value.gates.length > 0) {
+      for (const gate of evalRes.value.gates) {
+        for (const app of gate.approvals) {
+          approvalDigestSet.add(app.digest);
+        }
+      }
+    } else {
+      // Ungated ref: auto-select currently valid approved digests targeting this stage
+      const rejectedBySigner = new Map<string, number>();
+      for (const ap of state.approvals) {
+        if (ap.targetDigest !== stageDigest) continue;
+        if (ap.signedAt > promoteSignedAt) continue;
+        if (ap.decision === "rejected") {
+          for (const sid of ap.approverIds) {
+            const prev = rejectedBySigner.get(sid);
+            if (prev === undefined || ap.signedAt > prev) {
+              rejectedBySigner.set(sid, ap.signedAt);
+            }
+          }
+        }
+      }
+      for (const ap of state.approvals) {
+        if (ap.targetDigest !== stageDigest) continue;
+        if (ap.decision !== "approved") continue;
+        if (ap.signedAt < stage.signedAt || ap.signedAt > promoteSignedAt) continue;
+        const hasEligible = ap.approverIds.some((sid) => {
+          const rejAt = rejectedBySigner.get(sid);
+          return rejAt === undefined || ap.signedAt > rejAt;
+        });
+        if (hasEligible) {
+          approvalDigestSet.add(ap.digest);
+        }
+      }
+    }
+  }
+  const approvalDigests = Array.from(approvalDigestSet);
+
   const unsigned: PromoteManifestUnsigned = {
     format: FORMAT_VERSION,
     kind: "promote",
@@ -107,8 +157,9 @@ export async function runPromoteCommand(
     ref,
     parents,
     policy_ref: policyRef,
-    signed_at: signedAtRes.value ?? io.now(),
+    signed_at: promoteSignedAt,
     stage_digest: stageDigest,
+    ...(approvalDigests.length > 0 ? { approval_digests: approvalDigests } : {}),
     tree_digest: stage.treeDigest,
     ...(message !== undefined ? { message } : {}),
   };
@@ -149,6 +200,7 @@ export async function runPromoteCommand(
     bedstoneId: state.bedstoneId,
     promoteDigest: committed.value.digest,
     stageDigest,
+    ...(approvalDigests.length > 0 ? { approvalDigests } : {}),
     policyRef,
     ref,
     head: committed.value.digest,
@@ -160,6 +212,9 @@ export async function runPromoteCommand(
     `Promoted ${stageDigest} -> ${ref}`,
     `  promote_digest: ${committed.value.digest}`,
     `  tree_digest:    ${stage.treeDigest}`,
+    ...(approvalDigests.length > 0
+      ? [`  approvals:      ${approvalDigests.join(", ")}`]
+      : []),
     `  signers:        ${committed.value.signers.join(", ")}`,
   ].join("\n");
 

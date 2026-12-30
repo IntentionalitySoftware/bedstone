@@ -1,8 +1,10 @@
 import type {
+  ApprovalGate,
   BedstoneError,
   DelegationAuthority,
   EmergencyRevocationRule,
   Policy,
+  PolicySource,
   RepoProjection,
   Role,
   SignerPublicKey,
@@ -37,6 +39,7 @@ export interface PolicySignerSummary {
   readonly notAfter?: number;
   readonly revokedAt?: number;
   readonly delegation?: DelegationAuthority;
+  readonly approvalScopes?: readonly string[];
 }
 
 export interface PolicySummary {
@@ -47,6 +50,9 @@ export interface PolicySummary {
   readonly policyQuorum: Policy["policyQuorum"] | null;
   readonly emergencyRevocation: EmergencyRevocationRule | null;
   readonly deviceBoundOnly: boolean;
+  readonly approvalGates?: readonly ApprovalGate[];
+  readonly approvalGateExecutorRoles?: readonly Role[];
+  readonly policySource?: PolicySource;
   readonly signers: readonly PolicySignerSummary[];
 }
 
@@ -104,6 +110,9 @@ export function summarizePolicy(policy: Policy): PolicySummary {
       ...(s.notAfter !== undefined ? { notAfter: s.notAfter } : {}),
       ...(s.revokedAt !== undefined ? { revokedAt: s.revokedAt } : {}),
       ...(s.delegation !== undefined ? { delegation: s.delegation } : {}),
+      ...(s.approvalScopes !== undefined
+        ? { approvalScopes: [...s.approvalScopes] }
+        : {}),
     };
   });
   const revokedSignerCount = signers.filter((s) => s.revoked).length;
@@ -115,6 +124,15 @@ export function summarizePolicy(policy: Policy): PolicySummary {
     policyQuorum: policy.policyQuorum ?? null,
     emergencyRevocation: policy.emergencyRevocation ?? null,
     deviceBoundOnly: policy.deviceBoundOnly === true,
+    ...(policy.approvalGates !== undefined
+      ? { approvalGates: policy.approvalGates }
+      : {}),
+    ...(policy.approvalGateExecutorRoles !== undefined
+      ? { approvalGateExecutorRoles: policy.approvalGateExecutorRoles }
+      : {}),
+    ...(policy.policySource !== undefined
+      ? { policySource: policy.policySource }
+      : {}),
     signers,
   };
 }

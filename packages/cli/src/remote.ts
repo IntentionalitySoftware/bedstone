@@ -14,6 +14,7 @@ import {
   type Policy,
   type Result,
   type SignedArtifact,
+  type StageGateEvaluation,
   type StageProjection,
   type TicketProjection,
   type TreeDiff,
@@ -399,6 +400,20 @@ export async function fetchRemoteHistory(
   return fetchRemoteJson<RemoteHistoryResponse>(
     remote,
     qs ? `/history?${qs}` : "/history",
+    io,
+  );
+}
+
+export async function fetchRemoteStageGates(
+  remote: RemoteConfig,
+  stageDigest: string,
+  ref: string | undefined,
+  io: CliIo,
+): Promise<RemoteJsonOutcome<StageGateEvaluation>> {
+  const qs = ref !== undefined ? `?ref=${encodeURIComponent(ref)}` : "";
+  return fetchRemoteJson<StageGateEvaluation>(
+    remote,
+    `/stages/${encodeURIComponent(stageDigest)}/gates${qs}`,
     io,
   );
 }

@@ -102,6 +102,7 @@ export {
   type GetFileResponse,
   type GetHistoryRequest,
   type GetPendingOutboxRequest,
+  type GetStageGatesRequest,
   type GetStateRequest,
   type HistoryEntry,
   type HistoryResponse,

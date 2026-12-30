@@ -14,6 +14,7 @@ import {
   createFixedClock,
   digestManifest,
   encodeBundle,
+  evaluateStageGates,
   exportEcdsaP256PublicKeyJwk,
   generateEd25519KeyPair,
   p1363ToDerSignature,
@@ -565,5 +566,163 @@ describe("@bedstone/core Bun runtime parity & verification suite", () => {
     if (!verified.ok) return;
     expect(verified.value.notes[0]?.delegation?.claims?.["runtime"]).toBe("bun");
     expect(verified.value.activePolicy.signers["issuer"]?.revoked).toBe(true);
+  });
+
+  it("Phase 3: enforces scoped approval gates, WebAuthn BE=0 per-gate requirement, evaluateStageGates, and steward executor identically in Bun", async () => {
+    const founder = await generateEd25519KeyPair();
+    const steward = await generateEd25519KeyPair();
+    const stager = await generateEd25519KeyPair();
+    const waPair = (await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" },
+      true,
+      ["sign", "verify"],
+    )) as CryptoKeyPair;
+    const waPub = await exportEcdsaP256PublicKeyJwk(waPair.publicKey);
+    const emptyTd = await computeTreeDigest({});
+    if (!emptyTd.ok) throw new Error(emptyTd.error.message);
+
+    const incU: InceptionManifestUnsigned = {
+      format: 1,
+      kind: "inception",
+      signed_at: T0,
+      rp_id: "bedstone.dev",
+      allowed_origins: ["https://bedstone.dev"],
+      policy: {
+        signers: {
+          founder: { id: "founder", algorithm: "ed25519", public_key: founder.publicKeyBase64Url, roles: ["promoter"] },
+          steward: { id: "steward", algorithm: "ed25519", public_key: steward.publicKeyBase64Url, roles: ["steward"] },
+          stager: { id: "stager", algorithm: "ed25519", public_key: stager.publicKeyBase64Url, roles: ["stage"] },
+          wa1: { id: "wa1", algorithm: "webauthn-es256", public_key: waPub, roles: ["approver"], approvalScopes: ["security++"] },
+        },
+        promotionQuorum: { k: 1, roles: ["promoter"] },
+        policyQuorum: { k: 1, roles: ["promoter"] },
+        deviceBoundOnly: false,
+        approvalGateExecutorRoles: ["steward"],
+        approvalGates: [
+          { scope: "security++", k: 1, requireWebAuthn: true, deviceBoundOnly: true, distinctFromAuthor: true },
+        ],
+      },
+    };
+    const incSig = await signArtifactEd25519(founder.privateKey, "founder", incU);
+    if (!incSig.ok) throw new Error(incSig.error.message);
+    const incRes = await verifyArtifact({ artifact: { ...incU, signatures: [incSig.value] } });
+    expect(incRes.ok).toBe(true);
+    if (!incRes.ok) return;
+    let state = incRes.value.state;
+
+    const stageU: StageManifestUnsigned = {
+      format: 1,
+      kind: "stage",
+      bedstone_id: state.bedstoneId,
+      policy_ref: state.activePolicyDigest,
+      stage_id: "bun-p3",
+      base_commit: state.refs["main"]!,
+      parents: [state.refs["main"]!],
+      signed_at: T0 + 100,
+      tree: {},
+      tree_digest: emptyTd.value,
+      summary: "Bun Phase 3 stage",
+      target_ref: "main",
+    };
+    const stageSig = await signArtifactEd25519(stager.privateKey, "stager", stageU);
+    if (!stageSig.ok) throw new Error(stageSig.error.message);
+    const stageRes = await verifyArtifact({ artifact: { ...stageU, signatures: [stageSig.value] }, state });
+    expect(stageRes.ok).toBe(true);
+    if (!stageRes.ok) return;
+    state = stageRes.value.state;
+    const stageDigest = stageRes.value.entry.digest;
+
+    const signWaApp = async (manifest: Record<string, unknown>, be: boolean) => {
+      const d = await digestManifest(manifest);
+      if (!d.ok) throw new Error(d.error.message);
+      const ch = buildWebAuthnChallenge(d.value);
+      if (!ch.ok) throw new Error(ch.error.message);
+      const rpIdHash = new Uint8Array(await crypto.subtle.digest("SHA-256", utf8Encode("bedstone.dev")));
+      const authData = new Uint8Array(37);
+      authData.set(rpIdHash, 0);
+      authData[32] = 0x01 | 0x04 | (be ? 0x08 : 0);
+      const clientData = utf8Encode(JSON.stringify({
+        type: "webauthn.get",
+        challenge: ch.value.base64url,
+        origin: "https://bedstone.dev",
+      }));
+      const cHash = new Uint8Array(await crypto.subtle.digest("SHA-256", clientData));
+      const payload = new Uint8Array(authData.length + cHash.length);
+      payload.set(authData, 0);
+      payload.set(cHash, authData.length);
+      const p1363 = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, waPair.privateKey, payload));
+      const der = p1363ToDerSignature(p1363);
+      if (!der.ok) throw new Error(der.error.message);
+      return {
+        algorithm: "webauthn-es256" as const,
+        signer_id: "wa1",
+        credential_id: "cred-wa1",
+        authenticator_data: bytesToBase64Url(authData),
+        client_data_json: bytesToBase64Url(clientData),
+        signature: bytesToBase64Url(der.value),
+      };
+    };
+
+    const syncedAppU = {
+      format: 1 as const,
+      kind: "approval" as const,
+      bedstone_id: state.bedstoneId,
+      policy_ref: state.activePolicyDigest,
+      parents: [state.refs["main"]!],
+      signed_at: T0 + 200,
+      target_digest: stageDigest,
+      decision: "approved" as const,
+      scope: "security++",
+    };
+    const syncedRes = await verifyArtifact({
+      artifact: { ...syncedAppU, signatures: [await signWaApp(syncedAppU, true)] },
+      state,
+    });
+    expect(syncedRes.ok).toBe(true);
+    if (!syncedRes.ok) return;
+    state = syncedRes.value.state;
+
+    const evSynced = evaluateStageGates(state, stageDigest);
+    expect(evSynced.ok && evSynced.value.ready === false).toBe(true);
+
+    const badPromoU: PromoteManifestUnsigned = {
+      format: 1,
+      kind: "promote",
+      bedstone_id: state.bedstoneId,
+      ref: "main",
+      parents: [state.refs["main"]!],
+      policy_ref: state.activePolicyDigest,
+      signed_at: T0 + 250,
+      stage_digest: stageDigest,
+      approval_digests: [syncedRes.value.entry.digest],
+      tree_digest: emptyTd.value,
+    };
+    const badPromoSig = await signArtifactEd25519(steward.privateKey, "steward", badPromoU);
+    if (!badPromoSig.ok) throw new Error(badPromoSig.error.message);
+    const badPromoRes = await verifyArtifact({ artifact: { ...badPromoU, signatures: [badPromoSig.value] }, state });
+    expect(badPromoRes.ok).toBe(false);
+    if (!badPromoRes.ok) expect(badPromoRes.error.code).toBe("DeviceBoundKeyRequired");
+
+    const boundAppU = { ...syncedAppU, signed_at: T0 + 300 };
+    const boundRes = await verifyArtifact({
+      artifact: { ...boundAppU, signatures: [await signWaApp(boundAppU, false)] },
+      state,
+    });
+    expect(boundRes.ok).toBe(true);
+    if (!boundRes.ok) return;
+    state = boundRes.value.state;
+
+    const evBound = evaluateStageGates(state, stageDigest);
+    expect(evBound.ok && evBound.value.ready === true).toBe(true);
+
+    const okPromoU: PromoteManifestUnsigned = {
+      ...badPromoU,
+      signed_at: T0 + 350,
+      approval_digests: [boundRes.value.entry.digest],
+    };
+    const okPromoSig = await signArtifactEd25519(steward.privateKey, "steward", okPromoU);
+    if (!okPromoSig.ok) throw new Error(okPromoSig.error.message);
+    const okPromoRes = await verifyArtifact({ artifact: { ...okPromoU, signatures: [okPromoSig.value] }, state });
+    expect(okPromoRes.ok).toBe(true);
   });
 });

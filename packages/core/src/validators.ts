@@ -3,6 +3,7 @@ import { err, ok, type BedstoneError, type Result } from "./result.js";
 import {
   ALERT_SEVERITIES,
   APPROVAL_DECISIONS,
+  APPROVAL_SCOPE_RE,
   ARTIFACT_KINDS,
   DELEGATABLE_ARTIFACT_KINDS,
   FORMAT_VERSION,
@@ -12,6 +13,7 @@ import {
   TICKET_STATUSES,
   type AlertSeverity,
   type ApprovalDecision,
+  type ApprovalGate,
   type ArtifactKind,
   type ArtifactSignature,
   type DelegatableArtifactKind,
@@ -27,6 +29,7 @@ import {
   type KeyAlgorithm,
   type PathRule,
   type Policy,
+  type PolicySource,
   type QuorumRule,
   type Role,
   type SignedArtifact,
@@ -73,6 +76,24 @@ export const MAX_DELEGATION_PREFIXES_COUNT = 256;
 export const MAX_DELEGATION_REFS_COUNT = 256;
 /** Maximum character length of a normalized repo-relative path prefix. */
 export const MAX_PATH_PREFIX_LENGTH = 4096;
+/** Maximum number of approval scope symbols on a signer entry. */
+export const MAX_APPROVAL_SCOPES_COUNT = 256;
+/** Maximum number of approval gates configured on a policy. */
+export const MAX_APPROVAL_GATES_COUNT = 128;
+/** Maximum number of explicit approval_digests on a promote manifest. */
+export const MAX_APPROVAL_DIGESTS_COUNT = 256;
+
+const INTRINSIC_PROTECTED_REFS = new Set(["main", "policy"]);
+
+export function isProtectedRef(ref: string, policy: Policy): boolean {
+  if (INTRINSIC_PROTECTED_REFS.has(ref)) {
+    return true;
+  }
+  if (policy.protectedRefs !== undefined) {
+    return policy.protectedRefs.includes(ref);
+  }
+  return false;
+}
 
 // Ed25519 twisted Edwards curve constants over F_p (RFC 8032 §5.1)
 const ED25519_P = (1n << 255n) - 19n;
@@ -316,6 +337,53 @@ function requirePosInt(
 
 export function isValidSha256Hex(val: unknown): val is string {
   return typeof val === "string" && SHA256_HEX_RE.test(val);
+}
+
+export function isValidApprovalScope(val: unknown): val is string {
+  return typeof val === "string" && APPROVAL_SCOPE_RE.test(val);
+}
+
+function requireApprovalScope(
+  val: unknown,
+  path: string,
+): Result<string, BedstoneError> {
+  if (!isValidApprovalScope(val)) {
+    return invalid(
+      "Approval scope must match /^[a-z0-9][a-z0-9._:+-]{0,63}$/",
+      path,
+    );
+  }
+  return ok(val);
+}
+
+function requireApprovalScopeArray(
+  val: unknown,
+  path: string,
+): Result<readonly string[], BedstoneError> {
+  if (!Array.isArray(val) || val.length === 0) {
+    return invalid(
+      "Must be a non-empty array of canonical approval scope symbols",
+      path,
+    );
+  }
+  if (val.length > MAX_APPROVAL_SCOPES_COUNT) {
+    return invalid(
+      `Must contain at most ${MAX_APPROVAL_SCOPES_COUNT} approval scopes`,
+      path,
+    );
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (let i = 0; i < val.length; i++) {
+    const sRes = requireApprovalScope(val[i], `${path}[${i}]`);
+    if (!sRes.ok) return sRes;
+    if (seen.has(sRes.value)) {
+      return invalid(`Duplicate approval scope "${sRes.value}"`, `${path}[${i}]`);
+    }
+    seen.add(sRes.value);
+    out.push(sRes.value);
+  }
+  return ok(out);
 }
 
 export function isValidRpId(val: unknown): val is string {
@@ -922,6 +990,7 @@ const SIGNER_KEYS = new Set([
   "revoked",
   "revokedAt",
   "delegation",
+  "approvalScopes",
 ]);
 
 function validateSignerEntry(
@@ -1006,6 +1075,16 @@ function validateSignerEntry(
     delegation = delRes.value;
   }
 
+  let approvalScopes: readonly string[] | undefined;
+  if (val["approvalScopes"] !== undefined) {
+    const scopesRes = requireApprovalScopeArray(
+      val["approvalScopes"],
+      `${path}.approvalScopes`,
+    );
+    if (!scopesRes.ok) return scopesRes;
+    approvalScopes = scopesRes.value;
+  }
+
   return ok({
     id: idRes.value,
     algorithm,
@@ -1017,6 +1096,7 @@ function validateSignerEntry(
     ...(revoked !== undefined ? { revoked } : {}),
     ...(revokedAt !== undefined ? { revokedAt } : {}),
     ...(delegation !== undefined ? { delegation } : {}),
+    ...(approvalScopes !== undefined ? { approvalScopes } : {}),
   });
 }
 
@@ -1104,6 +1184,138 @@ function validateEmergencyRevocationRule(
   });
 }
 
+const APPROVAL_GATE_KEYS = new Set([
+  "scope",
+  "k",
+  "roles",
+  "refs",
+  "requireWebAuthn",
+  "deviceBoundOnly",
+  "distinctFromAuthor",
+]);
+
+export function validateApprovalGate(
+  val: unknown,
+  path: string,
+): Result<ApprovalGate, BedstoneError> {
+  if (!isPlainObject(val)) {
+    return invalid("Approval gate must be a plain object", path);
+  }
+  const keyCheck = checkAllowedKeys(val, APPROVAL_GATE_KEYS, path);
+  if (!keyCheck.ok) return keyCheck;
+
+  const scopeRes = requireApprovalScope(val["scope"], `${path}.scope`);
+  if (!scopeRes.ok) return scopeRes;
+
+  const kRes = requirePosInt(val["k"], `${path}.k`);
+  if (!kRes.ok) return kRes;
+
+  let roles: readonly Role[] | undefined;
+  if (val["roles"] !== undefined) {
+    const rRes = requireRoleArray(val["roles"], `${path}.roles`, false);
+    if (!rRes.ok) return rRes;
+    roles = rRes.value;
+  }
+
+  let refs: readonly string[] | undefined;
+  if (val["refs"] !== undefined) {
+    const refsRes = requireTargetRefArray(val["refs"], `${path}.refs`);
+    if (!refsRes.ok) return refsRes;
+    refs = refsRes.value;
+  }
+
+  let requireWebAuthn: boolean | undefined;
+  if (val["requireWebAuthn"] !== undefined) {
+    if (typeof val["requireWebAuthn"] !== "boolean") {
+      return invalid("requireWebAuthn must be a boolean", `${path}.requireWebAuthn`);
+    }
+    requireWebAuthn = val["requireWebAuthn"];
+  }
+
+  let deviceBoundOnly: boolean | undefined;
+  if (val["deviceBoundOnly"] !== undefined) {
+    if (typeof val["deviceBoundOnly"] !== "boolean") {
+      return invalid("deviceBoundOnly must be a boolean", `${path}.deviceBoundOnly`);
+    }
+    deviceBoundOnly = val["deviceBoundOnly"];
+  }
+
+  let distinctFromAuthor: boolean | undefined;
+  if (val["distinctFromAuthor"] !== undefined) {
+    if (typeof val["distinctFromAuthor"] !== "boolean") {
+      return invalid("distinctFromAuthor must be a boolean", `${path}.distinctFromAuthor`);
+    }
+    distinctFromAuthor = val["distinctFromAuthor"];
+  }
+
+  return ok({
+    scope: scopeRes.value,
+    k: kRes.value,
+    ...(roles !== undefined ? { roles } : {}),
+    ...(refs !== undefined ? { refs } : {}),
+    ...(requireWebAuthn !== undefined ? { requireWebAuthn } : {}),
+    ...(deviceBoundOnly !== undefined ? { deviceBoundOnly } : {}),
+    ...(distinctFromAuthor !== undefined ? { distinctFromAuthor } : {}),
+  });
+}
+
+const POLICY_SOURCE_KEYS = new Set([
+  "bedstoneId",
+  "artifactDigest",
+  "profile",
+]);
+
+export function validatePolicySource(
+  val: unknown,
+  path: string,
+): Result<PolicySource, BedstoneError> {
+  if (!isPlainObject(val)) {
+    return invalid("policySource must be a plain object", path);
+  }
+  const keyCheck = checkAllowedKeys(val, POLICY_SOURCE_KEYS, path);
+  if (!keyCheck.ok) return keyCheck;
+
+  const bedstoneIdRes = requireBedstoneId(val["bedstoneId"], `${path}.bedstoneId`);
+  if (!bedstoneIdRes.ok) return bedstoneIdRes;
+
+  const artifactDigestRes = requireSha256Hex(val["artifactDigest"], `${path}.artifactDigest`);
+  if (!artifactDigestRes.ok) return artifactDigestRes;
+
+  let profile: string | undefined;
+  if (val["profile"] !== undefined) {
+    const pRes = requireNonEmptyString(
+      val["profile"],
+      `${path}.profile`,
+      MAX_IDENTIFIER_LENGTH,
+    );
+    if (!pRes.ok) return pRes;
+    profile = pRes.value;
+  }
+
+  return ok({
+    bedstoneId: bedstoneIdRes.value,
+    artifactDigest: artifactDigestRes.value,
+    ...(profile !== undefined ? { profile } : {}),
+  });
+}
+
+function approvalGatesOverlap(
+  a: ApprovalGate,
+  b: ApprovalGate,
+  policy: Policy,
+): boolean {
+  if (a.refs === undefined && b.refs === undefined) {
+    return true;
+  }
+  if (a.refs === undefined && b.refs !== undefined) {
+    return b.refs.some((r) => isProtectedRef(r, policy));
+  }
+  if (a.refs !== undefined && b.refs === undefined) {
+    return a.refs.some((r) => isProtectedRef(r, policy));
+  }
+  return a.refs!.some((r) => b.refs!.includes(r));
+}
+
 const POLICY_KEYS = new Set([
   "signers",
   "promotionQuorum",
@@ -1114,6 +1326,9 @@ const POLICY_KEYS = new Set([
   "pathRules",
   "kindRoles",
   "deviceBoundOnly",
+  "approvalGates",
+  "approvalGateExecutorRoles",
+  "policySource",
 ]);
 
 export function validatePolicy(
@@ -1258,7 +1473,51 @@ export function validatePolicy(
     deviceBoundOnly = val["deviceBoundOnly"];
   }
 
-  return ok({
+  let approvalGates: readonly ApprovalGate[] | undefined;
+  if (val["approvalGates"] !== undefined) {
+    if (!Array.isArray(val["approvalGates"])) {
+      return invalid("approvalGates must be an array", `${path}.approvalGates`);
+    }
+    if (val["approvalGates"].length > MAX_APPROVAL_GATES_COUNT) {
+      return invalid(
+        `approvalGates must contain at most ${MAX_APPROVAL_GATES_COUNT} entries`,
+        `${path}.approvalGates`,
+      );
+    }
+    const gates: ApprovalGate[] = [];
+    for (let i = 0; i < val["approvalGates"].length; i++) {
+      const gRes = validateApprovalGate(
+        val["approvalGates"][i],
+        `${path}.approvalGates[${i}]`,
+      );
+      if (!gRes.ok) return gRes;
+      gates.push(gRes.value);
+    }
+    approvalGates = gates;
+  }
+
+  let approvalGateExecutorRoles: readonly Role[] | undefined;
+  if (val["approvalGateExecutorRoles"] !== undefined) {
+    const execRolesRes = requireRoleArray(
+      val["approvalGateExecutorRoles"],
+      `${path}.approvalGateExecutorRoles`,
+      false,
+    );
+    if (!execRolesRes.ok) return execRolesRes;
+    approvalGateExecutorRoles = execRolesRes.value;
+  }
+
+  let policySource: PolicySource | undefined;
+  if (val["policySource"] !== undefined) {
+    const psRes = validatePolicySource(
+      val["policySource"],
+      `${path}.policySource`,
+    );
+    if (!psRes.ok) return psRes;
+    policySource = psRes.value;
+  }
+
+  const candidatePolicy: Policy = {
     signers,
     promotionQuorum: promoQuorumRes.value,
     ...(policyQuorum !== undefined ? { policyQuorum } : {}),
@@ -1268,7 +1527,59 @@ export function validatePolicy(
     ...(pathRules !== undefined ? { pathRules } : {}),
     ...(kindRoles !== undefined ? { kindRoles } : {}),
     ...(deviceBoundOnly !== undefined ? { deviceBoundOnly } : {}),
-  });
+    ...(approvalGates !== undefined ? { approvalGates } : {}),
+    ...(approvalGateExecutorRoles !== undefined
+      ? { approvalGateExecutorRoles }
+      : {}),
+    ...(policySource !== undefined ? { policySource } : {}),
+  };
+
+  if (approvalGates !== undefined && approvalGates.length > 0) {
+    for (let i = 0; i < approvalGates.length; i++) {
+      const gi = approvalGates[i]!;
+      for (let j = i + 1; j < approvalGates.length; j++) {
+        const gj = approvalGates[j]!;
+        if (
+          gi.scope === gj.scope &&
+          approvalGatesOverlap(gi, gj, candidatePolicy)
+        ) {
+          return invalid(
+            `Duplicate approval gate scope "${gi.scope}" targets overlapping refs`,
+            `${path}.approvalGates[${j}].scope`,
+          );
+        }
+      }
+    }
+
+    const signerValues = Object.values(signers);
+    for (let i = 0; i < approvalGates.length; i++) {
+      const gate = approvalGates[i]!;
+      const allowedRoles = gate.roles ?? ["approver", "promoter"];
+      const needWebAuthn =
+        gate.requireWebAuthn === true || gate.deviceBoundOnly === true;
+      const eligibleFps = new Set<string>();
+      for (const s of signerValues) {
+        if (s.revoked === true) continue;
+        if (!s.roles.some((r) => allowedRoles.includes(r))) continue;
+        if (!s.approvalScopes || !s.approvalScopes.includes(gate.scope)) {
+          continue;
+        }
+        if (needWebAuthn && s.algorithm !== "webauthn-es256") continue;
+        const fpRes = canonicalPublicKeyFingerprint(s.algorithm, s.public_key);
+        if (fpRes.ok) {
+          eligibleFps.add(fpRes.value);
+        }
+      }
+      if (eligibleFps.size < gate.k) {
+        return invalid(
+          `Approval gate "${gate.scope}" requires k=${gate.k} distinct eligible unrevoked signer(s), but policy only provides ${eligibleFps.size}`,
+          `${path}.approvalGates[${i}]`,
+        );
+      }
+    }
+  }
+
+  return ok(candidatePolicy);
 }
 
 const ED25519_SIG_KEYS = new Set(["algorithm", "signer_id", "signature"]);
@@ -1728,6 +2039,7 @@ const PROMOTE_KEYS = new Set([
   "policy_ref",
   "signed_at",
   "stage_digest",
+  "approval_digests",
   "tree",
   "tree_digest",
   "message",
@@ -2078,6 +2390,17 @@ function validateManifestBody(
       }
       const stageDigestRes = requireSha256Hex(val["stage_digest"], "$.stage_digest");
       if (!stageDigestRes.ok) return stageDigestRes;
+      let approvalDigests: readonly string[] | undefined;
+      if (val["approval_digests"] !== undefined) {
+        const adRes = requireDigestArray(
+          val["approval_digests"],
+          "$.approval_digests",
+          1,
+          MAX_APPROVAL_DIGESTS_COUNT,
+        );
+        if (!adRes.ok) return adRes;
+        approvalDigests = adRes.value;
+      }
       let tree: FileTree | undefined;
       if (val["tree"] !== undefined) {
         const tRes = validateFileTree(val["tree"], "$.tree");
@@ -2102,6 +2425,7 @@ function validateManifestBody(
           ...(policyRef !== undefined ? { policy_ref: policyRef } : {}),
           signed_at: signedAtRes.value,
           stage_digest: stageDigestRes.value,
+          ...(approvalDigests !== undefined ? { approval_digests: approvalDigests } : {}),
           ...(tree !== undefined ? { tree } : {}),
           tree_digest: tdRes.value,
           ...(message !== undefined ? { message } : {}),
@@ -2312,7 +2636,7 @@ function validateManifestBody(
       }
       let scope: string | undefined;
       if (val["scope"] !== undefined) {
-        const sr = requireNonEmptyString(val["scope"], "$.scope", MAX_IDENTIFIER_LENGTH);
+        const sr = requireApprovalScope(val["scope"], "$.scope");
         if (!sr.ok) return sr;
         scope = sr.value;
       }

@@ -261,6 +261,11 @@ export interface DiffRequest extends ReadRequest {
   readonly to: string;
 }
 
+export interface GetStageGatesRequest extends ReadRequest {
+  readonly stageDigest: string;
+  readonly ref?: string;
+}
+
 export interface DiffEndpointInfo {
   readonly label: string;
   readonly kind: "ref" | "stage" | "artifact";

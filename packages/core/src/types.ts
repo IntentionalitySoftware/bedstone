@@ -70,6 +70,9 @@ export const APPROVAL_DECISIONS = ["approved", "rejected"] as const;
 
 export type ApprovalDecision = (typeof APPROVAL_DECISIONS)[number];
 
+/** Canonical approval scope symbol format: lowercase alphanumeric start followed by up to 63 chars in [a-z0-9._:+-]. */
+export const APPROVAL_SCOPE_RE = /^[a-z0-9][a-z0-9._:+-]{0,63}$/;
+
 export interface FileEntry {
   readonly sha256: string;
   readonly size: number;
@@ -116,6 +119,24 @@ export interface SignerEntry {
   readonly revokedAt?: number;
   /** Optional explicit 1-hop delegation issuer authority (never implied by roles). */
   readonly delegation?: DelegationAuthority;
+  /** Optional canonical approval scope symbols this signer is authorized to satisfy. */
+  readonly approvalScopes?: readonly string[];
+}
+
+export interface ApprovalGate {
+  readonly scope: string;
+  readonly k: number;
+  readonly roles?: readonly Role[];
+  readonly refs?: readonly string[];
+  readonly requireWebAuthn?: boolean;
+  readonly deviceBoundOnly?: boolean;
+  readonly distinctFromAuthor?: boolean;
+}
+
+export interface PolicySource {
+  readonly bedstoneId: string;
+  readonly artifactDigest: string;
+  readonly profile?: string;
 }
 
 export interface QuorumRule {
@@ -144,6 +165,9 @@ export interface Policy {
   readonly pathRules?: readonly PathRule[];
   readonly kindRoles?: Readonly<Partial<Record<ArtifactKind, readonly Role[]>>>;
   readonly deviceBoundOnly?: boolean;
+  readonly approvalGates?: readonly ApprovalGate[];
+  readonly approvalGateExecutorRoles?: readonly Role[];
+  readonly policySource?: PolicySource;
 }
 
 export interface Ed25519Signature {
@@ -271,6 +295,7 @@ export interface PromoteManifestUnsigned {
   readonly policy_ref?: string;
   readonly signed_at: number;
   readonly stage_digest: string;
+  readonly approval_digests?: readonly string[];
   readonly tree?: FileTree;
   readonly tree_digest: string;
   readonly message?: string;
@@ -452,7 +477,38 @@ export interface ApprovalProjection {
   readonly scope?: string;
   readonly comment?: string;
   readonly approverIds: readonly string[];
+  readonly algorithm: KeyAlgorithm;
+  readonly deviceBound: boolean;
   readonly signedAt: number;
+}
+
+export interface StageGateApprovalDetail {
+  readonly digest: string;
+  readonly signerId: string;
+  readonly algorithm: KeyAlgorithm;
+  readonly deviceBound: boolean;
+  readonly signedAt: number;
+}
+
+export interface StageGateStatus {
+  readonly scope: string;
+  readonly required: number;
+  readonly achieved: number;
+  readonly satisfied: boolean;
+  readonly requireWebAuthn: boolean;
+  readonly deviceBoundOnly: boolean;
+  readonly distinctFromAuthor: boolean;
+  readonly approvals: readonly StageGateApprovalDetail[];
+  readonly rejectedBy: readonly string[];
+}
+
+export interface StageGateEvaluation {
+  readonly bedstoneId: string;
+  readonly ready: boolean;
+  readonly stageDigest: string;
+  readonly targetRef: string;
+  readonly missingScopes: readonly string[];
+  readonly gates: readonly StageGateStatus[];
 }
 
 export interface RepoProjection {

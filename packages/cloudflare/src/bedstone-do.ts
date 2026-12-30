@@ -10,6 +10,7 @@ import {
   digestManifest,
   encodeBundleStream,
   err,
+  evaluateStageGatesWithContext,
   formatBedstoneId,
   isValidSha256Hex,
   ok,
@@ -28,6 +29,7 @@ import {
   type Policy,
   type Result,
   type SignedArtifact,
+  type StageGateEvaluation,
   type StageProjection,
   type VerifiedArtifactEntry,
   type VerifiedDelegationAttribution,
@@ -98,6 +100,7 @@ import {
   type GetFileResponse,
   type GetHistoryRequest,
   type GetPendingOutboxRequest,
+  type GetStageGatesRequest,
   type GetStateRequest,
   type HistoryEntry,
   type HistoryResponse,
@@ -1085,6 +1088,14 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         stageCache.set(digest, stage);
         return stage ?? undefined;
       },
+      getApprovalDigestsForTarget: (targetDigest) =>
+        this.sql
+          .exec<{ digest: string }>(
+            "SELECT digest FROM approvals WHERE target_digest = ? ORDER BY rowid ASC",
+            targetDigest,
+          )
+          .toArray()
+          .map((r) => r.digest),
     };
 
     return ok(ctx);
@@ -2818,6 +2829,89 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
    * all derived tables inside a single `ctx.storage.transactionSync(...)`.
    * Fails closed on any corruption in `artifacts` or blobs.
    */
+  /**
+   * Evaluates scoped approval gate readiness for a stage against the active governing policy.
+   */
+  async getStageGates(
+    req: GetStageGatesRequest,
+  ): Promise<Result<StageGateEvaluation, BedstoneError>> {
+    const bedstoneId = this.getInitializedBedstoneIdSync();
+    const authRes = await this.authorize({
+      token: req.token,
+      requiredScope: "read",
+      expectedBedstoneId: bedstoneId ?? undefined,
+    });
+    if (!authRes.ok) return authRes;
+
+    if (!bedstoneId) {
+      return err({
+        code: "InvalidManifest",
+        message: "Repository has not been initialized with an inception artifact",
+      });
+    }
+
+    const rawDigest = req.stageDigest.trim();
+    let resolvedStageDigest = rawDigest;
+    if (!isValidSha256Hex(rawDigest)) {
+      if (HEX_PREFIX_RE.test(rawDigest)) {
+        const upperBound = computePrefixUpperBound(rawDigest);
+        const matches = upperBound
+          ? this.sql
+              .exec<{ digest: string }>(
+                "SELECT digest FROM stages WHERE digest >= ? AND digest < ? LIMIT 2",
+                rawDigest,
+                upperBound,
+              )
+              .toArray()
+          : this.sql
+              .exec<{ digest: string }>(
+                "SELECT digest FROM stages WHERE digest >= ? LIMIT 2",
+                rawDigest,
+              )
+              .toArray();
+        if (matches.length === 1) {
+          resolvedStageDigest = matches[0]!.digest;
+        } else if (matches.length > 1) {
+          return err({
+            code: "InvalidManifest",
+            message: `Ambiguous stage digest prefix "${rawDigest}"`,
+            path: "stageDigest",
+          });
+        } else {
+          return err({
+            code: "BindingMismatch",
+            message: `Stage "${rawDigest}" does not exist in repository`,
+            field: "stage_digest",
+            actual: rawDigest,
+          });
+        }
+      } else {
+        return err({
+          code: "InvalidManifest",
+          message: `Invalid stage digest "${rawDigest}"`,
+          path: "stageDigest",
+        });
+      }
+    }
+
+    const sqlCtxRes = this.createSqlVerificationContextSync();
+    if (!sqlCtxRes.ok) return sqlCtxRes;
+    if (!sqlCtxRes.value) {
+      return err({
+        code: "InvalidManifest",
+        message: "Repository has not been initialized with an inception artifact",
+      });
+    }
+
+    const nowMs = this.resolveNowMs(req.nowMs);
+    return evaluateStageGatesWithContext(
+      sqlCtxRes.value,
+      resolvedStageDigest,
+      req.ref,
+      nowMs,
+    );
+  }
+
   async verifyAndRebuild(
     req: AdminRequest = {},
   ): Promise<Result<VerifyAndRebuildResult, BedstoneError>> {
@@ -3059,12 +3153,53 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         )
         .toArray();
 
-      const rejectedRows = this.sql
-        .exec<{ target_digest: string }>(
-          "SELECT DISTINCT target_digest FROM approvals WHERE decision = 'rejected'",
+      // Latest decision per (signer, target_digest) so a rejected then re-approved stage is NOT GC'd
+      const approvalRows = this.sql
+        .exec<{
+          target_digest: string;
+          decision: string;
+          approver_ids_json: string;
+          created_at: number;
+        }>(
+          "SELECT target_digest, decision, approver_ids_json, created_at FROM approvals ORDER BY created_at ASC, rowid ASC",
         )
         .toArray();
-      const rejectedTargets = new Set(rejectedRows.map((r) => r.target_digest));
+      const latestDecisionByTargetAndSigner = new Map<
+        string,
+        { readonly decision: string; readonly signedAt: number }
+      >();
+      for (const row of approvalRows) {
+        let signers: string[];
+        try {
+          signers = JSON.parse(row.approver_ids_json) as string[];
+        } catch {
+          continue;
+        }
+        for (const signerId of signers) {
+          const key = `${row.target_digest}\u0000${signerId}`;
+          const prev = latestDecisionByTargetAndSigner.get(key);
+          if (!prev || row.created_at > prev.signedAt) {
+            latestDecisionByTargetAndSigner.set(key, {
+              decision: row.decision,
+              signedAt: row.created_at,
+            });
+          } else if (row.created_at === prev.signedAt && row.decision === "rejected") {
+            latestDecisionByTargetAndSigner.set(key, {
+              decision: "rejected",
+              signedAt: row.created_at,
+            });
+          }
+        }
+      }
+      const rejectedTargets = new Set<string>();
+      for (const [key, entry] of latestDecisionByTargetAndSigner.entries()) {
+        if (entry.decision === "rejected") {
+          const sep = key.indexOf("\u0000");
+          if (sep > 0) {
+            rejectedTargets.add(key.slice(0, sep));
+          }
+        }
+      }
 
       const eligibleStageDigests = new Set<string>();
       for (const s of stageRows) {
@@ -4290,6 +4425,38 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             ? { "x-bedstone-next-cursor": String(pageRes.value.nextCursor) }
             : undefined,
         );
+      }
+
+      const stageGatesMatch = /^\/stages\/([^/]+)\/gates$/.exec(pathname);
+      if (method === "GET" && stageGatesMatch) {
+        let rawDigest: string;
+        try {
+          rawDigest = decodeURIComponent(stageGatesMatch[1]!);
+        } catch {
+          return resultToHttpResponse(
+            err({
+              code: "InvalidManifest",
+              message: "Invalid percent-encoding in stage digest",
+              path: "stageDigest",
+            }),
+          );
+        }
+        const refParam = url.searchParams.get("ref") ?? undefined;
+        const res = await this.getStageGates({
+          stageDigest: rawDigest,
+          ...(refParam !== undefined ? { ref: refParam } : {}),
+          token,
+        });
+        if (!res.ok) {
+          const isNotFound =
+            res.error.code === "BindingMismatch" &&
+            res.error.field === "stage_digest";
+          return jsonResponse(
+            res,
+            isNotFound ? 404 : bedstoneErrorToHttpStatus(res.error),
+          );
+        }
+        return jsonResponse(res, 200);
       }
 
       if (method === "GET" && pathname === "/bundle") {

@@ -3,8 +3,10 @@ import {
   computeTreeDigest,
   diffTrees,
   err,
+  evaluateStageGates,
   FORMAT_VERSION,
   ok,
+  type StageGateEvaluation,
   type StageManifestUnsigned,
 } from "@bedstone/core";
 import {
@@ -12,8 +14,10 @@ import {
   resolveArtifactDigestPrefix,
   type CliIo,
 } from "../io.js";
+import { fetchRemoteStageGates } from "../remote.js";
 import { overlayFilesOntoTree, scanDirectoryTree } from "../tree.js";
 import {
+  loadRepoForRead,
   loadRepoForWrite,
   mergeGlobalOptions,
   parseCommaOrRepeatList,
@@ -25,11 +29,107 @@ import {
   type GlobalOptions,
 } from "./common.js";
 
+function formatStageGateEvaluationHuman(ev: StageGateEvaluation): string {
+  const lines = [
+    `Stage gate status for ${ev.stageDigest} -> ${ev.targetRef}`,
+    `  ready:          ${ev.ready ? "yes" : "no"}`,
+    `  missing_scopes: ${ev.missingScopes.length > 0 ? ev.missingScopes.join(", ") : "(none)"}`,
+  ];
+  if (ev.gates.length === 0) {
+    lines.push("  gates:          (none configured for ref)");
+  } else {
+    lines.push(`  gates (${ev.gates.length}):`);
+    for (const g of ev.gates) {
+      const flags: string[] = [];
+      if (g.requireWebAuthn) flags.push("webauthn");
+      if (g.deviceBoundOnly) flags.push("deviceBound(BE=0)");
+      if (g.distinctFromAuthor) flags.push("distinctFromAuthor");
+      lines.push(
+        `    ${g.satisfied ? "[OK]" : "[MISSING]"} ${g.scope}: ${g.achieved}/${g.required}${flags.length > 0 ? ` (${flags.join(", ")})` : ""}`,
+      );
+      for (const a of g.approvals) {
+        const algLabel =
+          a.algorithm === "webauthn-es256"
+            ? a.deviceBound ? "webauthn-es256 (BE=0)" : "webauthn-es256 (BE=1)"
+            : a.algorithm;
+        lines.push(
+          `      + ${a.signerId} (${algLabel}) digest=${a.digest.slice(0, 12)} at=${a.signedAt}`,
+        );
+      }
+      if (g.rejectedBy.length > 0) {
+        lines.push(`      ! rejected_by: ${g.rejectedBy.join(", ")}`);
+      }
+    }
+  }
+  return lines.join("\n");
+}
+
+async function runStageStatusSubcommand(
+  args: readonly string[],
+  baseGlobals: GlobalOptions,
+  io: CliIo,
+): Promise<CommandResult> {
+  const parsed = parseCommandArgs(args, {
+    stage: { type: "string" },
+    ref: { type: "string" },
+    now: { type: "string" },
+  });
+  if (!parsed.ok) return parsed;
+  const { values, positionals } = parsed.value;
+  const globals = mergeGlobalOptions(baseGlobals, values, io);
+
+  const stageQuery =
+    typeof values["stage"] === "string" ? values["stage"] : positionals[0];
+  if (!stageQuery) {
+    return err({
+      code: "InvalidManifest",
+      message: "bedstone stage status requires a <stage_digest> (positional or --stage)",
+    });
+  }
+  const ref = typeof values["ref"] === "string" ? values["ref"] : undefined;
+  const nowRes = parseIntFlag(values["now"], "now", 0);
+  if (!nowRes.ok) return nowRes;
+
+  if (globals.remote && globals.expectedBedstoneId === undefined && nowRes.value === undefined) {
+    const remoteRes = await fetchRemoteStageGates(globals.remote, stageQuery, ref, io);
+    if (remoteRes.status === "error") return err(remoteRes.error);
+    if (remoteRes.status === "ok") {
+      const ev = remoteRes.value;
+      return ok({
+        data: {
+          source: "remote",
+          ...ev,
+        },
+        human: formatStageGateEvaluationHuman(ev),
+      });
+    }
+  }
+
+  const loaded = await loadRepoForRead(globals, io);
+  if (!loaded.ok) return loaded;
+  const { state, source } = loaded.value;
+  const resolved = resolveArtifactDigestPrefix(state, stageQuery);
+  if (!resolved.ok) return err(resolved.error);
+  const evRes = evaluateStageGates(state, resolved.digest, ref, nowRes.value);
+  if (!evRes.ok) return evRes;
+  const ev = evRes.value;
+  return ok({
+    data: {
+      source,
+      ...ev,
+    },
+    human: formatStageGateEvaluationHuman(ev),
+  });
+}
+
 export async function runStageCommand(
   args: readonly string[],
   baseGlobals: GlobalOptions,
   io: CliIo,
 ): Promise<CommandResult> {
+  if (args[0] === "status") {
+    return runStageStatusSubcommand(args.slice(1), baseGlobals, io);
+  }
   const parsed = parseCommandArgs(args, {
     from: { type: "string" },
     file: { type: "string", multiple: true },

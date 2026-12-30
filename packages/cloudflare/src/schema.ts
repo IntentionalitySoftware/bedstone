@@ -1,3 +1,5 @@
+import { extractApprovalAssurance, type ApprovalArtifact } from "@bedstone/core";
+
 /**
  * Bedstone DO SQLite Schema:
  * - Authoritative tables: artifacts, inline_blobs
@@ -116,6 +118,8 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     scope TEXT,
     comment TEXT,
     approver_ids_json TEXT NOT NULL,
+    algorithm TEXT,
+    device_bound INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
   )`,
 
@@ -186,6 +190,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS idx_artifact_policies_policy_digest ON artifact_policies(policy_digest)`,
   `CREATE INDEX IF NOT EXISTS idx_artifact_delegations_issuer_id ON artifact_delegations(issuer_id)`,
   `CREATE INDEX IF NOT EXISTS idx_outbox_undelivered ON event_outbox(delivered_at, id)`,
+  `CREATE INDEX IF NOT EXISTS idx_approvals_target_digest ON approvals(target_digest)`,
   `CREATE INDEX IF NOT EXISTS idx_uploaded_blobs_uploaded_at ON uploaded_blobs(uploaded_at)`,
 ];
 
@@ -229,6 +234,44 @@ export function initializeSchema(sql: SqlStorage): void {
   }
   if (!outboxCols.includes("dead_lettered_at")) {
     sql.exec("ALTER TABLE event_outbox ADD COLUMN dead_lettered_at INTEGER");
+  }
+  const approvalCols = sql
+    .exec<{ name: string }>("PRAGMA table_info(approvals)")
+    .toArray()
+    .map((c) => c.name);
+  let migratedApprovals = false;
+  if (!approvalCols.includes("algorithm")) {
+    sql.exec("ALTER TABLE approvals ADD COLUMN algorithm TEXT");
+    migratedApprovals = true;
+  }
+  if (!approvalCols.includes("device_bound")) {
+    sql.exec(
+      "ALTER TABLE approvals ADD COLUMN device_bound INTEGER NOT NULL DEFAULT 0",
+    );
+    migratedApprovals = true;
+  }
+  if (migratedApprovals) {
+    const rows = sql
+      .exec<{ digest: string; raw_json: string }>(
+        "SELECT a.digest, a.raw_json FROM approvals ap JOIN artifacts a ON a.digest = ap.digest WHERE ap.algorithm IS NULL",
+      )
+      .toArray();
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(row.raw_json) as ApprovalArtifact;
+        if (parsed.kind === "approval") {
+          const assurance = extractApprovalAssurance(parsed);
+          sql.exec(
+            "UPDATE approvals SET algorithm = ?, device_bound = ? WHERE digest = ?",
+            assurance.algorithm,
+            assurance.deviceBound ? 1 : 0,
+            row.digest,
+          );
+        }
+      } catch {
+        // Leave NULL for verifyAndRebuild() to detect and repair
+      }
+    }
   }
 }
 

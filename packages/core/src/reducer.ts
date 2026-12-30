@@ -1,3 +1,4 @@
+import { extractApprovalAssurance } from "./crypto.js";
 import { canonicalizeJcs } from "./jcs.js";
 import { err, ok, type BedstoneError, type Result } from "./result.js";
 import {
@@ -368,6 +369,7 @@ export function applyEntryToMutableProjection(
       }
       setOwn(state.policyAtArtifact, digest, pinnedPolicy);
       setOwn(state.policyDigestAtArtifact, digest, artifact.policy_ref);
+      const assurance = extractApprovalAssurance(artifact);
       state.approvals.push({
         digest,
         policyRef: artifact.policy_ref,
@@ -376,6 +378,8 @@ export function applyEntryToMutableProjection(
         ...(artifact.scope !== undefined ? { scope: artifact.scope } : {}),
         ...(artifact.comment !== undefined ? { comment: artifact.comment } : {}),
         approverIds: [...verifiedSigners],
+        algorithm: assurance.algorithm,
+        deviceBound: assurance.deviceBound,
         signedAt: artifact.signed_at,
       });
       return ok(undefined);
@@ -710,6 +714,7 @@ export function applyVerifiedEntryToProjection(
       setOwn(policyAtArtifact, digest, pinnedPolicy);
       const policyDigestAtArtifact = { ...prev.policyDigestAtArtifact };
       setOwn(policyDigestAtArtifact, digest, artifact.policy_ref);
+      const assurance = extractApprovalAssurance(artifact);
       return ok({
         ...prev,
         policyAtArtifact,
@@ -724,6 +729,8 @@ export function applyVerifiedEntryToProjection(
             ...(artifact.scope !== undefined ? { scope: artifact.scope } : {}),
             ...(artifact.comment !== undefined ? { comment: artifact.comment } : {}),
             approverIds: [...verifiedSigners],
+            algorithm: assurance.algorithm,
+            deviceBound: assurance.deviceBound,
             signedAt: artifact.signed_at,
           },
         ],

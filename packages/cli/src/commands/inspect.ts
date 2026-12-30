@@ -1,4 +1,4 @@
-import { err, ok } from "@bedstone/core";
+import { err, evaluateStageGates, ok } from "@bedstone/core";
 import {
   computeProjectionDigest,
   summarizePolicy,
@@ -134,6 +134,25 @@ export async function runInspectCommand(
       ...e.delegation!,
     }));
 
+  const openStageGates = openStages.flatMap((s) => {
+    const evRes = evaluateStageGates(state, s.digest);
+    if (!evRes.ok || evRes.value.gates.length === 0) return [];
+    const satisfiedGates = evRes.value.gates
+      .filter((g) => g.satisfied)
+      .map((g) => g.scope);
+    const missingGates = [...evRes.value.missingScopes];
+    return [
+      {
+        stageDigest: s.digest,
+        stageId: s.stageId,
+        targetRef: evRes.value.targetRef,
+        ready: evRes.value.ready,
+        satisfiedGates,
+        missingGates,
+      },
+    ];
+  });
+
   const counts = {
     artifacts: state.artifacts.length,
     blobs: blobCount,
@@ -160,13 +179,14 @@ export async function runInspectCommand(
     heads: state.refs,
     activePolicy: policy,
     ...(delegations.length > 0 ? { delegations } : {}),
+    ...(openStageGates.length > 0 ? { stageGates: openStageGates } : {}),
     counts,
     projectionDigest,
   };
 
   const signerLines = policy.signers.map(
     (s) =>
-      `    ${s.id} (${s.algorithm}) [${s.roles.join(", ")}]${s.revoked ? " REVOKED" : ""}${s.delegation ? ` delegate=[${s.delegation.allowedKinds.join(",")}] maxTtl=${s.delegation.maxTtlMs}ms` : ""}`,
+      `    ${s.id} (${s.algorithm}) [${s.roles.join(", ")}]${s.revoked ? " REVOKED" : ""}${s.approvalScopes ? ` scopes=[${s.approvalScopes.join(",")}]` : ""}${s.delegation ? ` delegate=[${s.delegation.allowedKinds.join(",")}] maxTtl=${s.delegation.maxTtlMs}ms` : ""}`,
   );
 
   const human = [
@@ -180,8 +200,26 @@ export async function runInspectCommand(
     ...Object.entries(state.refs)
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([r, d]) => `    ${r}: ${d}`),
-    `  policy (promotion quorum k=${policy.promotionQuorum.k}${policy.promotionQuorum.distinctFromAuthor ? ", distinctFromAuthor" : ""}${policy.emergencyRevocation ? `, emergencyRevocation k=${policy.emergencyRevocation.k} [${policy.emergencyRevocation.roles.join(",")}]` : ""}):`,
+    `  policy (promotion quorum k=${policy.promotionQuorum.k}${policy.promotionQuorum.distinctFromAuthor ? ", distinctFromAuthor" : ""}${policy.emergencyRevocation ? `, emergencyRevocation k=${policy.emergencyRevocation.k} [${policy.emergencyRevocation.roles.join(",")}]` : ""}${policy.approvalGateExecutorRoles ? `, executorRoles=[${policy.approvalGateExecutorRoles.join(",")}]` : ""}):`,
     ...signerLines,
+    ...(policy.approvalGates && policy.approvalGates.length > 0
+      ? [
+          `  approval_gates (${policy.approvalGates.length}):`,
+          ...policy.approvalGates.map(
+            (g) =>
+              `    ${g.scope}: k=${g.k}${g.refs ? ` refs=[${g.refs.join(",")}]` : " refs=[protected]"}${g.requireWebAuthn ? " webauthn" : ""}${g.deviceBoundOnly ? " deviceBound" : ""}${g.distinctFromAuthor ? " distinctFromAuthor" : ""}`,
+          ),
+        ]
+      : []),
+    ...(openStageGates.length > 0
+      ? [
+          `  open_stage_gates (${openStageGates.length}):`,
+          ...openStageGates.map(
+            (sg) =>
+              `    ${sg.stageDigest.slice(0, 12)} (${sg.stageId} -> ${sg.targetRef}) ready=${sg.ready} satisfied=[${sg.satisfiedGates.join(",")}] missing=[${sg.missingGates.join(",")}]`,
+          ),
+        ]
+      : []),
     ...(delegations.length > 0
       ? [
           `  delegations (${delegations.length}):`,
