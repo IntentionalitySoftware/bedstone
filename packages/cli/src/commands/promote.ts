@@ -84,7 +84,9 @@ export async function runPromoteCommand(
       parents.push(resolved.digest);
     }
   } else {
-    const currentHead = state.refs[ref] ?? state.inceptionDigest;
+    const currentHead =
+      (Object.hasOwn(state.refs, ref) ? state.refs[ref] : undefined) ??
+      state.inceptionDigest;
     parents = [currentHead];
   }
 

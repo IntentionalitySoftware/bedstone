@@ -5,11 +5,13 @@ import {
   ARTIFACT_KINDS,
   BEDSTONE_ERROR_CODES,
   ROLES,
+  isProtectedRef,
   isValidOriginForRpId,
   parseStrictCanonicalJson,
   validateFileTree,
   validatePolicy,
   validateUnsignedArtifact,
+  type Policy,
 } from "../src/index.js";
 
 const DUMMY_SHA = "a".repeat(64);
@@ -406,5 +408,43 @@ describe("Handwritten strict manifest validators & tools.json", () => {
       expect(tool.description.length).toBeGreaterThan(5);
       expect(tool.inputSchema).toBeTruthy();
     }
+  });
+
+  it("isProtectedRef preserves intrinsic main/policy protection and honors custom protectedRefs", () => {
+    const basePolicy: Policy = {
+      signers: {
+        founder: {
+          id: "founder",
+          algorithm: "ed25519",
+          public_key: DUMMY_ED_PUB,
+          roles: ["promoter"],
+        },
+      },
+      promotionQuorum: { k: 1 },
+    };
+
+    // Intrinsic refs are protected even when protectedRefs is omitted
+    expect(isProtectedRef("main", basePolicy)).toBe(true);
+    expect(isProtectedRef("policy", basePolicy)).toBe(true);
+    expect(isProtectedRef("release", basePolicy)).toBe(false);
+    expect(isProtectedRef("feature/x", basePolicy)).toBe(false);
+
+    // Intrinsic refs remain protected even if a raw Policy object omits them from protectedRefs
+    const rawEmptyProtected: Policy = { ...basePolicy, protectedRefs: [] };
+    expect(isProtectedRef("main", rawEmptyProtected)).toBe(true);
+    expect(isProtectedRef("policy", rawEmptyProtected)).toBe(true);
+    expect(isProtectedRef("release", rawEmptyProtected)).toBe(false);
+
+    // Custom protectedRefs extend protection alongside intrinsic refs
+    const customProtected: Policy = {
+      ...basePolicy,
+      protectedRefs: ["main", "policy", "release", "release/v1"],
+    };
+    expect(isProtectedRef("main", customProtected)).toBe(true);
+    expect(isProtectedRef("policy", customProtected)).toBe(true);
+    expect(isProtectedRef("release", customProtected)).toBe(true);
+    expect(isProtectedRef("release/v1", customProtected)).toBe(true);
+    expect(isProtectedRef("feature/x", customProtected)).toBe(false);
+    expect(isProtectedRef("toString", customProtected)).toBe(false);
   });
 });

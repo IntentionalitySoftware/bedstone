@@ -2,6 +2,7 @@ import { join } from "node:path";
 import {
   err,
   FORMAT_VERSION,
+  isProtectedRef,
   ok,
   ROLES,
   type Policy,
@@ -42,25 +43,10 @@ function resolvePolicyUpdateTarget(
   readonly parentPolicy: Policy;
   readonly parentPolicyDigest: string;
 } {
-  let ref: string;
-  if (explicitRef !== undefined) {
-    ref = explicitRef;
-  } else {
-    const mainHead = state.refs["main"];
-    const mainPolicyDigest =
-      mainHead !== undefined ? state.policyDigestAtArtifact[mainHead] : undefined;
-    if (
-      mainHead !== undefined &&
-      mainPolicyDigest === state.activePolicyDigest
-    ) {
-      ref = "main";
-    } else if (state.refs["policy"] !== undefined) {
-      ref = "policy";
-    } else {
-      ref = "main";
-    }
-  }
-  const parentDigest = state.refs[ref] ?? state.activePolicyDigest;
+  const ref = explicitRef ?? "policy";
+  const parentDigest = Object.hasOwn(state.refs, ref)
+    ? state.refs[ref]!
+    : state.activePolicyDigest;
   return {
     ref,
     parentDigest,
@@ -120,17 +106,37 @@ export async function runPolicyCommand(
     if (!loaded.ok) return loaded;
     const { state } = loaded.value;
     const ref = typeof values["ref"] === "string" ? values["ref"] : undefined;
-    const policy = ref ? (state.policyByRef[ref] ?? state.activePolicy) : state.activePolicy;
-    const summary = summarizePolicy(policy);
+    const protectedRef =
+      ref !== undefined ? isProtectedRef(ref, state.activePolicy) : undefined;
+    const recordedRefPolicyDigest =
+      ref !== undefined && Object.hasOwn(state.policyDigestByRef, ref)
+        ? state.policyDigestByRef[ref]
+        : undefined;
+    const governingPolicy = state.activePolicy;
+    const governingPolicyDigest = state.activePolicyDigest;
+    const lastRecordedRefPolicyDigest =
+      recordedRefPolicyDigest !== undefined &&
+      recordedRefPolicyDigest !== governingPolicyDigest
+        ? recordedRefPolicyDigest
+        : undefined;
+    const summary = summarizePolicy(governingPolicy);
 
     const data = {
       bedstoneId: state.bedstoneId,
       activePolicyDigest: state.activePolicyDigest,
-      ...(ref ? { ref } : {}),
+      governingPolicyDigest,
+      ...(ref !== undefined ? { ref, protectedRef } : {}),
+      ...(lastRecordedRefPolicyDigest !== undefined
+        ? { lastRecordedRefPolicyDigest }
+        : {}),
       policy: summary,
     };
     const human = [
-      `Policy for ${state.bedstoneId}${ref ? ` (ref=${ref})` : ""}`,
+      `Policy for ${state.bedstoneId}${ref ? ` (ref=${ref}, ${protectedRef ? "protected" : "unprotected"})` : ""}`,
+      `  governingPolicy: ${governingPolicyDigest}`,
+      ...(lastRecordedRefPolicyDigest !== undefined
+        ? [`  lastRecordedRefPolicy: ${lastRecordedRefPolicyDigest}`]
+        : []),
       `  promotionQuorum: k=${summary.promotionQuorum.k}${summary.promotionQuorum.distinctFromAuthor ? " distinctFromAuthor=true" : ""}`,
       `  deviceBoundOnly: ${summary.deviceBoundOnly}`,
       `  signers (${summary.activeSignerCount} active / ${summary.signerCount} total):`,

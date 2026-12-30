@@ -171,6 +171,7 @@ export {
 
 export {
   DEFAULT_MAX_FUTURE_SKEW_MS,
+  isProtectedRef,
   verifyArtifact,
   verifyArtifactIncremental,
   verifyRepository,

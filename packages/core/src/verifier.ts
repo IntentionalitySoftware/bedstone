@@ -43,7 +43,7 @@ const COMMITTED_PARENT_KINDS = new Set<ArtifactKind>([
   "promote",
 ]);
 
-function isProtectedRef(ref: string, policy: Policy): boolean {
+export function isProtectedRef(ref: string, policy: Policy): boolean {
   if (INTRINSIC_PROTECTED_REFS.has(ref)) {
     return true;
   }

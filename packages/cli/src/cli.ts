@@ -39,7 +39,7 @@ Commands:
   tickets    List/show tickets and append signed ticket_delta artifacts (list|show|add|update)
   notes      List/show notes and append signed note artifacts (list|show|add)
   alerts     List/show alerts and append signed alert artifacts (list|show|add --resolves)
-  stage      Stage proposed file tree changes using an agent Ed25519 key -> stage_digest
+  stage      Stage proposed file tree changes using a staging or delegated Ed25519 key -> stage_digest
   promote    Promote a verified stage_digest onto a target ref with CAS & promoter quorum
   export     Export a deterministic canonical NDJSON + blob bundle (never exports private keys)
   keygen     Generate a local Ed25519 signing keypair (mode 0600)
