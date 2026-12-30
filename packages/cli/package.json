@@ -1,10 +1,31 @@
 {
   "name": "@bedstone/cli",
-  "version": "0.0.1",
-  "description": "Offline-first Unix CLI for Bedstone cryptographic artifact repositories with --json output, local Ed25519 signing, and zero-network bundle verification.",
+  "version": "0.2.0",
+  "description": "Offline-first Unix CLI for Bedstone cryptographic artifact repositories with --json output, local Ed25519 signing, delegation certificates, scoped approvals, and zero-network bundle verification.",
   "license": "MIT",
+  "homepage": "https://bedstone.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/IntentionalitySoftware/bedstone.git",
+    "directory": "packages/cli"
+  },
+  "bugs": {
+    "url": "https://github.com/IntentionalitySoftware/bedstone/issues"
+  },
+  "keywords": [
+    "bedstone",
+    "cli",
+    "artifact-repository",
+    "cryptography",
+    "ed25519",
+    "offline-verification",
+    "dag",
+    "ndjson"
+  ],
   "type": "module",
   "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "bin": {
     "bedstone": "./dist/bin.js"
   },
@@ -22,8 +43,11 @@
   "engines": {
     "node": ">=24.0.0"
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "dependencies": {
-    "@bedstone/core": "workspace:*"
+    "@bedstone/core": "workspace:^"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json && node -e \"import('node:fs').then(fs => fs.chmodSync('dist/bin.js', 0o755))\"",

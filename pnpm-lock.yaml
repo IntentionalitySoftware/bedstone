@@ -176,10 +176,16 @@ importers:
         specifier: ^3.1.4
         version: 3.2.7(@types/node@22.20.8)(supports-color@10.2.2)
 
+  packages/cli:
+    dependencies:
+      '@bedstone/core':
+        specifier: workspace:^
+        version: link:../core
+
   packages/cloudflare:
     dependencies:
       '@bedstone/core':
-        specifier: workspace:*
+        specifier: workspace:^
         version: link:../core
     devDependencies:
       '@cloudflare/vitest-pool-workers':
@@ -191,12 +197,6 @@ importers:
       wrangler:
         specifier: 4.72.0
         version: 4.72.0(@cloudflare/workers-types@4.20260702.1)
-
-  packages/cli:
-    dependencies:
-      '@bedstone/core':
-        specifier: workspace:*
-        version: link:../core
 
   packages/core: {}
 

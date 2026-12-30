@@ -1,6 +1,16 @@
 {
   "name": "bedstone",
+  "version": "0.2.0",
   "private": true,
+  "license": "MIT",
+  "homepage": "https://bedstone.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/IntentionalitySoftware/bedstone.git"
+  },
+  "bugs": {
+    "url": "https://github.com/IntentionalitySoftware/bedstone/issues"
+  },
   "type": "module",
   "packageManager": "pnpm@12.11.2",
   "engines": {
@@ -25,7 +35,8 @@
     "fuzz:diff": "tsc -p evals/tsconfig.json && node dist/fuzz/differential-fuzzer.js",
     "bench": "tsc -p evals/tsconfig.json && node dist/bench/bench-core.js",
     "bench:workers": "tsc -p evals/tsconfig.json && node dist/bench/bench-workers.js",
-    "bench:all": "tsc -p evals/tsconfig.json && node dist/bench/bench-core.js && node dist/bench/bench-workers.js"
+    "bench:all": "tsc -p evals/tsconfig.json && node dist/bench/bench-core.js && node dist/bench/bench-workers.js",
+    "pack:smoke": "node scripts/pack-smoke.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

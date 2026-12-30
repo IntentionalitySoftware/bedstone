@@ -1,10 +1,33 @@
 {
   "name": "@bedstone/cloudflare",
-  "version": "0.0.1",
-  "description": "Cloudflare Durable Objects (SQLite + FTS5) and R2 adapter, scoped capability tokens, and Claim-Check outbox emitter for Bedstone.",
+  "version": "0.2.0",
+  "description": "Cloudflare Durable Objects (SQLite + FTS5) and R2 adapter, scoped capability tokens, atomic checkpoints, and Claim-Check outbox emitter for Bedstone.",
   "license": "MIT",
+  "homepage": "https://bedstone.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/IntentionalitySoftware/bedstone.git",
+    "directory": "packages/cloudflare"
+  },
+  "bugs": {
+    "url": "https://github.com/IntentionalitySoftware/bedstone/issues"
+  },
+  "keywords": [
+    "bedstone",
+    "cloudflare",
+    "cloudflare-workers",
+    "durable-objects",
+    "sqlite",
+    "fts5",
+    "r2",
+    "artifact-repository",
+    "capability-tokens",
+    "outbox"
+  ],
   "type": "module",
   "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -27,8 +50,11 @@
   "engines": {
     "node": ">=24.0.0"
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "dependencies": {
-    "@bedstone/core": "workspace:*"
+    "@bedstone/core": "workspace:^"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "0.12.21",
