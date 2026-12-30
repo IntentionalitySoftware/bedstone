@@ -31,7 +31,7 @@ const delegationExample = `{
   "issued_at": 1767052800000,
   "not_before": 1767052800000,
   "not_after": 1767056400000,
-  "issuer_signature": { "key_id": "ci-issuer", "algorithm": "ed25519", "signature": "..." }
+  "issuer_signature": { "signer_id": "ci-issuer", "algorithm": "ed25519", "signature": "..." }
 }`;
 
 const checkpointExample = `{
@@ -47,7 +47,7 @@ const checkpointExample = `{
   "permanent_non_branch_digest": "<log-ordered-sha256>",
   "permanent_non_branch_count": 47,
   "signatures": [
-    { "key_id": "witness-1", "algorithm": "ed25519", "signature": "..." }
+    { "signer_id": "witness-1", "algorithm": "ed25519", "signature": "..." }
   ]
 }`;
 ---
@@ -335,7 +335,7 @@ const checkpointExample = `{
         <code>checkpointDigest</code>, <code>activePolicyDigest</code>, <code>refs</code>,
         <code>permanentNonBranchCount</code>, <code>permanentNonBranchDigest</code>). During offline
         verification, <code>verifyStateExtendsPin</code> cryptographically proves policy ancestry,
-        ref ancestry, and O(1) prefix extension of the ordered permanent log—rejecting rollback,
+        ref ancestry, and ordered prefix extension of the permanent non-branch log—rejecting rollback,
         ref deletion, truncation, reordering, or same-version equivocation.
       </li>
     </ul>

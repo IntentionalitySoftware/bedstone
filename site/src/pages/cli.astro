@@ -34,7 +34,7 @@ bedstone policy gates --add security --k 1 --roles approver --refs main \
   --require-webauthn --distinct-from-author
 
 # Configure promotion quorum and emergency revocation rules
-bedstone policy quorum --promotion-k 2 --emergency-revocation-k 1 --emergency-revocation-roles steward
+bedstone policy quorum --k 2 --emergency-revocation-k 1 --emergency-revocation-roles steward
 
 # Configure monotonic checkpoint signers
 bedstone policy checkpoint --signers witness-1 --k 1
@@ -70,7 +70,7 @@ bedstone approve <stage_digest> --decision approved --scope security --signature
 # Promote onto main, automatically gathering valid approvals for all configured gates
 bedstone promote <stage_digest> --ref main --auto-approvals --key founder`;
 
-const collabCode = `# Fossil-style review tickets (with optional causal chaining via --prev)
+const collabCode = `# Fossil-style review tickets (tickets update chains prev_ticket_delta automatically)
 bedstone tickets add --id T-101 --title "Audit R2 spillover" --status open --key founder
 bedstone tickets update --id T-101 --status resolved --comment "Verified" --key founder
 bedstone tickets list --status open --json
@@ -93,8 +93,11 @@ bedstone files --ref main --prefix config/ --inline --json
 # Export a deterministic canonical NDJSON bundle (private keys are never exported)
 bedstone export --out release-bundle.ndjson
 
-# Strictly offline, zero-network verification with local TUF checkpoint pinning
-bedstone verify release-bundle.ndjson \
+# Strictly offline, zero-network verification (works on any local or exported bundle)
+bedstone verify release-bundle.ndjson --expected-id bedstone:<64-hex> --json
+
+# For repositories with signed checkpoints (host-signed or external witness), pin locally
+bedstone verify checkpointed-bundle.ndjson \
   --expected-id bedstone:<64-hex> \
   --pin-file ~/.bedstone/pins/my-repo.json \
   --require-checkpoint --json`;
@@ -157,8 +160,10 @@ bedstone verify release-bundle.ndjson \
   <section class="guide-section" id="init-keygen">
     <h2><code>init</code> &amp; <code>keygen</code></h2>
     <p>
-      Initialize a local repository (or bootstrap a remote Worker with <code>--remote</code>) and
-      create local Ed25519 signing keys.
+      Initialize a local repository and create local Ed25519 signing keys. <code>bedstone init</code>
+      is strictly local (it rejects <code>--remote</code>); to bootstrap a remote Worker, initialize
+      locally and submit the signed <code>inception</code> artifact to <code>POST /inception</code>
+      (see the <a href="/deploy/#live-walkthrough">Deploy guide</a>).
     </p>
     <CodeBlock label="Initialize repository and generate keys" code={initKeygenCode} />
   </section>

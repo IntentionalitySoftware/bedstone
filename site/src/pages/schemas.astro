@@ -79,7 +79,7 @@ const stagePromoteJson = `// StageManifest (ephemeral proposal; does not advance
   "summary": "Raise worker concurrency cap",
   "ttl_ms": 86400000,
   "target_ref": "main",
-  "signatures": [{ "key_id": "...", "algorithm": "delegated-ed25519", "cert": { ... }, "signature": "..." }]
+  "signatures": [{ "signer_id": "...", "algorithm": "delegated-ed25519", "delegation": { ... }, "signature": "..." }]
 }
 
 // PromoteManifest (advances ref head via parent CAS)
@@ -95,7 +95,7 @@ const stagePromoteJson = `// StageManifest (ephemeral proposal; does not advance
   "tree_digest": "<64-hex>",
   "approval_digests": ["<approval-manifest-sha256>"],
   "message": "Promote verified config change",
-  "signatures": [{ "key_id": "founder", "algorithm": "webauthn-es256", "authenticator_data": "...", "client_data_json": "...", "signature": "..." }]
+  "signatures": [{ "signer_id": "founder", "algorithm": "webauthn-es256", "authenticator_data": "...", "client_data_json": "...", "signature": "..." }]
 }`;
 
 const pinJson = `// PinnedCheckpoint (stored locally by offline consumers, e.g. --pin-file)

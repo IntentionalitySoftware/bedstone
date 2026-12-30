@@ -7,7 +7,8 @@ const toc = [
   { id: "wrangler-config", label: "wrangler.toml & Worker entry" },
   { id: "bindings-secrets", label: "Secrets & environment bindings" },
   { id: "deploy-steps", label: "Provision & deploy" },
-  { id: "live-walkthrough", label: "Live verification walkthrough" },
+  { id: "live-walkthrough", label: "Remote bootstrap & verify" },
+  { id: "checkpoint-walkthrough", label: "Checkpoints & --pin-file" },
 ];
 
 const workerEntry = `// src/index.ts
@@ -61,22 +62,62 @@ const liveWalkthrough = `# 1. Verify Worker health
 curl -sS https://bedstone-host.<subdomain>.workers.dev/health
 # => {"ok":true,"service":"bedstone"}
 
-# 2. Mint a short-lived bst1 capability token (e.g. via @bedstone/cloudflare/tokens)
-export BEDSTONE_TOKEN="bst1.<header>.<payload>.<signature>"
+# 2. Generate a signed inception artifact and local founding key offline
+#    (bedstone init is local-only and prints bedstone:<sha256>)
+bedstone init --dir ./bootstrap --rp-id your-app.example \
+  --allowed-origin https://your-app.example --key-id founder
+export BEDSTONE_ID="$(bedstone inspect --dir ./bootstrap --json | node -e 'const d = JSON.parse(require("node:fs").readFileSync(0, "utf8")); process.stdout.write(d.bedstoneId);')"
+
+# 3. Mint a short-lived bst1 capability token bound to $BEDSTONE_ID
+#    via issueCapabilityTokenHs256 / issueCapabilityTokenEd25519 from @bedstone/cloudflare/tokens
+export BEDSTONE_TOKEN="bst1.<alg>.<payload>.<signature>"
 export REPO_URL="https://bedstone-host.<subdomain>.workers.dev/repos/demo"
 
-# 3. Initialize the remote repository with your local Ed25519 founding key
-bedstone init --remote "$REPO_URL" --rp-id bedstone.dev \
-  --allowed-origin https://your-app.example --key-id founder
+# 4. Submit the signed inception artifact to initialize the remote BedstoneDO
+node -e 'const fs = require("node:fs"); process.stdout.write(JSON.stringify({ rawJson: fs.readFileSync("./bootstrap/.bedstone/artifacts.ndjson", "utf8").trim() }));' \
+  | curl -fsS -X POST \
+      -H "Authorization: Bearer $BEDSTONE_TOKEN" \
+      -H "Content-Type: application/json" \
+      --data-binary @- \
+      "$REPO_URL/inception"
 
-# 4. Stage and promote a file tree onto main
-bedstone stage --remote "$REPO_URL" --from ./workspace --key founder --summary "Initial files"
-bedstone promote <stage_digest> --remote "$REPO_URL" --ref main --key founder
+# 5. Stage and promote a file tree onto main (missing blobs upload via bounded PUT /blobs)
+bedstone stage --remote "$REPO_URL" --from ./workspace \
+  --key ./bootstrap/.bedstone/keys/founder.json --summary "Initial files"
+bedstone promote <stage_digest> --remote "$REPO_URL" --ref main \
+  --key ./bootstrap/.bedstone/keys/founder.json
 
-# 5. Inspect conditional refs & checkpoint, then export and verify offline
+# 6. Inspect refs, export the bundle, and verify completely offline
 curl -i -H "Authorization: Bearer $BEDSTONE_TOKEN" "$REPO_URL/refs"
-curl -sS -H "Authorization: Bearer $BEDSTONE_TOKEN" "$REPO_URL/bundle" -o demo.ndjson
-bedstone verify demo.ndjson --pin-file ./demo-pin.json --json`;
+bedstone export --remote "$REPO_URL" --expected-id "$BEDSTONE_ID" --out demo.ndjson
+bedstone verify demo.ndjson --expected-id "$BEDSTONE_ID" --json`;
+
+const checkpointWalkthrough = `# 1. Generate a dedicated Ed25519 host checkpoint keypair locally
+bedstone keygen --key-id host-checkpoint --out ./host-checkpoint.json
+
+# 2. Configure the Worker with the signer ID and PKCS#8 private key, then deploy:
+#    - In wrangler.toml [vars]: BEDSTONE_CHECKPOINT_SIGNER_ID = "host-checkpoint"
+#    - Upload private_key_pkcs8 from ./host-checkpoint.json as BEDSTONE_CHECKPOINT_ED25519_PRIVATE_KEY
+node -e 'const k = JSON.parse(require("node:fs").readFileSync("./host-checkpoint.json", "utf8")); process.stdout.write(k.private_key_pkcs8);' \
+  | npx wrangler secret put BEDSTONE_CHECKPOINT_ED25519_PRIVATE_KEY
+npx wrangler deploy
+
+# 3. Admit the checkpoint public key and enable checkpointPolicy (k = 1) on the remote repo
+bedstone policy admit --remote "$REPO_URL" \
+  --key-id host-checkpoint --key-file ./host-checkpoint.json \
+  --roles observer --key ./bootstrap/.bedstone/keys/founder.json
+bedstone policy checkpoint --remote "$REPO_URL" \
+  --signers host-checkpoint --k 1 \
+  --key ./bootstrap/.bedstone/keys/founder.json
+
+# 4. Inspect GET /checkpoint, export (retaining the verified signed checkpoint),
+#    and verify offline with local TUF rollback/equivocation pinning
+curl -sS -H "Authorization: Bearer $BEDSTONE_TOKEN" "$REPO_URL/checkpoint"
+bedstone export --remote "$REPO_URL" --expected-id "$BEDSTONE_ID" --out demo-checkpointed.ndjson
+bedstone verify demo-checkpointed.ndjson \
+  --expected-id "$BEDSTONE_ID" \
+  --require-checkpoint \
+  --pin-file ./demo-pin.json --json`;
 ---
 
 <GuideLayout
@@ -177,12 +218,26 @@ bedstone verify demo.ndjson --pin-file ./demo-pin.json --json`;
   </section>
 
   <section class="guide-section" id="live-walkthrough">
-    <h2>Live verification walkthrough</h2>
+    <h2>Remote bootstrap &amp; offline verification</h2>
     <p>
-      Once deployed, initialize a repository over HTTPS, stage and promote a change, and verify the
-      exported NDJSON bundle locally without trusting the host.
+      <code>bedstone init</code> always creates the founding key and signed <code>inception</code>
+      artifact locally (never over <code>--remote</code>). Submit that canonical inception line to
+      <code>POST /inception</code>, then run remote <code>stage</code>, <code>promote</code>,
+      <code>export</code>, and strictly offline <code>verify</code>.
     </p>
-    <CodeBlock label="End-to-end live verification" code={liveWalkthrough} />
+    <CodeBlock label="End-to-end remote bootstrap (without checkpoint pinning)" code={liveWalkthrough} />
+  </section>
+
+  <section class="guide-section" id="checkpoint-walkthrough">
+    <h2>Configured host checkpoints &amp; <code>--pin-file</code></h2>
+    <p>
+      <code>bedstone verify --pin-file</code> and <code>--require-checkpoint</code> require a
+      signed checkpoint in the bundle. To enable automatic 1-of-1 host checkpoints, provision
+      <code>BEDSTONE_CHECKPOINT_SIGNER_ID</code> and
+      <code>BEDSTONE_CHECKPOINT_ED25519_PRIVATE_KEY</code> on the Worker, admit the matching
+      public key, and enable <code>policy.checkpointPolicy</code>:
+    </p>
+    <CodeBlock label="Configure host checkpoint signing & verify with --pin-file" code={checkpointWalkthrough} />
   </section>
 
   <div class="guide-next">

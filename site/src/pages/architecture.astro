@@ -5,25 +5,26 @@ import CodeBlock from "../components/CodeBlock.astro";
 const toc = [
   { id: "core-design", label: "@bedstone/core runtime" },
   { id: "bedstone-do", label: "BedstoneDO SQLite + R2" },
-  { id: "incremental-tx", label: "O(1) verification & tx seam" },
+  { id: "incremental-tx", label: "Incremental verification & tx seam" },
   { id: "capability-tokens", label: "bst1 capability tokens" },
   { id: "outbox", label: "Claim-Check outbox" },
   { id: "http-api", label: "HTTP API reference" },
   { id: "partial-hydration", label: "Partial hydration & streaming" },
 ];
 
-const tokenSnippet = `import { issueCapabilityToken, verifyCapabilityToken } from "@bedstone/cloudflare/tokens";
+const tokenSnippet = `import { issueCapabilityTokenHs256, verifyCapabilityToken } from "@bedstone/cloudflare/tokens";
 
-const issued = await issueCapabilityToken(
+const issued = await issueCapabilityTokenHs256(
   {
     bedstoneId: "bedstone:<64-hex>",
     scopes: ["read", "stage"],
     keyId: "builder",
     ttlMs: 15_000, // No 60s minimum floor
   },
-  { algorithm: "hs256", hmacSecret: env.BEDSTONE_TOKEN_HMAC_SECRET },
+  env.BEDSTONE_TOKEN_HMAC_SECRET,
 );
-// Returns compact bst1.<header>.<payload>.<sig> bearer token`;
+// Returns compact bst1.hs256.<payload>.<sig> bearer token
+// (or use issueCapabilityTokenEd25519 for asymmetric Ed25519 tokens)`;
 
 const partialHydration = `# 1. Tiny metadata bootstrap (567 B typical) with ETag/304
 curl -H "Authorization: Bearer $TOKEN" \
@@ -45,7 +46,7 @@ curl -H "Authorization: Bearer $TOKEN" \
 <GuideLayout
   title="Storage & HTTP API — Bedstone"
   heading="Storage & HTTP API"
-  description="Architecture of @bedstone/core (0 runtime dependencies across Node 24, Bun, and workerd) and @bedstone/cloudflare (BedstoneDO SQLite + FTS5 + R2, O(1) incremental verification, bst1 tokens, Claim-Check outbox, and partial-hydration HTTP API)."
+  description="Architecture of @bedstone/core (0 runtime dependencies across Node 24, Bun, and workerd) and @bedstone/cloudflare (BedstoneDO SQLite + FTS5 + R2, incremental V0–V6 verification, bst1 tokens, Claim-Check outbox, and partial-hydration HTTP API)."
   currentPath="/architecture/"
   toc={toc}
 >
@@ -103,7 +104,7 @@ curl -H "Authorization: Bearer $TOKEN" \
   </section>
 
   <section class="guide-section" id="incremental-tx">
-    <h2>O(1) incremental verification &amp; strict async/sync seam</h2>
+    <h2>Incremental verification, write complexity &amp; async/sync seam</h2>
     <p>
       Cloudflare Durable Object SQLite transactions (<code>ctx.storage.transactionSync</code>) are
       synchronous, while WebCrypto and R2 I/O are asynchronous. <code>BedstoneDO</code> enforces a
@@ -123,6 +124,21 @@ curl -H "Authorization: Bearer $TOKEN" \
         signing is configured), and insert the Claim-Check outbox row in the exact same transaction.
       </li>
     </ol>
+    <div class="guide-callout">
+      <strong>Write complexity scope (verified in <code>workerd</code> at 0 / 1,000 / 10,000 prior permanent non-branch artifacts)</strong>
+      <p>
+        Incremental V0–V6 DAG verification and <code>stage</code> writes are <strong>O(1)</strong>
+        in history length (30 SQLite rows read, 2–3 ms <code>workerd</code> p50 across 0–10,000
+        prior permanent non-branch artifacts whether checkpoint signing is OFF or ON). Non-checkpointed
+        <code>promote</code> stays 3–5 ms p50 across 0–10,000 prior artifacts (with a secondary
+        FTS5 delete scan over indexed rows). When <strong>host 1-of-1 checkpoint signing is
+        active</strong>, permanent writes (<code>promote</code>, <code>policy</code>,
+        <code>commit</code>, <code>note</code>, <code>approval</code>, <code>alert</code>,
+        <code>ticket_delta</code>) are <strong>O(N)</strong> in prior permanent non-branch
+        artifacts because v1 checkpoints hash the ordered JCS array of all N permanent non-branch
+        digests (4.0 ms @ 0, 6.0 ms @ 1k, 33.0 ms @ 10k <code>workerd</code> p50).
+      </p>
+    </div>
     <p>
       Alarm-driven <code>gcStages()</code> removes only expired, superseded, or canonically rejected
       unpromoted stages and their unreferenced inline/R2 blobs, recording tombstones in

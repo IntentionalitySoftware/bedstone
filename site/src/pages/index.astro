@@ -22,7 +22,7 @@ const minimalManifest = `{
     "policyQuorum": { "k": 1, "roles": ["promoter"] }
   },
   "signatures": [
-    { "key_id": "founder", "algorithm": "ed25519", "signature": "<base64url-64B>" }
+    { "signer_id": "founder", "algorithm": "ed25519", "signature": "<base64url-64B>" }
   ]
 }`;
 
@@ -40,7 +40,7 @@ bedstone promote <stage_digest> --ref main --key founder
 
 # 5. Export a deterministic NDJSON bundle and verify it completely offline
 bedstone export --out repo.ndjson
-bedstone verify repo.ndjson --pin-file .bedstone-pin.json`;
+bedstone verify repo.ndjson`;
 ---
 
 <BaseLayout
@@ -131,7 +131,9 @@ bedstone verify repo.ndjson --pin-file .bedstone-pin.json`;
             <p>
               Pass <code>--remote &lt;url&gt; --token &lt;bearer&gt;</code> on read or write commands
               to work against a live <code>BedstoneDO</code> Worker while keeping local cryptographic
-              pre-checks and strictly offline bundle verification.
+              pre-checks and strictly offline bundle verification. For repositories with configured
+              signed checkpoints, add <code>--require-checkpoint --pin-file &lt;path&gt;</code> on
+              <code>bedstone verify</code> (see <a href="/deploy/#checkpoint-walkthrough">configured checkpoints</a>).
             </p>
           </section>
 
@@ -215,9 +217,9 @@ bedstone verify repo.ndjson --pin-file .bedstone-pin.json`;
                   <span class="guide-card-cue" aria-hidden="true">→</span>
                 </div>
                 <p>
-                  <code>BedstoneDO</code> (SQLite + FTS5 + R2 spillover), O(1) incremental writes,
-                  partial-hydration HTTP API with ETag/304, <code>bst1</code> capability tokens, and
-                  Claim-Check event outbox.
+                  <code>BedstoneDO</code> (SQLite + FTS5 + R2 spillover), O(1) incremental V0–V6
+                  verification, partial-hydration HTTP API with ETag/304, <code>bst1</code> capability
+                  tokens, and Claim-Check event outbox.
                 </p>
                 <span>Storage &amp; HTTP API →</span>
               </a>
@@ -246,11 +248,13 @@ bedstone verify repo.ndjson --pin-file .bedstone-pin.json`;
             </p>
             <div class="metric-grid">
               <div class="metric-card">
-                <span class="metric-value">5.37 ms</span>
-                <span class="metric-label">O(1) promote p50 @ 1,000 artifacts</span>
+                <span class="metric-value">2–5 ms</span>
+                <span class="metric-label">O(1) incremental writes (no host checkpoint)</span>
                 <span class="metric-note">
-                  Incremental V0–V6 verification on <code>workerd</code> (stage p50 5.84 ms),
-                  eliminating full-log replay on writes.
+                  Fixed-tree <code>workerd</code> p50 across 0–10,000 prior permanent non-branch
+                  artifacts: <code>stage</code> stays O(1) (2–3 ms, 30 rows) ON or OFF; permanent
+                  writes with host checkpoint signing ON recompute the ordered log digest in O(N)
+                  (4 ms @ 0, 6 ms @ 1k, 33 ms @ 10k).
                 </span>
               </div>
               <div class="metric-card">
@@ -270,10 +274,10 @@ bedstone verify repo.ndjson --pin-file .bedstone-pin.json`;
                 </span>
               </div>
               <div class="metric-card">
-                <span class="metric-value">182 tests</span>
+                <span class="metric-value">188 tests</span>
                 <span class="metric-label">Cross-runtime parity suite</span>
                 <span class="metric-note">
-                  121 Node 24 Vitest + 54 <code>workerd</code> DO tests + 7 Bun tests with
+                  127 Node 24 Vitest + 54 <code>workerd</code> DO tests + 7 Bun tests with
                   byte-for-byte Node/Bun core &amp; CLI parity.
                 </span>
               </div>

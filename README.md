@@ -29,6 +29,33 @@ Bedstone enforces a strict separation between two kinds of policy:
 - **Per-repo scoped approval gates** — `policy.approvalGates` enforce per-scope, per-ref cryptographic approval quorums (with latest-decision-wins rejection semantics, optional WebAuthn `UV=1` / `BE=0`, and `distinctFromAuthor`) before fast-forward approval-backed promotion.
 - **GC-safe TUF-style checkpoints & optional per-ticket chaining** — `policy.checkpointPolicy` authorizes monotonic signed checkpoints over committed `refs` and permanent non-branch artifacts (`ticket_delta`, `note`, `alert`, `approval`), deliberately excluding GC-able unpromoted stages so `gcStages()` never breaks offline checkpoint verification. Consumers pin checkpoints locally (`bedstone verify --pin-file <path> --require-checkpoint`) to detect rollback, equivocation, and omission, and `ticket_delta` artifacts optionally chain via `prev_ticket_delta`.
 
+## Quickstart (Offline)
+
+```bash
+# 1. Initialize a signed repository with a local Ed25519 founding key
+bedstone init --rp-id bedstone.dev --allowed-origin https://bedstone.dev
+
+# 2. Admit a staging key (authority updates default to --ref policy)
+bedstone policy admit --key-id builder --roles stage --generate
+
+# 3. Stage file changes without advancing main, then promote onto main
+bedstone stage --from ./workspace --key builder --summary "Add release config"
+bedstone promote <stage_digest> --ref main --key founder
+
+# 4. Export a deterministic NDJSON bundle and verify it completely offline
+bedstone export --out repo.ndjson
+bedstone verify repo.ndjson
+```
+
+To bootstrap a remote `BedstoneDO` Worker, run `bedstone init` locally (it intentionally rejects `--remote`), submit the signed inception artifact to `POST /inception`, and pass `--remote <url>` on subsequent commands. Add `--require-checkpoint --pin-file <path>` on `bedstone verify` once `policy.checkpointPolicy` and a checkpoint signer are configured (see [bedstone.dev/deploy](https://bedstone.dev/deploy/)).
+
+## Write Complexity & Checkpoint Scaling
+
+Measured on a fixed 10-file tree in Cloudflare `workerd` across **0**, **1,000**, and **10,000** prior permanent non-branch artifacts (`note`, `approval`, `alert`, `ticket_delta`):
+
+- **O(1) incremental verification & `stage` writes:** `verifyArtifactIncremental()` and `stage` writes stay O(1) in history length (**30 SQLite rows read**, **2–3 ms** `workerd` p50 across 0–10,000 prior permanent non-branch artifacts, checkpoint signing OFF or ON). Non-checkpointed `promote` stays **3–5 ms** `workerd` p50 (with a secondary FTS5 delete scan over indexed rows).
+- **O(N) permanent writes when host checkpoint signing is active:** When 1-of-1 host checkpoint signing is enabled, permanent writes (`promote`, `policy`, `commit`, `note`, `approval`, `alert`, `ticket_delta`) recompute `permanent_non_branch_digest` over the ordered permanent log (**4.0 ms** @ 0, **6.0 ms** @ 1k, **33.0 ms** @ 10k `workerd` p50). Run `pnpm bench:checkpoints` to reproduce.
+
 ## Development
 
 ```bash
