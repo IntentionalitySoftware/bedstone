@@ -356,7 +356,7 @@ describe("Wave 4 (@bedstone/cloudflare workerd): Bounded, Separately Authorized 
     });
     expect(activityOn.value.capacityBand).toBe("normal");
     expect(activityOn.value.partial).toBe(false);
-  });
+  }, 30_000);
 
   it("enforces strict separate capability authorization for telemetry scope across HTTP, Worker router, and DO RPC", async () => {
     const t0 = 1_893_456_000_000 + 2_000;

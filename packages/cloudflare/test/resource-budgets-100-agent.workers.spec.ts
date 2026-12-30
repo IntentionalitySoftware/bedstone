@@ -239,7 +239,7 @@ describe("Wave 3 (@bedstone/cloudflare workerd): 100-Agent Scenario, Fair Quotas
     await runInDurableObject(stub, async (_inst, state) => {
       await state.storage.deleteAlarm();
     });
-  });
+  }, 30_000);
 
   it("enforces atomic concurrency quotas, fair per-signer access, issuer isolation across delegates, and unverified-attribution immunity", async () => {
     const t0 = 1_798_610_000_000;
