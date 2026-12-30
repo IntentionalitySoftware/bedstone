@@ -24,7 +24,7 @@ const {
 
 const canonicalPath = currentPath.endsWith("/") ? currentPath : `${currentPath}/`;
 const canonicalUrl = new URL(canonicalPath, SITE_URL).toString();
-const ogImageUrl = new URL("/og.png", SITE_URL).toString();
+const ogImageUrl = new URL("/og.png?v=2", SITE_URL).toString();
 
 const structuredData = {
   "@context": "https://schema.org",
@@ -72,9 +72,10 @@ const structuredData = {
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#ffffff" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
-    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/x-icon" href="/favicon.ico?v=2" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png?v=2" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=2" />
     <link rel="manifest" href="/site.webmanifest" />
     <link rel="canonical" href={canonicalUrl} />
     <link rel="sitemap" href="/sitemap-index.xml" />
