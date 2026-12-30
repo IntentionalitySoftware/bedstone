@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import type { BedstoneError } from "@bedstone/core";
 import { runAlertsCommand } from "./commands/alerts.js";
 import type { CommandResult, GlobalOptions } from "./commands/common.js";
+import { runDelegateCommand } from "./commands/delegate.js";
 import { runDiffCommand } from "./commands/diff.js";
 import { runExportCommand } from "./commands/export.js";
 import { runFilesCommand } from "./commands/files.js";
@@ -44,6 +45,7 @@ Commands:
   export     Export a deterministic canonical NDJSON + blob bundle (never exports private keys)
   keygen     Generate a local Ed25519 signing keypair (mode 0600)
   policy     Inspect or update signer policy (show|admit|revoke|quorum)
+  delegate   Issue 1-hop attenuated delegation certificates (issue)
 
 Global Options:
   --json             Machine-readable JSON output on every command (including errors)
@@ -270,6 +272,7 @@ export async function runCli(
           "export",
           "keygen",
           "policy",
+          "delegate",
         ],
       },
       HELP_TEXT,
@@ -328,6 +331,9 @@ export async function runCli(
         break;
       case "policy":
         res = await runPolicyCommand(split.rest, split.globals, io);
+        break;
+      case "delegate":
+        res = await runDelegateCommand(split.rest, split.globals, io);
         break;
       default:
         return emitError(jsonMode, {

@@ -11,6 +11,7 @@ import type {
   StageProjection,
   TicketProjection,
   TreeDiff,
+  VerifiedDelegationAttribution,
   VerifiedRepoState,
 } from "@bedstone/core";
 
@@ -138,6 +139,7 @@ export interface SubmitArtifactResponse {
   readonly kind: ArtifactKind;
   readonly ref?: string;
   readonly verifiedSigners: readonly string[];
+  readonly delegation?: VerifiedDelegationAttribution;
   readonly event: ClaimCheckEvent;
 }
 
@@ -239,6 +241,7 @@ export interface HistoryEntry {
   readonly summary: string;
   readonly message?: string;
   readonly signers: readonly string[];
+  readonly delegation?: VerifiedDelegationAttribution;
   readonly stageId?: string;
   readonly baseCommit?: string;
   readonly stageDigest?: string;

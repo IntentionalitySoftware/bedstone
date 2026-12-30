@@ -1,10 +1,15 @@
 import { join } from "node:path";
 import {
+  DELEGATABLE_ARTIFACT_KINDS,
   err,
   FORMAT_VERSION,
   isProtectedRef,
   ok,
   ROLES,
+  validateDelegationAuthority,
+  type DelegatableArtifactKind,
+  type DelegationAuthority,
+  type EmergencyRevocationRule,
   type Policy,
   type PolicyManifestUnsigned,
   type Role,
@@ -33,6 +38,7 @@ import {
 } from "./common.js";
 
 const ROLE_SET = new Set<string>(ROLES);
+const DELEGATABLE_KIND_SET = new Set<string>(DELEGATABLE_ARTIFACT_KINDS);
 
 function resolvePolicyUpdateTarget(
   state: import("@bedstone/core").VerifiedRepoState,
@@ -138,11 +144,16 @@ export async function runPolicyCommand(
         ? [`  lastRecordedRefPolicy: ${lastRecordedRefPolicyDigest}`]
         : []),
       `  promotionQuorum: k=${summary.promotionQuorum.k}${summary.promotionQuorum.distinctFromAuthor ? " distinctFromAuthor=true" : ""}`,
+      ...(summary.emergencyRevocation
+        ? [
+            `  emergencyRevocation: k=${summary.emergencyRevocation.k} roles=[${summary.emergencyRevocation.roles.join(", ")}]`,
+          ]
+        : []),
       `  deviceBoundOnly: ${summary.deviceBoundOnly}`,
       `  signers (${summary.activeSignerCount} active / ${summary.signerCount} total):`,
       ...summary.signers.map(
         (s) =>
-          `    ${s.id} (${s.algorithm}) [${s.roles.join(", ")}]${s.revoked ? " REVOKED" : ""}${s.notAfter !== undefined ? ` expires=${s.notAfter}` : ""}`,
+          `    ${s.id} (${s.algorithm}) [${s.roles.join(", ")}]${s.revoked ? " REVOKED" : ""}${s.notAfter !== undefined ? ` expires=${s.notAfter}` : ""}${s.delegation ? ` delegate=[${s.delegation.allowedKinds.join(",")}] maxTtl=${s.delegation.maxTtlMs}ms` : ""}`,
       ),
     ].join("\n");
     return ok({ data, human });
@@ -160,6 +171,10 @@ export async function runPolicyCommand(
       generate: { type: "boolean" },
       "not-before": { type: "string" },
       "not-after": { type: "string" },
+      "delegate-kinds": { type: "string", multiple: true },
+      "delegate-max-ttl-ms": { type: "string" },
+      "delegate-paths": { type: "string", multiple: true },
+      "delegate-refs": { type: "string", multiple: true },
       reason: { type: "string" },
       ref: { type: "string" },
       key: { type: "string", multiple: true },
@@ -190,6 +205,59 @@ export async function runPolicyCommand(
     if (!notAfterRes.ok) return notAfterRes;
     const signedAtRes = parseIntFlag(values["signed-at"], "signed-at", 0);
     if (!signedAtRes.ok) return signedAtRes;
+    const delegateMaxTtlRes = parseIntFlag(
+      values["delegate-max-ttl-ms"],
+      "delegate-max-ttl-ms",
+      1,
+    );
+    if (!delegateMaxTtlRes.ok) return delegateMaxTtlRes;
+
+    const delegateKindsRaw = parseCommaOrRepeatList(values["delegate-kinds"]);
+    const delegatePathsRaw = parseCommaOrRepeatList(values["delegate-paths"]);
+    const delegateRefsRaw = parseCommaOrRepeatList(values["delegate-refs"]);
+    const hasAnyDelegateFlag =
+      delegateKindsRaw.length > 0 ||
+      delegateMaxTtlRes.value !== undefined ||
+      delegatePathsRaw.length > 0 ||
+      delegateRefsRaw.length > 0;
+
+    let delegationAuthority: DelegationAuthority | undefined;
+    if (hasAnyDelegateFlag) {
+      if (delegateKindsRaw.length === 0 || delegateMaxTtlRes.value === undefined) {
+        return err({
+          code: "InvalidManifest",
+          message:
+            "Delegation authority requires both --delegate-kinds <list> and --delegate-max-ttl-ms <ms>",
+        });
+      }
+      const seenKinds = new Set<string>();
+      const validKinds: DelegatableArtifactKind[] = [];
+      for (const k of delegateKindsRaw) {
+        if (!DELEGATABLE_KIND_SET.has(k)) {
+          return err({
+            code: "InvalidManifest",
+            message: `Invalid --delegate-kinds entry "${k}" (allowed: ${DELEGATABLE_ARTIFACT_KINDS.join(", ")})`,
+          });
+        }
+        if (!seenKinds.has(k)) {
+          seenKinds.add(k);
+          validKinds.push(k as DelegatableArtifactKind);
+        }
+      }
+      const candidate: DelegationAuthority = {
+        allowedKinds: validKinds,
+        maxTtlMs: delegateMaxTtlRes.value,
+        ...(delegatePathsRaw.length > 0
+          ? { allowedPathPrefixes: delegatePathsRaw }
+          : {}),
+        ...(delegateRefsRaw.length > 0
+          ? { allowedTargetRefs: delegateRefsRaw }
+          : {}),
+      };
+      const delVal = validateDelegationAuthority(candidate, "delegation");
+      if (!delVal.ok) return delVal;
+      delegationAuthority = delVal.value;
+    }
 
     const repoRes = await loadRepoForWrite(globals, io);
     if (!repoRes.ok) return repoRes;
@@ -288,6 +356,7 @@ export async function runPolicyCommand(
       roles: rolesParsed.roles,
       ...(notBeforeRes.value !== undefined ? { notBefore: notBeforeRes.value } : {}),
       ...(notAfterRes.value !== undefined ? { notAfter: notAfterRes.value } : {}),
+      ...(delegationAuthority !== undefined ? { delegation: delegationAuthority } : {}),
     };
 
     const nextPolicy: Policy = {
@@ -342,6 +411,7 @@ export async function runPolicyCommand(
       admittedKeyId: targetKeyId,
       publicKey,
       roles: rolesParsed.roles,
+      ...(delegationAuthority !== undefined ? { delegation: delegationAuthority } : {}),
       ...(generatedKeyPath ? { keyPath: generatedKeyPath } : {}),
       signers: committed.value.signers,
       policy: summarizePolicy(committed.value.state.activePolicy),
@@ -452,6 +522,8 @@ export async function runPolicyCommand(
     "policy-k": { type: "string" },
     "distinct-from-author": { type: "string" },
     "device-bound-only": { type: "string" },
+    "emergency-revocation-k": { type: "string" },
+    "emergency-revocation-roles": { type: "string", multiple: true },
     reason: { type: "string" },
     ref: { type: "string" },
     key: { type: "string", multiple: true },
@@ -466,6 +538,23 @@ export async function runPolicyCommand(
   if (!kRes.ok) return kRes;
   const policyKRes = parseIntFlag(values["policy-k"], "policy-k", 1);
   if (!policyKRes.ok) return policyKRes;
+  const emergKRes = parseIntFlag(
+    values["emergency-revocation-k"],
+    "emergency-revocation-k",
+    1,
+  );
+  if (!emergKRes.ok) return emergKRes;
+  const emergRolesRaw = parseCommaOrRepeatList(
+    values["emergency-revocation-roles"],
+  );
+  let emergRoles: readonly Role[] | undefined;
+  if (emergRolesRaw.length > 0) {
+    const parsedEmergRoles = parseRoles(emergRolesRaw);
+    if (!parsedEmergRoles.ok) {
+      return err({ code: "InvalidManifest", message: parsedEmergRoles.message });
+    }
+    emergRoles = parsedEmergRoles.roles;
+  }
   const signedAtRes = parseIntFlag(values["signed-at"], "signed-at", 0);
   if (!signedAtRes.ok) return signedAtRes;
 
@@ -478,6 +567,25 @@ export async function runPolicyCommand(
       state,
       typeof values["ref"] === "string" ? values["ref"] : undefined,
     );
+
+  let emergencyRevocation: EmergencyRevocationRule | undefined =
+    parentPolicy.emergencyRevocation;
+  if (emergKRes.value !== undefined || emergRoles !== undefined) {
+    const resolvedK = emergKRes.value ?? parentPolicy.emergencyRevocation?.k;
+    const resolvedRoles =
+      emergRoles ?? parentPolicy.emergencyRevocation?.roles;
+    if (resolvedK === undefined || resolvedRoles === undefined) {
+      return err({
+        code: "InvalidManifest",
+        message:
+          "Configuring emergency revocation requires both --emergency-revocation-k <n> and --emergency-revocation-roles <list>",
+      });
+    }
+    emergencyRevocation = {
+      k: resolvedK,
+      roles: resolvedRoles,
+    };
+  }
 
   const distinctVal =
     values["distinct-from-author"] === "true"
@@ -507,6 +615,7 @@ export async function runPolicyCommand(
           },
         }
       : {}),
+    ...(emergencyRevocation !== undefined ? { emergencyRevocation } : {}),
     ...(deviceBoundVal !== undefined ? { deviceBoundOnly: deviceBoundVal } : {}),
   };
 

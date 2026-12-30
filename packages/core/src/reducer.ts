@@ -124,7 +124,7 @@ export function applyEntryToMutableProjection(
   state: MutableProjection,
   entry: VerifiedArtifactEntry,
 ): Result<void, BedstoneError> {
-  const { artifact, digest, verifiedSigners } = entry;
+  const { artifact, digest, verifiedSigners, delegation } = entry;
 
   switch (artifact.kind) {
     case "inception":
@@ -192,6 +192,7 @@ export function applyEntryToMutableProjection(
         ...(artifact.ttl_ms !== undefined ? { ttlMs: artifact.ttl_ms } : {}),
         ...(artifact.target_ref !== undefined ? { targetRef: artifact.target_ref } : {}),
         status: "open",
+        ...(delegation !== undefined ? { delegation } : {}),
       });
       return ok(undefined);
     }
@@ -271,6 +272,7 @@ export function applyEntryToMutableProjection(
           authorIds: [...verifiedSigners],
           body: artifact.comment,
           signedAt: artifact.signed_at,
+          ...(delegation !== undefined ? { delegation } : {}),
         });
       }
       setOwn(state.tickets, artifact.ticket_id, {
@@ -283,6 +285,7 @@ export function applyEntryToMutableProjection(
         deltas: [...(existing?.deltas ?? []), digest],
         createdAt: existing?.createdAt ?? artifact.signed_at,
         updatedAt: artifact.signed_at,
+        ...(delegation !== undefined ? { delegation } : {}),
       });
       return ok(undefined);
     }
@@ -307,6 +310,7 @@ export function applyEntryToMutableProjection(
         tags: [...(artifact.tags ?? [])],
         authorIds: [...verifiedSigners],
         signedAt: artifact.signed_at,
+        ...(delegation !== undefined ? { delegation } : {}),
       });
       return ok(undefined);
     }
@@ -338,6 +342,7 @@ export function applyEntryToMutableProjection(
         resolved: false,
         authorIds: [...verifiedSigners],
         signedAt: artifact.signed_at,
+        ...(delegation !== undefined ? { delegation } : {}),
       });
       if (artifact.resolves_alert !== undefined) {
         const targetAlert = getOwn(state.alerts, artifact.resolves_alert);
@@ -391,7 +396,7 @@ export function applyVerifiedEntryToProjection(
   entry: VerifiedArtifactEntry,
   resolvedParentTree?: FileTree,
 ): Result<RepoProjection, BedstoneError> {
-  const { artifact, digest, verifiedSigners } = entry;
+  const { artifact, digest, verifiedSigners, delegation } = entry;
 
   switch (artifact.kind) {
     case "inception":
@@ -483,6 +488,7 @@ export function applyVerifiedEntryToProjection(
         ...(artifact.ttl_ms !== undefined ? { ttlMs: artifact.ttl_ms } : {}),
         ...(artifact.target_ref !== undefined ? { targetRef: artifact.target_ref } : {}),
         status: "open",
+        ...(delegation !== undefined ? { delegation } : {}),
       });
       return ok({
         ...prev,
@@ -583,6 +589,7 @@ export function applyVerifiedEntryToProjection(
           authorIds: [...verifiedSigners],
           body: artifact.comment,
           signedAt: artifact.signed_at,
+          ...(delegation !== undefined ? { delegation } : {}),
         });
       }
       const tickets = { ...prev.tickets };
@@ -596,6 +603,7 @@ export function applyVerifiedEntryToProjection(
         deltas: [...(existing?.deltas ?? []), digest],
         createdAt: existing?.createdAt ?? artifact.signed_at,
         updatedAt: artifact.signed_at,
+        ...(delegation !== undefined ? { delegation } : {}),
       });
       return ok({
         ...prev,
@@ -633,6 +641,7 @@ export function applyVerifiedEntryToProjection(
             tags: [...(artifact.tags ?? [])],
             authorIds: [...verifiedSigners],
             signedAt: artifact.signed_at,
+            ...(delegation !== undefined ? { delegation } : {}),
           },
         ],
       });
@@ -668,6 +677,7 @@ export function applyVerifiedEntryToProjection(
         resolved: false,
         authorIds: [...verifiedSigners],
         signedAt: artifact.signed_at,
+        ...(delegation !== undefined ? { delegation } : {}),
       });
       if (artifact.resolves_alert !== undefined) {
         const targetAlert = getOwn(alerts, artifact.resolves_alert);

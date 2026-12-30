@@ -23,6 +23,7 @@ import {
   type TicketProjection,
   type TicketStatus,
   type VerifiedArtifactEntry,
+  type VerifiedDelegationAttribution,
   type VerifiedRepoState,
 } from "@bedstone/core";
 import { readInlineBlobSync } from "./blobs.js";
@@ -257,6 +258,7 @@ export function rebuildDerivedProjectionsSync(
   sql.exec("DELETE FROM policy_state");
   sql.exec("DELETE FROM policies");
   sql.exec("DELETE FROM artifact_policies");
+  sql.exec("DELETE FROM artifact_delegations");
   sql.exec("DELETE FROM search_fts");
 
   sql.exec(
@@ -300,6 +302,12 @@ export function rebuildDerivedProjectionsSync(
       artDigest,
       pDigest,
     );
+  }
+
+  for (const artEntry of state.artifacts) {
+    if (artEntry.delegation !== undefined) {
+      recordArtifactDelegationSync(sql, artEntry.digest, artEntry.delegation);
+    }
   }
 
   for (const [ref, headDigest] of Object.entries(state.refs)) {
@@ -491,6 +499,23 @@ export function applyRefTreeDiffAndFtsSync(
   }
 }
 
+function recordArtifactDelegationSync(
+  sql: SqlStorage,
+  artifactDigest: string,
+  delegation: VerifiedDelegationAttribution,
+): void {
+  sql.exec(
+    `INSERT OR REPLACE INTO artifact_delegations (
+      artifact_digest, issuer_id, delegate_id, cert_digest, claims_json
+    ) VALUES (?, ?, ?, ?, ?)`,
+    artifactDigest,
+    delegation.issuerId,
+    delegation.delegateId,
+    delegation.certDigest,
+    delegation.claims !== undefined ? JSON.stringify(delegation.claims) : null,
+  );
+}
+
 function recordArtifactPolicySync(
   sql: SqlStorage,
   artifactDigest: string,
@@ -589,7 +614,11 @@ export function applyVerifiedArtifactSync(
   blobs: ReadonlyMap<string, Uint8Array>,
 ): void {
   const { entry, artifactPolicy, artifactPolicyDigest, treeUpdate } = input;
-  const { artifact, digest, verifiedSigners } = entry;
+  const { artifact, digest, verifiedSigners, delegation } = entry;
+
+  if (delegation !== undefined && artifact.kind !== "inception") {
+    recordArtifactDelegationSync(sql, digest, delegation);
+  }
 
   switch (artifact.kind) {
     case "inception": {
@@ -797,6 +826,7 @@ export function applyVerifiedArtifactSync(
           authorIds: [...verifiedSigners],
           body: artifact.comment,
           signedAt: artifact.signed_at,
+          ...(delegation !== undefined ? { delegation } : {}),
         });
       }
       const deltas: string[] = existingRow
@@ -1108,6 +1138,32 @@ export function readDerivedProjectionSync(
   }
   projection["refs"] = refs;
 
+  const delegationsByDigest = new Map<string, VerifiedDelegationAttribution>();
+  try {
+    for (const d of sql
+      .exec<{
+        artifact_digest: string;
+        issuer_id: string;
+        delegate_id: string;
+        cert_digest: string;
+        claims_json: string | null;
+      }>("SELECT artifact_digest, issuer_id, delegate_id, cert_digest, claims_json FROM artifact_delegations")
+      .toArray()) {
+      const claims =
+        d.claims_json !== null
+          ? (JSON.parse(d.claims_json) as Readonly<Record<string, string>>)
+          : undefined;
+      delegationsByDigest.set(d.artifact_digest, {
+        issuerId: d.issuer_id,
+        delegateId: d.delegate_id,
+        certDigest: d.cert_digest,
+        ...(claims !== undefined ? { claims } : {}),
+      });
+    }
+  } catch {
+    corruptFields.push("artifact_delegations");
+  }
+
   const stages: Record<string, StageProjection> = {};
   try {
     for (const s of sql
@@ -1127,6 +1183,7 @@ export function readDerivedProjectionSync(
         promoted_by_digest: string | null;
       }>("SELECT * FROM stages")
       .toArray()) {
+      const del = delegationsByDigest.get(s.digest);
       stages[s.digest] = {
         digest: s.digest,
         stageId: s.stage_id,
@@ -1143,6 +1200,7 @@ export function readDerivedProjectionSync(
         ...(s.promoted_by_digest !== null
           ? { promotedByDigest: s.promoted_by_digest }
           : {}),
+        ...(del !== undefined ? { delegation: del } : {}),
       };
     }
     projection["stages"] = stages;
@@ -1165,6 +1223,10 @@ export function readDerivedProjectionSync(
         updated_at: number;
       }>("SELECT * FROM tickets")
       .toArray()) {
+      const deltas = JSON.parse(t.deltas_json) as string[];
+      const lastDelta = deltas.length > 0 ? deltas[deltas.length - 1] : undefined;
+      const lastDel =
+        lastDelta !== undefined ? delegationsByDigest.get(lastDelta) : undefined;
       setOwn(tickets, t.ticket_id, {
         ticketId: t.ticket_id,
         title: t.title,
@@ -1172,9 +1234,10 @@ export function readDerivedProjectionSync(
         fields: JSON.parse(t.fields_json) as Record<string, TicketFieldValue>,
         linkedDigests: JSON.parse(t.linked_digests_json) as string[],
         comments: JSON.parse(t.comments_json) as TicketComment[],
-        deltas: JSON.parse(t.deltas_json) as string[],
+        deltas,
         createdAt: t.created_at,
         updatedAt: t.updated_at,
+        ...(lastDel !== undefined ? { delegation: lastDel } : {}),
       });
     }
     projection["tickets"] = tickets;
@@ -1196,6 +1259,7 @@ export function readDerivedProjectionSync(
         created_at: number;
       }>("SELECT * FROM notes ORDER BY rowid ASC")
       .toArray()) {
+      const del = delegationsByDigest.get(n.digest);
       notes.push({
         digest: n.digest,
         policyRef: n.policy_ref,
@@ -1205,6 +1269,7 @@ export function readDerivedProjectionSync(
         tags: JSON.parse(n.tags_json) as string[],
         authorIds: JSON.parse(n.author_ids_json) as string[],
         signedAt: n.created_at,
+        ...(del !== undefined ? { delegation: del } : {}),
       });
     }
     projection["notes"] = notes;
@@ -1230,6 +1295,7 @@ export function readDerivedProjectionSync(
         created_at: number;
       }>("SELECT * FROM alerts")
       .toArray()) {
+      const del = delegationsByDigest.get(a.digest);
       alerts[a.digest] = {
         digest: a.digest,
         policyRef: a.policy_ref,
@@ -1245,6 +1311,7 @@ export function readDerivedProjectionSync(
           : {}),
         authorIds: JSON.parse(a.author_ids_json) as string[],
         signedAt: a.created_at,
+        ...(del !== undefined ? { delegation: del } : {}),
       };
     }
     projection["alerts"] = alerts;
@@ -1332,6 +1399,46 @@ export function detectProjectionDivergenceSync(
     } as Partial<RepoProjection>);
     if (!check.ok) {
       divergent.add(field);
+    }
+  }
+
+  // Also detect artifact_delegations divergence
+  if (!divergent.has("artifact_delegations")) {
+    const expectedDelegations: Record<string, VerifiedDelegationAttribution> = {};
+    for (const artEntry of verified.artifacts) {
+      if (artEntry.delegation !== undefined) {
+        setOwn(expectedDelegations, artEntry.digest, artEntry.delegation);
+      }
+    }
+    const actualDelegations: Record<string, VerifiedDelegationAttribution> = {};
+    try {
+      for (const row of sql
+        .exec<{
+          artifact_digest: string;
+          issuer_id: string;
+          delegate_id: string;
+          cert_digest: string;
+          claims_json: string | null;
+        }>("SELECT artifact_digest, issuer_id, delegate_id, cert_digest, claims_json FROM artifact_delegations")
+        .toArray()) {
+        const claims =
+          row.claims_json !== null
+            ? (JSON.parse(row.claims_json) as Readonly<Record<string, string>>)
+            : undefined;
+        setOwn(actualDelegations, row.artifact_digest, {
+          issuerId: row.issuer_id,
+          delegateId: row.delegate_id,
+          certDigest: row.cert_digest,
+          ...(claims !== undefined ? { claims } : {}),
+        });
+      }
+      const expDelJcs = canonicalizeJcs(expectedDelegations);
+      const actDelJcs = canonicalizeJcs(actualDelegations);
+      if (!expDelJcs.ok || !actDelJcs.ok || expDelJcs.value !== actDelJcs.value) {
+        divergent.add("artifact_delegations");
+      }
+    } catch {
+      divergent.add("artifact_delegations");
     }
   }
 

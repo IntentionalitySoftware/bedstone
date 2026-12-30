@@ -41,6 +41,7 @@ export async function runStageCommand(
     "ttl-ms": { type: "string" },
     "policy-ref": { type: "string" },
     key: { type: "string", multiple: true },
+    cert: { type: "string" },
     "signature-file": { type: "string", multiple: true },
     "signed-at": { type: "string" },
   });
@@ -140,6 +141,7 @@ export async function runStageCommand(
     unsigned,
     keySpecs: parseCommaOrRepeatList(values["key"]),
     signatureFiles: parseStringList(values["signature-file"]),
+    ...(typeof values["cert"] === "string" ? { certPath: values["cert"] } : {}),
     repo,
     globals,
     io,
@@ -158,6 +160,9 @@ export async function runStageCommand(
     ...(ttlMsRes.value !== undefined ? { ttlMs: ttlMsRes.value } : {}),
     ...(targetRef !== undefined ? { targetRef } : {}),
     signers: committed.value.signers,
+    ...(committed.value.delegation !== undefined
+      ? { delegation: committed.value.delegation }
+      : {}),
     diff,
   };
 
@@ -168,6 +173,11 @@ export async function runStageCommand(
     `  tree_digest: ${treeDigestRes.value}`,
     `  changes:     +${diff.stats.added} ~${diff.stats.modified} -${diff.stats.removed}`,
     `  signers:     ${committed.value.signers.join(", ")}`,
+    ...(committed.value.delegation
+      ? [
+          `  delegation:  issuer=${committed.value.delegation.issuerId} delegate=${committed.value.delegation.delegateId} cert=${committed.value.delegation.certDigest.slice(0, 12)}`,
+        ]
+      : []),
   ].join("\n");
 
   return ok({ data, human });

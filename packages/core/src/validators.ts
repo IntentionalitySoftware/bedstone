@@ -4,6 +4,7 @@ import {
   ALERT_SEVERITIES,
   APPROVAL_DECISIONS,
   ARTIFACT_KINDS,
+  DELEGATABLE_ARTIFACT_KINDS,
   FORMAT_VERSION,
   KEY_ALGORITHMS,
   parseBedstoneId,
@@ -13,8 +14,14 @@ import {
   type ApprovalDecision,
   type ArtifactKind,
   type ArtifactSignature,
+  type DelegatableArtifactKind,
+  type DelegationAuthority,
+  type DelegationCertificate,
+  type DelegationCertificateUnsigned,
+  type DirectArtifactSignature,
   type EcdsaP256PublicKeyJwk,
   type Ed25519PublicKeyJwk,
+  type EmergencyRevocationRule,
   type FileEntry,
   type FileTree,
   type KeyAlgorithm,
@@ -37,6 +44,7 @@ const RP_ID_RE = /^[a-zA-Z0-9.-]{1,253}$/;
 const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 const ROLE_SET = new Set<string>(ROLES);
 const KIND_SET = new Set<string>(ARTIFACT_KINDS);
+const DELEGATABLE_KIND_SET = new Set<string>(DELEGATABLE_ARTIFACT_KINDS);
 const ALG_SET = new Set<string>(KEY_ALGORITHMS);
 const TICKET_STATUS_SET = new Set<string>(TICKET_STATUSES);
 const ALERT_SEVERITY_SET = new Set<string>(ALERT_SEVERITIES);
@@ -57,6 +65,14 @@ export const MAX_SHORT_TEXT_LENGTH = 16 * 1024;
 export const MAX_IDENTIFIER_LENGTH = 512;
 /** Maximum number of tags allowed on a note artifact. */
 export const MAX_TAGS_COUNT = 256;
+/** Maximum number of opaque claims entries allowed on a delegation certificate. */
+export const MAX_DELEGATION_CLAIMS_COUNT = 64;
+/** Maximum number of allowed path prefixes on a delegation authority or certificate. */
+export const MAX_DELEGATION_PREFIXES_COUNT = 256;
+/** Maximum number of allowed target refs on a delegation authority or certificate. */
+export const MAX_DELEGATION_REFS_COUNT = 256;
+/** Maximum character length of a normalized repo-relative path prefix. */
+export const MAX_PATH_PREFIX_LENGTH = 4096;
 
 // Ed25519 twisted Edwards curve constants over F_p (RFC 8032 §5.1)
 const ED25519_P = (1n << 255n) - 19n;
@@ -467,6 +483,158 @@ function isValidTreePath(filePath: string): boolean {
   return true;
 }
 
+/**
+ * Strips a single optional trailing slash from a validated repo-relative path prefix.
+ */
+export function normalizePathPrefix(prefix: string): string {
+  return prefix.endsWith("/") ? prefix.slice(0, -1) : prefix;
+}
+
+/**
+ * Segment-safe path prefix matcher: prefix "src" or "src/" matches "src" and "src/foo.ts"
+ * but never matches sibling prefixes such as "src2/foo.ts".
+ */
+export function matchesPathPrefix(filePath: string, prefix: string): boolean {
+  const norm = normalizePathPrefix(prefix);
+  if (norm.length === 0) {
+    return false;
+  }
+  return filePath === norm || filePath.startsWith(norm + "/");
+}
+
+/**
+ * Returns true iff child prefix is equal to or strictly narrower than parent prefix
+ * along path segment boundaries (normalizing trailing slashes).
+ */
+export function isPathPrefixWithin(child: string, parent: string): boolean {
+  const normChild = normalizePathPrefix(child);
+  const normParent = normalizePathPrefix(parent);
+  if (normChild.length === 0 || normParent.length === 0) {
+    return false;
+  }
+  return normChild === normParent || normChild.startsWith(normParent + "/");
+}
+
+function isValidNormalizedPathPrefix(prefix: string): boolean {
+  if (
+    prefix.length === 0 ||
+    prefix.length > MAX_PATH_PREFIX_LENGTH ||
+    prefix.startsWith("/") ||
+    prefix.includes("\\") ||
+    prefix.includes("\0") ||
+    prefix.includes("//")
+  ) {
+    return false;
+  }
+  for (let i = 0; i < prefix.length; i++) {
+    if (prefix.charCodeAt(i) < 0x20) {
+      return false;
+    }
+  }
+  const norm = normalizePathPrefix(prefix);
+  if (norm.length === 0) {
+    return false;
+  }
+  const segments = norm.split("/");
+  for (const seg of segments) {
+    if (
+      seg.length === 0 ||
+      seg === "." ||
+      seg === ".." ||
+      RESERVED_PROTO_KEYS.has(seg)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function requireDelegatableKindArray(
+  val: unknown,
+  path: string,
+): Result<readonly DelegatableArtifactKind[], BedstoneError> {
+  if (!Array.isArray(val) || val.length === 0) {
+    return invalid("Must be a non-empty array of delegatable artifact kinds", path);
+  }
+  const seen = new Set<string>();
+  const out: DelegatableArtifactKind[] = [];
+  for (let i = 0; i < val.length; i++) {
+    const item = val[i];
+    if (typeof item !== "string" || !DELEGATABLE_KIND_SET.has(item)) {
+      return invalid(
+        `Artifact kind "${String(item)}" is not delegatable (allowed: ${DELEGATABLE_ARTIFACT_KINDS.join(", ")})`,
+        `${path}[${i}]`,
+      );
+    }
+    if (seen.has(item)) {
+      return invalid(`Duplicate delegatable artifact kind "${item}"`, `${path}[${i}]`);
+    }
+    seen.add(item);
+    out.push(item as DelegatableArtifactKind);
+  }
+  return ok(out);
+}
+
+function requirePathPrefixArray(
+  val: unknown,
+  path: string,
+): Result<readonly string[], BedstoneError> {
+  if (!Array.isArray(val) || val.length === 0) {
+    return invalid("Must be a non-empty array of normalized repo-relative path prefixes", path);
+  }
+  if (val.length > MAX_DELEGATION_PREFIXES_COUNT) {
+    return invalid(
+      `Must contain at most ${MAX_DELEGATION_PREFIXES_COUNT} path prefixes`,
+      path,
+    );
+  }
+  const seenNorm = new Set<string>();
+  const out: string[] = [];
+  for (let i = 0; i < val.length; i++) {
+    const item = val[i];
+    if (typeof item !== "string" || !isValidNormalizedPathPrefix(item)) {
+      return invalid(
+        `Invalid normalized repo-relative path prefix "${String(item)}"`,
+        `${path}[${i}]`,
+      );
+    }
+    const norm = normalizePathPrefix(item);
+    if (seenNorm.has(norm)) {
+      return invalid(`Duplicate path prefix "${item}"`, `${path}[${i}]`);
+    }
+    seenNorm.add(norm);
+    out.push(item);
+  }
+  return ok(out);
+}
+
+function requireTargetRefArray(
+  val: unknown,
+  path: string,
+): Result<readonly string[], BedstoneError> {
+  if (!Array.isArray(val) || val.length === 0) {
+    return invalid("Must be a non-empty array of valid ref names", path);
+  }
+  if (val.length > MAX_DELEGATION_REFS_COUNT) {
+    return invalid(
+      `Must contain at most ${MAX_DELEGATION_REFS_COUNT} target refs`,
+      path,
+    );
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (let i = 0; i < val.length; i++) {
+    const rRes = requireRefName(val[i], `${path}[${i}]`);
+    if (!rRes.ok) return rRes;
+    if (seen.has(rRes.value)) {
+      return invalid(`Duplicate target ref "${rRes.value}"`, `${path}[${i}]`);
+    }
+    seen.add(rRes.value);
+    out.push(rRes.value);
+  }
+  return ok(out);
+}
+
 const FILE_ENTRY_KEYS = new Set(["sha256", "size", "mode"]);
 
 export function validateFileTree(
@@ -683,6 +851,66 @@ export function canonicalPublicKeyFingerprint(
   return ok(`webauthn-es256:${bytesToHex(raw65)}`);
 }
 
+const DELEGATION_AUTHORITY_KEYS = new Set([
+  "allowedKinds",
+  "maxTtlMs",
+  "allowedPathPrefixes",
+  "allowedTargetRefs",
+]);
+
+export function validateDelegationAuthority(
+  val: unknown,
+  path: string,
+): Result<DelegationAuthority, BedstoneError> {
+  if (!isPlainObject(val)) {
+    return invalid("Delegation authority must be a plain object", path);
+  }
+  const keyCheck = checkAllowedKeys(val, DELEGATION_AUTHORITY_KEYS, path);
+  if (!keyCheck.ok) return keyCheck;
+
+  const kindsRes = requireDelegatableKindArray(
+    val["allowedKinds"],
+    `${path}.allowedKinds`,
+  );
+  if (!kindsRes.ok) return kindsRes;
+
+  const maxTtlRes = requirePosInt(val["maxTtlMs"], `${path}.maxTtlMs`);
+  if (!maxTtlRes.ok) return maxTtlRes;
+  if (maxTtlRes.value > MAX_STAGE_TTL_MS) {
+    return invalid(
+      `maxTtlMs must be <= ${MAX_STAGE_TTL_MS} (1 year)`,
+      `${path}.maxTtlMs`,
+    );
+  }
+
+  let allowedPathPrefixes: readonly string[] | undefined;
+  if (val["allowedPathPrefixes"] !== undefined) {
+    const pRes = requirePathPrefixArray(
+      val["allowedPathPrefixes"],
+      `${path}.allowedPathPrefixes`,
+    );
+    if (!pRes.ok) return pRes;
+    allowedPathPrefixes = pRes.value;
+  }
+
+  let allowedTargetRefs: readonly string[] | undefined;
+  if (val["allowedTargetRefs"] !== undefined) {
+    const rRes = requireTargetRefArray(
+      val["allowedTargetRefs"],
+      `${path}.allowedTargetRefs`,
+    );
+    if (!rRes.ok) return rRes;
+    allowedTargetRefs = rRes.value;
+  }
+
+  return ok({
+    allowedKinds: kindsRes.value,
+    maxTtlMs: maxTtlRes.value,
+    ...(allowedPathPrefixes !== undefined ? { allowedPathPrefixes } : {}),
+    ...(allowedTargetRefs !== undefined ? { allowedTargetRefs } : {}),
+  });
+}
+
 const SIGNER_KEYS = new Set([
   "id",
   "algorithm",
@@ -693,6 +921,7 @@ const SIGNER_KEYS = new Set([
   "notAfter",
   "revoked",
   "revokedAt",
+  "delegation",
 ]);
 
 function validateSignerEntry(
@@ -767,6 +996,16 @@ function validateSignerEntry(
     revokedAt = raRes.value;
   }
 
+  let delegation: DelegationAuthority | undefined;
+  if (val["delegation"] !== undefined) {
+    const delRes = validateDelegationAuthority(
+      val["delegation"],
+      `${path}.delegation`,
+    );
+    if (!delRes.ok) return delRes;
+    delegation = delRes.value;
+  }
+
   return ok({
     id: idRes.value,
     algorithm,
@@ -777,6 +1016,7 @@ function validateSignerEntry(
     ...(notAfter !== undefined ? { notAfter } : {}),
     ...(revoked !== undefined ? { revoked } : {}),
     ...(revokedAt !== undefined ? { revokedAt } : {}),
+    ...(delegation !== undefined ? { delegation } : {}),
   });
 }
 
@@ -840,10 +1080,35 @@ function validatePathRule(
   });
 }
 
+const EMERGENCY_REVOCATION_KEYS = new Set(["k", "roles"]);
+
+function validateEmergencyRevocationRule(
+  val: unknown,
+  path: string,
+): Result<EmergencyRevocationRule, BedstoneError> {
+  if (!isPlainObject(val)) {
+    return invalid("emergencyRevocation must be a plain object", path);
+  }
+  const keyCheck = checkAllowedKeys(val, EMERGENCY_REVOCATION_KEYS, path);
+  if (!keyCheck.ok) return keyCheck;
+
+  const kRes = requirePosInt(val["k"], `${path}.k`);
+  if (!kRes.ok) return kRes;
+
+  const rolesRes = requireRoleArray(val["roles"], `${path}.roles`, false);
+  if (!rolesRes.ok) return rolesRes;
+
+  return ok({
+    k: kRes.value,
+    roles: rolesRes.value,
+  });
+}
+
 const POLICY_KEYS = new Set([
   "signers",
   "promotionQuorum",
   "policyQuorum",
+  "emergencyRevocation",
   "protectedRefs",
   "commitRolesByRef",
   "pathRules",
@@ -906,6 +1171,16 @@ export function validatePolicy(
     const pqRes = validateQuorumRule(val["policyQuorum"], `${path}.policyQuorum`);
     if (!pqRes.ok) return pqRes;
     policyQuorum = pqRes.value;
+  }
+
+  let emergencyRevocation: EmergencyRevocationRule | undefined;
+  if (val["emergencyRevocation"] !== undefined) {
+    const erRes = validateEmergencyRevocationRule(
+      val["emergencyRevocation"],
+      `${path}.emergencyRevocation`,
+    );
+    if (!erRes.ok) return erRes;
+    emergencyRevocation = erRes.value;
   }
 
   let protectedRefs: readonly string[] | undefined;
@@ -987,6 +1262,7 @@ export function validatePolicy(
     signers,
     promotionQuorum: promoQuorumRes.value,
     ...(policyQuorum !== undefined ? { policyQuorum } : {}),
+    ...(emergencyRevocation !== undefined ? { emergencyRevocation } : {}),
     ...(protectedRefs !== undefined ? { protectedRefs } : {}),
     ...(commitRolesByRef !== undefined ? { commitRolesByRef } : {}),
     ...(pathRules !== undefined ? { pathRules } : {}),
@@ -1004,11 +1280,74 @@ const WEBAUTHN_SIG_KEYS = new Set([
   "client_data_json",
   "signature",
 ]);
+const DELEGATED_ED25519_SIG_KEYS = new Set([
+  "algorithm",
+  "signer_id",
+  "delegation",
+  "signature",
+]);
+const DELEGATION_CERT_UNSIGNED_KEYS = new Set([
+  "format",
+  "type",
+  "bedstone_id",
+  "issuer_id",
+  "policy_ref",
+  "delegate_id",
+  "delegate_algorithm",
+  "delegate_public_key",
+  "allowed_kinds",
+  "allowed_path_prefixes",
+  "allowed_target_refs",
+  "issued_at",
+  "not_before",
+  "not_after",
+  "claims",
+]);
+const DELEGATION_CERT_SIGNED_KEYS = new Set([
+  ...DELEGATION_CERT_UNSIGNED_KEYS,
+  "issuer_signature",
+]);
 
-export function validateSignature(
+function validateStringRecord(
   val: unknown,
   path: string,
-): Result<ArtifactSignature, BedstoneError> {
+  maxEntries?: number,
+): Result<Readonly<Record<string, string>>, BedstoneError> {
+  if (!isPlainObject(val)) {
+    return invalid("Must be a plain object mapping strings to strings", path);
+  }
+  const entries = Object.entries(val);
+  if (maxEntries !== undefined && entries.length > maxEntries) {
+    return invalid(
+      `Record exceeds maximum of ${maxEntries} entries`,
+      path,
+    );
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of entries) {
+    if (
+      k.length === 0 ||
+      k.length > MAX_IDENTIFIER_LENGTH ||
+      RESERVED_PROTO_KEYS.has(k) ||
+      typeof v !== "string"
+    ) {
+      return invalid("Entries must have valid non-empty string keys and string values", `${path}["${k}"]`);
+    }
+    if (v.length > MAX_SHORT_TEXT_LENGTH) {
+      return invalid(
+        `String value exceeds maximum length of ${MAX_SHORT_TEXT_LENGTH} characters`,
+        `${path}["${k}"]`,
+      );
+    }
+    setOwn(out, k, v);
+  }
+  return ok(out);
+}
+
+function validateDirectSignature(
+  val: unknown,
+  path: string,
+): Result<DirectArtifactSignature, BedstoneError> {
   if (!isPlainObject(val)) {
     return invalid("Signature must be a plain object", path);
   }
@@ -1071,35 +1410,217 @@ export function validateSignature(
       signature: sigStr.value,
     });
   }
-  return invalid('Signature algorithm must be "ed25519" or "webauthn-es256"', `${path}.algorithm`);
+  return invalid(
+    'Direct signature algorithm must be "ed25519" or "webauthn-es256" (nested delegation is not permitted)',
+    `${path}.algorithm`,
+  );
 }
 
-function validateStringRecord(
+function validateDelegationCertFields(
+  val: Record<string, unknown>,
+  path: string,
+): Result<DelegationCertificateUnsigned, BedstoneError> {
+  if (val["format"] !== FORMAT_VERSION) {
+    return invalid(`Delegation certificate format must be ${FORMAT_VERSION}`, `${path}.format`);
+  }
+  if (val["type"] !== "delegation_cert") {
+    return invalid('Delegation certificate type must be "delegation_cert"', `${path}.type`);
+  }
+  const bedstoneIdRes = requireBedstoneId(val["bedstone_id"], `${path}.bedstone_id`);
+  if (!bedstoneIdRes.ok) return bedstoneIdRes;
+
+  const issuerIdRes = requireNonEmptyString(
+    val["issuer_id"],
+    `${path}.issuer_id`,
+    MAX_IDENTIFIER_LENGTH,
+  );
+  if (!issuerIdRes.ok) return issuerIdRes;
+  if (RESERVED_PROTO_KEYS.has(issuerIdRes.value)) {
+    return invalid(`Invalid issuer_id "${issuerIdRes.value}"`, `${path}.issuer_id`);
+  }
+
+  const policyRefRes = requireSha256Hex(val["policy_ref"], `${path}.policy_ref`);
+  if (!policyRefRes.ok) return policyRefRes;
+
+  const delegateIdRes = requireNonEmptyString(
+    val["delegate_id"],
+    `${path}.delegate_id`,
+    MAX_IDENTIFIER_LENGTH,
+  );
+  if (!delegateIdRes.ok) return delegateIdRes;
+  if (RESERVED_PROTO_KEYS.has(delegateIdRes.value)) {
+    return invalid(`Invalid delegate_id "${delegateIdRes.value}"`, `${path}.delegate_id`);
+  }
+
+  if (val["delegate_algorithm"] !== "ed25519") {
+    return invalid(
+      'Delegation certificate delegate_algorithm must be "ed25519"',
+      `${path}.delegate_algorithm`,
+    );
+  }
+
+  const pubKeyRes = validateSignerPublicKey(
+    "ed25519",
+    val["delegate_public_key"],
+    `${path}.delegate_public_key`,
+  );
+  if (!pubKeyRes.ok) return pubKeyRes;
+
+  const kindsRes = requireDelegatableKindArray(
+    val["allowed_kinds"],
+    `${path}.allowed_kinds`,
+  );
+  if (!kindsRes.ok) return kindsRes;
+
+  let allowedPathPrefixes: readonly string[] | undefined;
+  if (val["allowed_path_prefixes"] !== undefined) {
+    const pRes = requirePathPrefixArray(
+      val["allowed_path_prefixes"],
+      `${path}.allowed_path_prefixes`,
+    );
+    if (!pRes.ok) return pRes;
+    allowedPathPrefixes = pRes.value;
+  }
+
+  let allowedTargetRefs: readonly string[] | undefined;
+  if (val["allowed_target_refs"] !== undefined) {
+    const rRes = requireTargetRefArray(
+      val["allowed_target_refs"],
+      `${path}.allowed_target_refs`,
+    );
+    if (!rRes.ok) return rRes;
+    allowedTargetRefs = rRes.value;
+  }
+
+  const issuedAtRes = requireNonNegInt(val["issued_at"], `${path}.issued_at`);
+  if (!issuedAtRes.ok) return issuedAtRes;
+  const notBeforeRes = requireNonNegInt(val["not_before"], `${path}.not_before`);
+  if (!notBeforeRes.ok) return notBeforeRes;
+  const notAfterRes = requireNonNegInt(val["not_after"], `${path}.not_after`);
+  if (!notAfterRes.ok) return notAfterRes;
+
+  if (notBeforeRes.value > notAfterRes.value) {
+    return invalid("Delegation certificate not_before must be <= not_after", path);
+  }
+  if (issuedAtRes.value > notAfterRes.value) {
+    return invalid("Delegation certificate issued_at must be <= not_after", path);
+  }
+
+  let claims: Readonly<Record<string, string>> | undefined;
+  if (val["claims"] !== undefined) {
+    const cRes = validateStringRecord(
+      val["claims"],
+      `${path}.claims`,
+      MAX_DELEGATION_CLAIMS_COUNT,
+    );
+    if (!cRes.ok) return cRes;
+    claims = cRes.value;
+  }
+
+  return ok({
+    format: FORMAT_VERSION,
+    type: "delegation_cert",
+    bedstone_id: bedstoneIdRes.value,
+    issuer_id: issuerIdRes.value,
+    policy_ref: policyRefRes.value,
+    delegate_id: delegateIdRes.value,
+    delegate_algorithm: "ed25519",
+    delegate_public_key: pubKeyRes.value as string | Ed25519PublicKeyJwk,
+    allowed_kinds: kindsRes.value,
+    ...(allowedPathPrefixes !== undefined
+      ? { allowed_path_prefixes: allowedPathPrefixes }
+      : {}),
+    ...(allowedTargetRefs !== undefined
+      ? { allowed_target_refs: allowedTargetRefs }
+      : {}),
+    issued_at: issuedAtRes.value,
+    not_before: notBeforeRes.value,
+    not_after: notAfterRes.value,
+    ...(claims !== undefined ? { claims } : {}),
+  });
+}
+
+export function validateDelegationCertificateUnsigned(
+  val: unknown,
+  path = "$",
+): Result<DelegationCertificateUnsigned, BedstoneError> {
+  if (!isPlainObject(val)) {
+    return invalid("Delegation certificate must be a plain object", path);
+  }
+  const keyCheck = checkAllowedKeys(val, DELEGATION_CERT_UNSIGNED_KEYS, path);
+  if (!keyCheck.ok) return keyCheck;
+  return validateDelegationCertFields(val, path);
+}
+
+export function validateDelegationCertificate(
+  val: unknown,
+  path = "$",
+): Result<DelegationCertificate, BedstoneError> {
+  if (!isPlainObject(val)) {
+    return invalid("Delegation certificate must be a plain object", path);
+  }
+  const keyCheck = checkAllowedKeys(val, DELEGATION_CERT_SIGNED_KEYS, path);
+  if (!keyCheck.ok) return keyCheck;
+  const fieldsRes = validateDelegationCertFields(val, path);
+  if (!fieldsRes.ok) return fieldsRes;
+
+  const issuerSigRes = validateDirectSignature(
+    val["issuer_signature"],
+    `${path}.issuer_signature`,
+  );
+  if (!issuerSigRes.ok) return issuerSigRes;
+
+  return ok({
+    ...fieldsRes.value,
+    issuer_signature: issuerSigRes.value,
+  });
+}
+
+export function validateSignature(
   val: unknown,
   path: string,
-): Result<Readonly<Record<string, string>>, BedstoneError> {
+): Result<ArtifactSignature, BedstoneError> {
   if (!isPlainObject(val)) {
-    return invalid("Must be a plain object mapping strings to strings", path);
+    return invalid("Signature must be a plain object", path);
   }
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(val)) {
-    if (
-      k.length === 0 ||
-      k.length > MAX_IDENTIFIER_LENGTH ||
-      RESERVED_PROTO_KEYS.has(k) ||
-      typeof v !== "string"
-    ) {
-      return invalid("Entries must have valid non-empty string keys and string values", `${path}["${k}"]`);
-    }
-    if (v.length > MAX_SHORT_TEXT_LENGTH) {
-      return invalid(
-        `String value exceeds maximum length of ${MAX_SHORT_TEXT_LENGTH} characters`,
-        `${path}["${k}"]`,
-      );
-    }
-    setOwn(out, k, v);
+  const alg = val["algorithm"];
+  if (alg === "ed25519" || alg === "webauthn-es256") {
+    return validateDirectSignature(val, path);
   }
-  return ok(out);
+  if (alg === "delegated-ed25519") {
+    const keyCheck = checkAllowedKeys(val, DELEGATED_ED25519_SIG_KEYS, path);
+    if (!keyCheck.ok) return keyCheck;
+    const signerId = requireNonEmptyString(
+      val["signer_id"],
+      `${path}.signer_id`,
+      MAX_IDENTIFIER_LENGTH,
+    );
+    if (!signerId.ok) return signerId;
+    if (RESERVED_PROTO_KEYS.has(signerId.value)) {
+      return invalid(`Invalid signer_id "${signerId.value}"`, `${path}.signer_id`);
+    }
+    const certRes = validateDelegationCertificate(
+      val["delegation"],
+      `${path}.delegation`,
+    );
+    if (!certRes.ok) return certRes;
+    const sigStr = requireNonEmptyString(val["signature"], `${path}.signature`);
+    if (!sigStr.ok) return sigStr;
+    const sigBytes = base64UrlToBytes(sigStr.value);
+    if (!sigBytes.ok) {
+      return invalid("Invalid base64url signature", `${path}.signature`);
+    }
+    return ok({
+      algorithm: "delegated-ed25519",
+      signer_id: signerId.value,
+      delegation: certRes.value,
+      signature: sigStr.value,
+    });
+  }
+  return invalid(
+    'Signature algorithm must be "ed25519", "webauthn-es256", or "delegated-ed25519"',
+    `${path}.algorithm`,
+  );
 }
 
 function validateTicketFields(

@@ -5,15 +5,18 @@ import {
   err,
   ok,
   signArtifactEd25519,
+  signArtifactWithDelegation,
   verifyArtifact,
   type ArtifactSignature,
   type BedstoneError,
   type Result,
   type SignedArtifact,
   type UnsignedArtifact,
+  type VerifiedDelegationAttribution,
 } from "@bedstone/core";
 import type { CliIo } from "../io.js";
 import {
+  loadDelegationCertFile,
   loadLocalEd25519Key,
   loadSignatureFiles,
   type LoadedEd25519Key,
@@ -256,6 +259,7 @@ export async function signAndCommitArtifact(input: {
   readonly unsigned: UnsignedArtifact;
   readonly keySpecs: readonly string[];
   readonly signatureFiles?: readonly string[];
+  readonly certPath?: string;
   readonly repo: LoadedVerifiedRepo;
   readonly globals: GlobalOptions;
   readonly io: CliIo;
@@ -266,6 +270,7 @@ export async function signAndCommitArtifact(input: {
       readonly digest: string;
       readonly artifact: SignedArtifact;
       readonly signers: readonly string[];
+      readonly delegation?: VerifiedDelegationAttribution;
       readonly state: LoadedVerifiedRepo["state"];
     },
     BedstoneError
@@ -279,30 +284,88 @@ export async function signAndCommitArtifact(input: {
     return preSignedRes;
   }
 
-  const allowDefaultKey =
-    input.keySpecs.length === 0 && preSignedRes.value.length === 0;
-  const keysRes = await resolveSigningKeys(
-    input.keySpecs,
-    input.repo.storePaths,
-    input.globals.dir,
-    input.io.cwd,
-    allowDefaultKey,
-  );
-  if (!keysRes.ok) {
-    return keysRes;
-  }
-
   const signatures: ArtifactSignature[] = [...preSignedRes.value];
-  for (const key of keysRes.value) {
-    const sigRes = await signArtifactEd25519(
-      key.privateKey,
-      key.id,
+
+  if (input.certPath !== undefined) {
+    const certRes = await loadDelegationCertFile(input.certPath, input.io.cwd);
+    if (!certRes.ok) {
+      return certRes;
+    }
+    const cert = certRes.value;
+    const delegateSpecs =
+      input.keySpecs.length > 0 ? [input.keySpecs[0]!] : [cert.delegate_id];
+    const delegateKeysRes = await resolveSigningKeys(
+      delegateSpecs,
+      input.repo.storePaths,
+      input.globals.dir,
+      input.io.cwd,
+      false,
+    );
+    if (!delegateKeysRes.ok) {
+      return err({
+        code: "InvalidManifest",
+        message: `Unable to load delegate signing key for "${cert.delegate_id}" (pass --key <delegate-key-path>): ${delegateKeysRes.error.message}`,
+      });
+    }
+    const delSigRes = await signArtifactWithDelegation(
+      delegateKeysRes.value[0]!.privateKey,
+      cert,
       input.unsigned,
     );
-    if (!sigRes.ok) {
-      return sigRes;
+    if (!delSigRes.ok) {
+      return delSigRes;
     }
-    signatures.push(sigRes.value);
+    signatures.push(delSigRes.value);
+
+    // Any additional --key entries beyond the first sign directly
+    if (input.keySpecs.length > 1) {
+      const extraKeysRes = await resolveSigningKeys(
+        input.keySpecs.slice(1),
+        input.repo.storePaths,
+        input.globals.dir,
+        input.io.cwd,
+        false,
+      );
+      if (!extraKeysRes.ok) {
+        return extraKeysRes;
+      }
+      for (const key of extraKeysRes.value) {
+        const sigRes = await signArtifactEd25519(
+          key.privateKey,
+          key.id,
+          input.unsigned,
+        );
+        if (!sigRes.ok) {
+          return sigRes;
+        }
+        signatures.push(sigRes.value);
+      }
+    }
+  } else {
+    const allowDefaultKey =
+      input.keySpecs.length === 0 && preSignedRes.value.length === 0;
+    const keysRes = await resolveSigningKeys(
+      input.keySpecs,
+      input.repo.storePaths,
+      input.globals.dir,
+      input.io.cwd,
+      allowDefaultKey,
+    );
+    if (!keysRes.ok) {
+      return keysRes;
+    }
+
+    for (const key of keysRes.value) {
+      const sigRes = await signArtifactEd25519(
+        key.privateKey,
+        key.id,
+        input.unsigned,
+      );
+      if (!sigRes.ok) {
+        return sigRes;
+      }
+      signatures.push(sigRes.value);
+    }
   }
 
   if (signatures.length === 0) {
@@ -361,6 +424,9 @@ export async function signAndCommitArtifact(input: {
       digest: localVerify.value.entry.digest,
       artifact: signed,
       signers: localVerify.value.entry.verifiedSigners,
+      ...(localVerify.value.entry.delegation !== undefined
+        ? { delegation: localVerify.value.entry.delegation }
+        : {}),
       state: localVerify.value.state,
     });
   }
@@ -387,6 +453,7 @@ export async function signAndCommitArtifact(input: {
     digest: appended.value.digest,
     artifact: signed,
     signers: entry.verifiedSigners,
+    ...(entry.delegation !== undefined ? { delegation: entry.delegation } : {}),
     state: appended.value.state,
   });
 }

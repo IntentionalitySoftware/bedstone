@@ -130,6 +130,11 @@ export async function runNotesCommand(
       `Note ${note.digest}`,
       ...(note.title ? [`  title:   ${note.title}`] : []),
       `  authors: ${note.authorIds.join(", ")}`,
+      ...(note.delegation
+        ? [
+            `  delegation: issuer=${note.delegation.issuerId} delegate=${note.delegation.delegateId} cert=${note.delegation.certDigest.slice(0, 12)}`,
+          ]
+        : []),
       ...(note.tags.length > 0 ? [`  tags:    ${note.tags.join(", ")}`] : []),
       ...(note.targetDigests.length > 0
         ? [`  targets: ${note.targetDigests.join(", ")}`]
@@ -146,6 +151,7 @@ export async function runNotesCommand(
     tag: { type: "string", multiple: true },
     target: { type: "string", multiple: true },
     key: { type: "string", multiple: true },
+    cert: { type: "string" },
     "signature-file": { type: "string", multiple: true },
     parent: { type: "string" },
     "policy-ref": { type: "string" },
@@ -214,6 +220,7 @@ export async function runNotesCommand(
     unsigned,
     keySpecs: parseCommaOrRepeatList(values["key"]),
     signatureFiles: parseStringList(values["signature-file"]),
+    ...(typeof values["cert"] === "string" ? { certPath: values["cert"] } : {}),
     repo,
     globals,
     io,
@@ -227,6 +234,9 @@ export async function runNotesCommand(
     bedstoneId: state.bedstoneId,
     digest: committed.value.digest,
     signers: committed.value.signers,
+    ...(committed.value.delegation !== undefined
+      ? { delegation: committed.value.delegation }
+      : {}),
     note,
   };
   const human = `Appended note ${committed.value.digest}${title ? ` ("${title}")` : ""}`;

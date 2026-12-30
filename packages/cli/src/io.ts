@@ -1,5 +1,7 @@
 import type {
   BedstoneError,
+  DelegationAuthority,
+  EmergencyRevocationRule,
   Policy,
   RepoProjection,
   Role,
@@ -34,6 +36,7 @@ export interface PolicySignerSummary {
   readonly notBefore?: number;
   readonly notAfter?: number;
   readonly revokedAt?: number;
+  readonly delegation?: DelegationAuthority;
 }
 
 export interface PolicySummary {
@@ -42,6 +45,7 @@ export interface PolicySummary {
   readonly revokedSignerCount: number;
   readonly promotionQuorum: Policy["promotionQuorum"];
   readonly policyQuorum: Policy["policyQuorum"] | null;
+  readonly emergencyRevocation: EmergencyRevocationRule | null;
   readonly deviceBoundOnly: boolean;
   readonly signers: readonly PolicySignerSummary[];
 }
@@ -99,6 +103,7 @@ export function summarizePolicy(policy: Policy): PolicySummary {
       ...(s.notBefore !== undefined ? { notBefore: s.notBefore } : {}),
       ...(s.notAfter !== undefined ? { notAfter: s.notAfter } : {}),
       ...(s.revokedAt !== undefined ? { revokedAt: s.revokedAt } : {}),
+      ...(s.delegation !== undefined ? { delegation: s.delegation } : {}),
     };
   });
   const revokedSignerCount = signers.filter((s) => s.revoked).length;
@@ -108,6 +113,7 @@ export function summarizePolicy(policy: Policy): PolicySummary {
     revokedSignerCount,
     promotionQuorum: policy.promotionQuorum,
     policyQuorum: policy.policyQuorum ?? null,
+    emergencyRevocation: policy.emergencyRevocation ?? null,
     deviceBoundOnly: policy.deviceBoundOnly === true,
     signers,
   };

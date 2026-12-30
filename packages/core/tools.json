@@ -43,6 +43,80 @@
         "approval"
       ]
     },
+    "DelegatableArtifactKind": {
+      "type": "string",
+      "enum": [
+        "stage",
+        "ticket_delta",
+        "note",
+        "alert"
+      ]
+    },
+    "DelegationAuthority": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "allowedKinds",
+        "maxTtlMs"
+      ],
+      "properties": {
+        "allowedKinds": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/DelegatableArtifactKind"
+          }
+        },
+        "maxTtlMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 31536000000
+        },
+        "allowedPathPrefixes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 256,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          }
+        },
+        "allowedTargetRefs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 256,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/RefName"
+          }
+        }
+      }
+    },
+    "EmergencyRevocationRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "k",
+        "roles"
+      ],
+      "properties": {
+        "k": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "roles": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/Role"
+          }
+        }
+      }
+    },
     "Role": {
       "type": "string",
       "enum": [
@@ -257,6 +331,9 @@
         },
         "revokedAt": {
           "$ref": "#/$defs/TimestampMs"
+        },
+        "delegation": {
+          "$ref": "#/$defs/DelegationAuthority"
         }
       }
     },
@@ -304,6 +381,9 @@
         },
         "policyQuorum": {
           "$ref": "#/$defs/QuorumRule"
+        },
+        "emergencyRevocation": {
+          "$ref": "#/$defs/EmergencyRevocationRule"
         },
         "protectedRefs": {
           "type": "array",
@@ -358,7 +438,7 @@
         }
       }
     },
-    "ArtifactSignature": {
+    "DirectArtifactSignature": {
       "oneOf": [
         {
           "type": "object",
@@ -417,6 +497,279 @@
               "minLength": 1
             }
           }
+        }
+      ]
+    },
+    "DelegationCertificateUnsigned": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "type",
+        "bedstone_id",
+        "issuer_id",
+        "policy_ref",
+        "delegate_id",
+        "delegate_algorithm",
+        "delegate_public_key",
+        "allowed_kinds",
+        "issued_at",
+        "not_before",
+        "not_after"
+      ],
+      "properties": {
+        "format": {
+          "const": 1
+        },
+        "type": {
+          "const": "delegation_cert"
+        },
+        "bedstone_id": {
+          "$ref": "#/$defs/BedstoneId"
+        },
+        "issuer_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "policy_ref": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "delegate_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "delegate_algorithm": {
+          "const": "ed25519"
+        },
+        "delegate_public_key": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "$ref": "#/$defs/Ed25519PublicKeyJwk"
+            }
+          ]
+        },
+        "allowed_kinds": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/DelegatableArtifactKind"
+          }
+        },
+        "allowed_path_prefixes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 256,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          }
+        },
+        "allowed_target_refs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 256,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/RefName"
+          }
+        },
+        "issued_at": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "not_before": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "not_after": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "claims": {
+          "type": "object",
+          "maxProperties": 64,
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 16384
+          }
+        }
+      }
+    },
+    "DelegationCertificate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "type",
+        "bedstone_id",
+        "issuer_id",
+        "policy_ref",
+        "delegate_id",
+        "delegate_algorithm",
+        "delegate_public_key",
+        "allowed_kinds",
+        "issued_at",
+        "not_before",
+        "not_after",
+        "issuer_signature"
+      ],
+      "properties": {
+        "format": {
+          "const": 1
+        },
+        "type": {
+          "const": "delegation_cert"
+        },
+        "bedstone_id": {
+          "$ref": "#/$defs/BedstoneId"
+        },
+        "issuer_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "policy_ref": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "delegate_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "delegate_algorithm": {
+          "const": "ed25519"
+        },
+        "delegate_public_key": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "$ref": "#/$defs/Ed25519PublicKeyJwk"
+            }
+          ]
+        },
+        "allowed_kinds": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/DelegatableArtifactKind"
+          }
+        },
+        "allowed_path_prefixes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 256,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          }
+        },
+        "allowed_target_refs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 256,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/RefName"
+          }
+        },
+        "issued_at": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "not_before": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "not_after": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "claims": {
+          "type": "object",
+          "maxProperties": 64,
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 16384
+          }
+        },
+        "issuer_signature": {
+          "$ref": "#/$defs/DirectArtifactSignature"
+        }
+      }
+    },
+    "DelegatedEd25519Signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "algorithm",
+        "signer_id",
+        "delegation",
+        "signature"
+      ],
+      "properties": {
+        "algorithm": {
+          "const": "delegated-ed25519"
+        },
+        "signer_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "delegation": {
+          "$ref": "#/$defs/DelegationCertificate"
+        },
+        "signature": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "VerifiedDelegationAttribution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "issuerId",
+        "delegateId",
+        "certDigest"
+      ],
+      "properties": {
+        "issuerId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "delegateId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "certDigest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "claims": {
+          "type": "object",
+          "maxProperties": 64,
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 16384
+          }
+        }
+      }
+    },
+    "ArtifactSignature": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/DirectArtifactSignature"
+        },
+        {
+          "$ref": "#/$defs/DelegatedEd25519Signature"
         }
       ]
     },

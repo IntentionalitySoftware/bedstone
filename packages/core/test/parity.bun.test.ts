@@ -19,6 +19,8 @@ import {
   p1363ToDerSignature,
   sha256Hex,
   signArtifactEd25519,
+  signArtifactWithDelegation,
+  signDelegationCertificate,
   utf8Encode,
   verifyArtifact,
   verifyEd25519,
@@ -452,5 +454,116 @@ describe("@bedstone/core Bun runtime parity & verification suite", () => {
     const verified = await verifyRepository({ artifacts: [forgedInc] }, { verifyBlobs: true });
     expect(verified.ok).toBe(false);
     if (!verified.ok) expect(verified.error.code).toBe("InvalidManifest");
+  });
+
+  it("Phase 2: verifies 1-hop delegated signing and monotonic emergency revocation identically in Bun", async () => {
+    const promoter = await generateEd25519KeyPair();
+    const issuer = await generateEd25519KeyPair();
+    const steward = await generateEd25519KeyPair();
+    const delegate = await generateEd25519KeyPair();
+    const T0 = 1_750_000_000_000;
+
+    const incU: InceptionManifestUnsigned = {
+      format: 1,
+      kind: "inception",
+      signed_at: T0,
+      rp_id: "bedstone.dev",
+      allowed_origins: ["https://bedstone.dev"],
+      policy: {
+        signers: {
+          promoter: {
+            id: "promoter",
+            algorithm: "ed25519",
+            public_key: promoter.publicKeyBase64Url,
+            roles: ["promoter"],
+          },
+          issuer: {
+            id: "issuer",
+            algorithm: "ed25519",
+            public_key: issuer.publicKeyBase64Url,
+            roles: ["stage"],
+            delegation: {
+              allowedKinds: ["note"],
+              maxTtlMs: 60_000,
+            },
+          },
+          steward: {
+            id: "steward",
+            algorithm: "ed25519",
+            public_key: steward.publicKeyBase64Url,
+            roles: ["steward"],
+          },
+        },
+        promotionQuorum: { k: 1 },
+        emergencyRevocation: { k: 1, roles: ["steward"] },
+      },
+    };
+    const incSig = await signArtifactEd25519(promoter.privateKey, "promoter", incU);
+    if (!incSig.ok) throw new Error(incSig.error.message);
+    const inc: SignedArtifact = { ...incU, signatures: [incSig.value] };
+    const incDigest = await digestManifest(inc as unknown as Record<string, unknown>);
+    if (!incDigest.ok) throw new Error(incDigest.error.message);
+    const bedstoneId = `bedstone:${incDigest.value}`;
+
+    const certRes = await signDelegationCertificate(issuer.privateKey, {
+      format: 1,
+      type: "delegation_cert",
+      bedstone_id: bedstoneId,
+      issuer_id: "issuer",
+      policy_ref: incDigest.value,
+      delegate_id: "bun-del-1",
+      delegate_algorithm: "ed25519",
+      delegate_public_key: delegate.publicKeyBase64Url,
+      allowed_kinds: ["note"],
+      issued_at: T0 + 100,
+      not_before: T0 + 100,
+      not_after: T0 + 30_000,
+      claims: { runtime: "bun" },
+    });
+    expect(certRes.ok).toBe(true);
+    if (!certRes.ok) return;
+
+    const noteU = {
+      format: 1 as const,
+      kind: "note" as const,
+      bedstone_id: bedstoneId,
+      policy_ref: incDigest.value,
+      parents: [incDigest.value],
+      signed_at: T0 + 200,
+      body: "Bun delegated note",
+    };
+    const noteSig = await signArtifactWithDelegation(delegate.privateKey, certRes.value, noteU);
+    if (!noteSig.ok) throw new Error(noteSig.error.message);
+    const noteArt: SignedArtifact = { ...noteU, signatures: [noteSig.value] };
+
+    const revPolicyU = {
+      format: 1 as const,
+      kind: "policy" as const,
+      bedstone_id: bedstoneId,
+      ref: "policy",
+      parents: [incDigest.value],
+      policy_ref: incDigest.value,
+      signed_at: T0 + 300,
+      policy: {
+        ...incU.policy,
+        signers: {
+          ...incU.policy.signers,
+          issuer: {
+            ...incU.policy.signers["issuer"]!,
+            revoked: true,
+            revokedAt: T0 + 300,
+          },
+        },
+      },
+    };
+    const revSig = await signArtifactEd25519(steward.privateKey, "steward", revPolicyU);
+    if (!revSig.ok) throw new Error(revSig.error.message);
+    const revArt: SignedArtifact = { ...revPolicyU, signatures: [revSig.value] };
+
+    const verified = await verifyRepository({ artifacts: [inc, noteArt, revArt] });
+    expect(verified.ok).toBe(true);
+    if (!verified.ok) return;
+    expect(verified.value.notes[0]?.delegation?.claims?.["runtime"]).toBe("bun");
+    expect(verified.value.activePolicy.signers["issuer"]?.revoked).toBe(true);
   });
 });

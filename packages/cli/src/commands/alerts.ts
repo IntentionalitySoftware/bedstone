@@ -144,6 +144,11 @@ export async function runAlertsCommand(
         ? [`  resolvedBy: ${alert.resolvedByDigest}`]
         : []),
       `  authors:  ${alert.authorIds.join(", ")}`,
+      ...(alert.delegation
+        ? [
+            `  delegation: issuer=${alert.delegation.issuerId} delegate=${alert.delegation.delegateId} cert=${alert.delegation.certDigest.slice(0, 12)}`,
+          ]
+        : []),
     ].join("\n");
     return ok({ data, human });
   }
@@ -157,6 +162,7 @@ export async function runAlertsCommand(
     "evidence-ref": { type: "string" },
     resolves: { type: "string" },
     key: { type: "string", multiple: true },
+    cert: { type: "string" },
     "signature-file": { type: "string", multiple: true },
     parent: { type: "string" },
     "policy-ref": { type: "string" },
@@ -255,6 +261,7 @@ export async function runAlertsCommand(
     unsigned,
     keySpecs: parseCommaOrRepeatList(values["key"]),
     signatureFiles: parseStringList(values["signature-file"]),
+    ...(typeof values["cert"] === "string" ? { certPath: values["cert"] } : {}),
     repo,
     globals,
     io,
@@ -269,6 +276,9 @@ export async function runAlertsCommand(
     bedstoneId: state.bedstoneId,
     digest: committed.value.digest,
     signers: committed.value.signers,
+    ...(committed.value.delegation !== undefined
+      ? { delegation: committed.value.delegation }
+      : {}),
     alert,
     ...(resolvedTarget ? { resolvedAlert: resolvedTarget } : {}),
   };

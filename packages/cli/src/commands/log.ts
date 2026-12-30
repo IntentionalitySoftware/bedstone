@@ -106,7 +106,7 @@ export async function runLogCommand(
           : h.entries
               .map(
                 (e) =>
-                  `#${e.seq} ${e.digest.slice(0, 12)} [${e.kind}]${e.ref ? ` (${e.ref})` : ""} by ${e.signers.join(",")} — ${e.summary ?? ""}`,
+                  `#${e.seq} ${e.digest.slice(0, 12)} [${e.kind}]${e.ref ? ` (${e.ref})` : ""} by ${e.signers.join(",")}${e.delegation ? ` (delegated by ${e.delegation.issuerId})` : ""} — ${e.summary ?? ""}`,
               )
               .join("\n");
       return ok({ data, human });
@@ -178,6 +178,7 @@ export async function runLogCommand(
       ...(a.kind === "ticket_delta" ? { ticketId: a.ticket_id } : {}),
       ...(summary !== undefined ? { summary } : {}),
       signers: [...e.verifiedSigners],
+      ...(e.delegation !== undefined ? { delegation: e.delegation } : {}),
     };
   });
 
@@ -194,7 +195,7 @@ export async function runLogCommand(
       : entries
           .map(
             (e) =>
-              `#${e.seq} ${e.digest.slice(0, 12)} [${e.kind}]${e.ref ? ` (${e.ref})` : ""} by ${e.signers.join(",")} — ${e.summary ?? ""}`,
+              `#${e.seq} ${e.digest.slice(0, 12)} [${e.kind}]${e.ref ? ` (${e.ref})` : ""} by ${e.signers.join(",")}${e.delegation ? ` (delegated by ${e.delegation.issuerId})` : ""} — ${e.summary ?? ""}`,
           )
           .join("\n");
 

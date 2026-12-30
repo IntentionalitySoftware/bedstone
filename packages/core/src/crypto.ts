@@ -1,16 +1,21 @@
 import {
   base64UrlToBytes,
   bytesToBase64Url,
+  canonicalizeJcs,
   constantTimeEqualBytes,
   constantTimeEqualString,
   digestManifest,
   hexToBytes,
+  sha256Hex,
   utf8Decode,
   utf8Encode,
 } from "./jcs.js";
 import { createWebCryptoPort, type CryptoPort } from "./ports.js";
 import { err, ok, type BedstoneError, type Result } from "./result.js";
 import type {
+  DelegatedEd25519Signature,
+  DelegationCertificate,
+  DelegationCertificateUnsigned,
   EcdsaP256PublicKeyJwk,
   Ed25519PublicKeyJwk,
   Ed25519Signature,
@@ -19,6 +24,8 @@ import type {
 import {
   isValidOriginForRpId,
   isValidRpId,
+  validateDelegationCertificate,
+  validateDelegationCertificateUnsigned,
   validateSignerPublicKey,
 } from "./validators.js";
 
@@ -284,6 +291,118 @@ export async function signArtifactEd25519(
   return ok({
     algorithm: "ed25519",
     signer_id: signerId,
+    signature: sigRes.value,
+  });
+}
+
+/**
+ * Computes canonical cert_digest = sha256(utf8(jcs(unsigned_delegation_cert))).
+ * Automatically strips a top-level `issuer_signature` property if present.
+ */
+export async function computeDelegationCertDigest(
+  cert: DelegationCertificateUnsigned | DelegationCertificate | Record<string, unknown>,
+  cryptoPort?: CryptoPort,
+): Promise<Result<string, BedstoneError>> {
+  if (cert === null || typeof cert !== "object" || Array.isArray(cert)) {
+    return err({
+      code: "InvalidManifest",
+      message: "Delegation certificate must be a plain JSON object",
+    });
+  }
+  const record = cert as Record<string, unknown>;
+  let target: Record<string, unknown> = record;
+  if (Object.hasOwn(record, "issuer_signature")) {
+    const copy: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(record)) {
+      if (key !== "issuer_signature") {
+        Object.defineProperty(copy, key, {
+          value: val,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      }
+    }
+    target = copy;
+  }
+  const jcsRes = canonicalizeJcs(target);
+  if (!jcsRes.ok) {
+    return jcsRes;
+  }
+  const digest = await sha256Hex(jcsRes.value, cryptoPort);
+  return ok(digest);
+}
+
+/**
+ * Validates and signs an unsigned delegation certificate using an issuer's Ed25519 private key.
+ */
+export async function signDelegationCertificate(
+  issuerPrivateKey: CryptoKey,
+  unsignedCert: DelegationCertificateUnsigned,
+  cryptoPort?: CryptoPort,
+): Promise<Result<DelegationCertificate, BedstoneError>> {
+  const validRes = validateDelegationCertificateUnsigned(unsignedCert, "$");
+  if (!validRes.ok) {
+    return validRes;
+  }
+  const certDigestRes = await computeDelegationCertDigest(
+    validRes.value,
+    cryptoPort,
+  );
+  if (!certDigestRes.ok) {
+    return certDigestRes;
+  }
+  const sigRes = await signEd25519(
+    issuerPrivateKey,
+    certDigestRes.value,
+    cryptoPort,
+  );
+  if (!sigRes.ok) {
+    return sigRes;
+  }
+  return ok({
+    ...validRes.value,
+    issuer_signature: {
+      algorithm: "ed25519",
+      signer_id: validRes.value.issuer_id,
+      signature: sigRes.value,
+    },
+  });
+}
+
+/**
+ * Signs an unsigned artifact manifest using a delegate's Ed25519 private key and
+ * a signed DelegationCertificate, producing a DelegatedEd25519Signature.
+ */
+export async function signArtifactWithDelegation(
+  delegatePrivateKey: CryptoKey,
+  delegation: DelegationCertificate,
+  manifest: UnsignedArtifact | Record<string, unknown>,
+  cryptoPort?: CryptoPort,
+): Promise<Result<DelegatedEd25519Signature, BedstoneError>> {
+  const certValidRes = validateDelegationCertificate(delegation, "$.delegation");
+  if (!certValidRes.ok) {
+    return certValidRes;
+  }
+  const digestRes = await digestManifest(
+    manifest as Record<string, unknown>,
+    cryptoPort,
+  );
+  if (!digestRes.ok) {
+    return digestRes;
+  }
+  const sigRes = await signEd25519(
+    delegatePrivateKey,
+    digestRes.value,
+    cryptoPort,
+  );
+  if (!sigRes.ok) {
+    return sigRes;
+  }
+  return ok({
+    algorithm: "delegated-ed25519",
+    signer_id: certValidRes.value.delegate_id,
+    delegation: certValidRes.value,
     signature: sigRes.value,
   });
 }

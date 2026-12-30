@@ -1,6 +1,15 @@
-import { verifyEd25519, verifyWebAuthnAssertion } from "./crypto.js";
+import {
+  computeDelegationCertDigest,
+  verifyEd25519,
+  verifyWebAuthnAssertion,
+} from "./crypto.js";
 import { diffTrees } from "./diff.js";
-import { computeTreeDigest, digestManifest, sha256Hex } from "./jcs.js";
+import {
+  canonicalizeJcs,
+  computeTreeDigest,
+  digestManifest,
+  sha256Hex,
+} from "./jcs.js";
 import { createDefaultPorts, type BedstonePorts } from "./ports.js";
 import {
   applyEntryToMutableProjection,
@@ -12,10 +21,13 @@ import {
 } from "./reducer.js";
 import { err, ok, type BedstoneError, type Result } from "./result.js";
 import {
+  DELEGATABLE_ARTIFACT_KINDS,
   formatBedstoneId,
   type ArtifactKind,
+  type DelegatableArtifactKind,
   type EcdsaP256PublicKeyJwk,
   type Ed25519PublicKeyJwk,
+  type EmergencyRevocationRule,
   type FileTree,
   type Policy,
   type PolicyArtifact,
@@ -25,10 +37,13 @@ import {
   type SignerEntry,
   type StageProjection,
   type VerifiedArtifactEntry,
+  type VerifiedDelegationAttribution,
   type VerifiedRepoState,
 } from "./types.js";
 import {
   canonicalPublicKeyFingerprint,
+  isPathPrefixWithin,
+  matchesPathPrefix,
   parseStrictCanonicalJson,
   validateSignedArtifact,
 } from "./validators.js";
@@ -42,6 +57,7 @@ const COMMITTED_PARENT_KINDS = new Set<ArtifactKind>([
   "commit",
   "promote",
 ]);
+const DELEGATABLE_KIND_SET = new Set<string>(DELEGATABLE_ARTIFACT_KINDS);
 
 export function isProtectedRef(ref: string, policy: Policy): boolean {
   if (INTRINSIC_PROTECTED_REFS.has(ref)) {
@@ -295,6 +311,8 @@ function checkPolicySelfAuthorization(
 ): Result<void, BedstoneError> {
   const quorum = parentPolicy.policyQuorum ?? parentPolicy.promotionQuorum;
   const requiredRoles = quorum.roles ?? ["promoter"];
+  const parentEmergencyRoles = parentPolicy.emergencyRevocation?.roles;
+  const nextEmergencyRoles = artifact.policy.emergencyRevocation?.roles;
 
   const isActive = (signer: SignerEntry | undefined): boolean => {
     if (!signer) return false;
@@ -318,16 +336,17 @@ function checkPolicySelfAuthorization(
     const prev = getOwn(parentPolicy.signers, sig.signer_id);
     const next = getOwn(artifact.policy.signers, sig.signer_id);
 
-    const prevHasRole =
+    const prevHasPolicyRole =
       prev !== undefined && hasAnyRole(prev.roles, requiredRoles);
     const prevActive = isActive(prev);
+    const prevAuthorizedForPolicy = prevHasPolicyRole && prevActive;
 
-    const nextHasRole =
+    const nextHasPolicyRole =
       next !== undefined && hasAnyRole(next.roles, requiredRoles);
     const nextActive = isActive(next);
 
     // Signer was not authorized under parentPolicy, yet proposed policy grants/restores authority
-    if ((!prevHasRole || !prevActive) && nextHasRole && nextActive) {
+    if (!prevAuthorizedForPolicy && nextHasPolicyRole && nextActive) {
       return err({
         code: "SelfAuthorization",
         message: `Signer "${sig.signer_id}" cannot authorize a policy artifact that adds, elevates, unrevokes, or extends its own authority`,
@@ -335,9 +354,161 @@ function checkPolicySelfAuthorization(
         signerId: sig.signer_id,
       });
     }
+
+    if (nextEmergencyRoles !== undefined) {
+      const prevHasEmergencyRole =
+        prev !== undefined &&
+        parentEmergencyRoles !== undefined &&
+        hasAnyRole(prev.roles, parentEmergencyRoles);
+      const prevAuthorizedForEmergency =
+        prevAuthorizedForPolicy || (prevHasEmergencyRole && prevActive);
+      const nextHasEmergencyRole =
+        next !== undefined && hasAnyRole(next.roles, nextEmergencyRoles);
+      if (!prevAuthorizedForEmergency && nextHasEmergencyRole && nextActive) {
+        return err({
+          code: "SelfAuthorization",
+          message: `Signer "${sig.signer_id}" cannot authorize a policy artifact that grants or restores its own emergency revocation authority`,
+          artifactDigest,
+          signerId: sig.signer_id,
+        });
+      }
+    }
   }
 
   return ok(undefined);
+}
+
+function omitKeys(
+  obj: Record<string, unknown>,
+  omitted: ReadonlySet<string>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (!omitted.has(k)) {
+      setOwn(out, k, v);
+    }
+  }
+  return out;
+}
+
+const POLICY_SIGNERS_OMIT = new Set(["signers"]);
+const SIGNER_REVOCATION_OMIT = new Set(["revoked", "revokedAt"]);
+
+/**
+ * Determines whether prevPolicy -> nextPolicy is a strictly monotonic emergency revocation:
+ * - prevPolicy.emergencyRevocation is configured.
+ * - Every non-signers field of nextPolicy is canonically JCS-identical to prevPolicy.
+ * - Signer ID sets are identical (no additions, no deletions).
+ * - At least one signer transitions from unrevoked (!prev.revoked) to revoked: true (with optional revokedAt <= signedAt).
+ * - Every unchanged signer is JCS-identical; every changed signer has all non-revocation fields JCS-identical;
+ *   no previously revoked signer is unrevoked or has revokedAt cleared or moved later.
+ * - Anti-lockout guard: no newly-revoked signer holds any role in policyQuorum.roles or promotionQuorum.roles.
+ *   (Phase 3 hook: when approvalGates are introduced, also ensure revoking a signer cannot reduce
+ *    active eligible signers below gate.k for any approvalGate.)
+ */
+function isMonotonicEmergencyRevocation(
+  prevPolicy: Policy,
+  nextPolicy: Policy,
+  signedAt: number,
+): boolean {
+  if (prevPolicy.emergencyRevocation === undefined) {
+    return false;
+  }
+
+  const prevNonSigners = canonicalizeJcs(
+    omitKeys(prevPolicy as unknown as Record<string, unknown>, POLICY_SIGNERS_OMIT),
+  );
+  const nextNonSigners = canonicalizeJcs(
+    omitKeys(nextPolicy as unknown as Record<string, unknown>, POLICY_SIGNERS_OMIT),
+  );
+  if (!prevNonSigners.ok || !nextNonSigners.ok || prevNonSigners.value !== nextNonSigners.value) {
+    return false;
+  }
+
+  const prevIds = Object.keys(prevPolicy.signers);
+  const nextIds = Object.keys(nextPolicy.signers);
+  if (prevIds.length !== nextIds.length) {
+    return false;
+  }
+  for (const id of prevIds) {
+    if (!Object.hasOwn(nextPolicy.signers, id)) {
+      return false;
+    }
+  }
+
+  const policyQuorumRoles =
+    (prevPolicy.policyQuorum ?? prevPolicy.promotionQuorum).roles ?? ["promoter"];
+  const promotionQuorumRoles =
+    prevPolicy.promotionQuorum.roles ?? ["promoter"];
+  const protectedRoles = new Set<Role>([
+    ...policyQuorumRoles,
+    ...promotionQuorumRoles,
+  ]);
+
+  let newlyRevokedCount = 0;
+
+  for (const id of prevIds) {
+    const prevSigner = prevPolicy.signers[id]!;
+    const nextSigner = nextPolicy.signers[id]!;
+
+    const prevFull = canonicalizeJcs(prevSigner);
+    const nextFull = canonicalizeJcs(nextSigner);
+    if (!prevFull.ok || !nextFull.ok) {
+      return false;
+    }
+    if (prevFull.value === nextFull.value) {
+      continue;
+    }
+
+    const prevBase = canonicalizeJcs(
+      omitKeys(prevSigner as unknown as Record<string, unknown>, SIGNER_REVOCATION_OMIT),
+    );
+    const nextBase = canonicalizeJcs(
+      omitKeys(nextSigner as unknown as Record<string, unknown>, SIGNER_REVOCATION_OMIT),
+    );
+    if (!prevBase.ok || !nextBase.ok || prevBase.value !== nextBase.value) {
+      return false;
+    }
+
+    if (prevSigner.revoked === true) {
+      if (nextSigner.revoked !== true) {
+        return false;
+      }
+      if (prevSigner.revokedAt !== undefined) {
+        if (
+          nextSigner.revokedAt === undefined ||
+          nextSigner.revokedAt > prevSigner.revokedAt
+        ) {
+          return false;
+        }
+      }
+      if (nextSigner.revokedAt !== undefined && nextSigner.revokedAt > signedAt) {
+        return false;
+      }
+    } else {
+      if (nextSigner.revoked !== true) {
+        return false;
+      }
+      if (nextSigner.revokedAt !== undefined && nextSigner.revokedAt > signedAt) {
+        return false;
+      }
+      if (
+        prevSigner.revokedAt !== undefined &&
+        (nextSigner.revokedAt === undefined ||
+          nextSigner.revokedAt > prevSigner.revokedAt)
+      ) {
+        return false;
+      }
+      // Anti-lockout guard: cannot emergency-revoke policyQuorum or promotionQuorum role holders.
+      // Phase 3 hook: check approvalGates satisfiability here once approvalGates are added.
+      if (prevSigner.roles.some((r) => protectedRoles.has(r))) {
+        return false;
+      }
+      newlyRevokedCount++;
+    }
+  }
+
+  return newlyRevokedCount >= 1;
 }
 
 async function verifyTreeBlobs(
@@ -548,10 +719,12 @@ async function verifyArtifactCore(
   let allowedOrigins: readonly string[];
   let requiredRoles: readonly Role[];
   let requiredQuorumK = 1;
+  let emergencyRevocationRule: EmergencyRevocationRule | undefined;
   let distinctFromAuthor = false;
-  let stageAuthorIds: readonly string[] = [];
+  const stageAuthorIdSet = new Set<string>();
   const stageAuthorKeyFingerprints = new Set<string>();
   let changedPathsForTreeMutation: readonly string[] = [];
+  let stageChangedPaths: readonly string[] | undefined;
   let resultingTree: FileTree | undefined;
   let resultingTreeDigest: string | undefined;
 
@@ -982,6 +1155,15 @@ async function verifyArtifactCore(
         const quorum = effectivePolicy.policyQuorum ?? effectivePolicy.promotionQuorum;
         requiredRoles = quorum.roles ?? ["promoter"];
         requiredQuorumK = quorum.k;
+        if (
+          isMonotonicEmergencyRevocation(
+            effectivePolicy,
+            artifact.policy,
+            artifact.signed_at,
+          )
+        ) {
+          emergencyRevocationRule = effectivePolicy.emergencyRevocation;
+        }
         break;
       }
 
@@ -1319,11 +1501,13 @@ async function verifyArtifactCore(
         requiredRoles = quorum.roles ?? ["promoter"];
         requiredQuorumK = quorum.k;
         distinctFromAuthor = quorum.distinctFromAuthor === true;
-        stageAuthorIds = stage.authorIds;
+        for (const authorId of stage.authorIds) {
+          stageAuthorIdSet.add(authorId);
+        }
         if (distinctFromAuthor) {
           const stagePolicy = ctx.getPolicyAtArtifact(stage.policyRef);
-          for (const authorId of stage.authorIds) {
-            const authorInStagePolicy = getOwn(stagePolicy?.signers, authorId);
+          const addRegisteredSignerFingerprints = (signerId: string) => {
+            const authorInStagePolicy = getOwn(stagePolicy?.signers, signerId);
             if (authorInStagePolicy) {
               const fp = canonicalPublicKeyFingerprint(
                 authorInStagePolicy.algorithm,
@@ -1331,13 +1515,41 @@ async function verifyArtifactCore(
               );
               if (fp.ok) stageAuthorKeyFingerprints.add(fp.value);
             }
-            const authorInEffectivePolicy = getOwn(effectivePolicy.signers, authorId);
+            const authorInEffectivePolicy = getOwn(effectivePolicy.signers, signerId);
             if (authorInEffectivePolicy) {
               const fp = canonicalPublicKeyFingerprint(
                 authorInEffectivePolicy.algorithm,
                 authorInEffectivePolicy.public_key,
               );
               if (fp.ok) stageAuthorKeyFingerprints.add(fp.value);
+            }
+          };
+
+          for (const authorId of stage.authorIds) {
+            addRegisteredSignerFingerprints(authorId);
+          }
+
+          if (stage.delegation !== undefined) {
+            stageAuthorIdSet.add(stage.delegation.delegateId);
+            stageAuthorIdSet.add(stage.delegation.issuerId);
+            addRegisteredSignerFingerprints(stage.delegation.issuerId);
+          }
+
+          const stageEntry = ctx.getArtifact(artifact.stage_digest);
+          if (stageEntry !== undefined) {
+            for (const s of stageEntry.artifact.signatures) {
+              if (s.algorithm === "delegated-ed25519") {
+                stageAuthorIdSet.add(s.delegation.delegate_id);
+                stageAuthorIdSet.add(s.delegation.issuer_id);
+                const delegateFp = canonicalPublicKeyFingerprint(
+                  "ed25519",
+                  s.delegation.delegate_public_key,
+                );
+                if (delegateFp.ok) {
+                  stageAuthorKeyFingerprints.add(delegateFp.value);
+                }
+                addRegisteredSignerFingerprints(s.delegation.issuer_id);
+              }
             }
           }
         }
@@ -1355,11 +1567,502 @@ async function verifyArtifactCore(
     }
   }
 
-  // 5. Verify signatures (V4 key windows & revocation, Role checks, V5 WebAuthn, Ed25519)
+  // 5. Verify signatures (V4 key windows & revocation, Role/delegation checks, V5 WebAuthn, Ed25519)
   const verifiedSigners = new Set<string>();
-  const verifiedSignerKeys = new Map<string, string>();
+  const verifiedEntries: Array<{
+    readonly signerId: string;
+    readonly keyFp: string;
+    readonly roles: readonly Role[];
+  }> = [];
+  let verifiedDelegation: VerifiedDelegationAttribution | undefined;
 
   for (const sig of artifact.signatures) {
+    if (sig.algorithm === "delegated-ed25519") {
+      // 1. Strict kind ceiling: only stage, ticket_delta, note, alert are delegatable
+      if (!DELEGATABLE_KIND_SET.has(artifact.kind) || ctx === null) {
+        return err({
+          code: "InsufficientRole",
+          message: `Artifact kind "${artifact.kind}" cannot be signed via delegated-ed25519 (allowed: ${DELEGATABLE_ARTIFACT_KINDS.join(", ")})`,
+          artifactDigest,
+          signerId: sig.signer_id,
+          requiredRoles,
+          kind: artifact.kind,
+          ...("ref" in artifact ? { ref: artifact.ref } : {}),
+        });
+      }
+
+      const delegation = sig.delegation;
+
+      // 2. Binding checks & defense-in-depth against nested delegation
+      if (sig.signer_id !== delegation.delegate_id) {
+        return err({
+          code: "BindingMismatch",
+          message: `Delegated signature signer_id "${sig.signer_id}" does not match delegation.delegate_id "${delegation.delegate_id}"`,
+          artifactDigest,
+          field: "signatures.signer_id",
+          expected: delegation.delegate_id,
+          actual: sig.signer_id,
+        });
+      }
+      if (delegation.issuer_signature.signer_id !== delegation.issuer_id) {
+        return err({
+          code: "BindingMismatch",
+          message: `Delegation issuer_signature.signer_id "${delegation.issuer_signature.signer_id}" does not match delegation.issuer_id "${delegation.issuer_id}"`,
+          artifactDigest,
+          field: "delegation.issuer_signature.signer_id",
+          expected: delegation.issuer_id,
+          actual: delegation.issuer_signature.signer_id,
+        });
+      }
+      if (
+        delegation.issuer_signature.algorithm !== "ed25519" &&
+        delegation.issuer_signature.algorithm !== "webauthn-es256"
+      ) {
+        return err({
+          code: "InvalidManifest",
+          message: "Nested delegation inside delegation.issuer_signature is not permitted",
+          artifactDigest,
+          path: "$.signatures.delegation.issuer_signature.algorithm",
+        });
+      }
+
+      // 3. Repo & policy binding
+      if (delegation.bedstone_id !== ctx.bedstoneId) {
+        return err({
+          code: "BindingMismatch",
+          message: `Delegation certificate bedstone_id "${delegation.bedstone_id}" does not match repository "${ctx.bedstoneId}"`,
+          artifactDigest,
+          field: "delegation.bedstone_id",
+          expected: ctx.bedstoneId,
+          actual: delegation.bedstone_id,
+        });
+      }
+      const certPolicyRefEntry = ctx.getArtifact(delegation.policy_ref);
+      if (
+        !certPolicyRefEntry ||
+        (certPolicyRefEntry.artifact.kind !== "inception" &&
+          certPolicyRefEntry.artifact.kind !== "policy")
+      ) {
+        return err({
+          code: "BindingMismatch",
+          message: `Delegation policy_ref "${delegation.policy_ref}" must reference an existing committed inception or policy artifact`,
+          artifactDigest,
+          field: "delegation.policy_ref",
+          actual: delegation.policy_ref,
+        });
+      }
+      if (delegation.issued_at < certPolicyRefEntry.artifact.signed_at) {
+        return err({
+          code: "BindingMismatch",
+          message: `Causal monotonicity violated: delegation issued_at (${delegation.issued_at}) < policy_ref "${delegation.policy_ref}" signed_at (${certPolicyRefEntry.artifact.signed_at})`,
+          artifactDigest,
+          field: "delegation.issued_at",
+          expected: `>=${certPolicyRefEntry.artifact.signed_at}`,
+          actual: String(delegation.issued_at),
+        });
+      }
+
+      // 4. Issuer lookup & V4 checks against governing effectivePolicy
+      const issuer = getOwn(effectivePolicy.signers, delegation.issuer_id);
+      if (!issuer || issuer.delegation === undefined) {
+        return err({
+          code: "InsufficientRole",
+          message: !issuer
+            ? `Delegation issuer "${delegation.issuer_id}" is not registered in the governing policy`
+            : `Signer "${delegation.issuer_id}" does not have delegation authority configured in the governing policy`,
+          artifactDigest,
+          signerId: delegation.issuer_id,
+          kind: artifact.kind,
+        });
+      }
+
+      if (
+        isRevokedInPolicy(issuer, delegation.issued_at) ||
+        isRevokedInPolicy(issuer, artifact.signed_at) ||
+        (clockNow !== undefined && isRevokedInPolicy(issuer, clockNow))
+      ) {
+        return err({
+          code: "KeyRevoked",
+          message: `Delegation issuer "${delegation.issuer_id}" is revoked in governing policy`,
+          artifactDigest,
+          signerId: delegation.issuer_id,
+          ...(issuer.revokedAt !== undefined ? { revokedAt: issuer.revokedAt } : {}),
+        });
+      }
+
+      if (!isWithinValidityWindow(issuer, delegation.issued_at)) {
+        return err({
+          code: "KeyExpired",
+          message: `Delegation issuer "${delegation.issuer_id}" is outside its validity window at delegation issued_at ${delegation.issued_at}`,
+          artifactDigest,
+          signerId: delegation.issuer_id,
+          timestamp: delegation.issued_at,
+          ...(issuer.notBefore !== undefined ? { notBefore: issuer.notBefore } : {}),
+          ...(issuer.notAfter !== undefined ? { notAfter: issuer.notAfter } : {}),
+        });
+      }
+      if (!isWithinValidityWindow(issuer, artifact.signed_at)) {
+        return err({
+          code: "KeyExpired",
+          message: `Delegation issuer "${delegation.issuer_id}" is outside its validity window at artifact signed_at ${artifact.signed_at}`,
+          artifactDigest,
+          signerId: delegation.issuer_id,
+          timestamp: artifact.signed_at,
+          ...(issuer.notBefore !== undefined ? { notBefore: issuer.notBefore } : {}),
+          ...(issuer.notAfter !== undefined ? { notAfter: issuer.notAfter } : {}),
+        });
+      }
+      if (clockNow !== undefined && !isWithinValidityWindow(issuer, clockNow)) {
+        return err({
+          code: "KeyExpired",
+          message: `Delegation issuer "${delegation.issuer_id}" is outside its validity window at live host clock ${clockNow}`,
+          artifactDigest,
+          signerId: delegation.issuer_id,
+          timestamp: clockNow,
+          ...(issuer.notBefore !== undefined ? { notBefore: issuer.notBefore } : {}),
+          ...(issuer.notAfter !== undefined ? { notAfter: issuer.notAfter } : {}),
+        });
+      }
+
+      // 5. Monotonic attenuation checks
+      const issuerAuth = issuer.delegation;
+      if (delegation.not_before > delegation.not_after) {
+        return err({
+          code: "BindingMismatch",
+          message: "Delegation certificate not_before must be <= not_after",
+          artifactDigest,
+          field: "delegation.not_after",
+        });
+      }
+      if (delegation.issued_at > delegation.not_after) {
+        return err({
+          code: "BindingMismatch",
+          message: "Delegation certificate issued_at must be <= not_after",
+          artifactDigest,
+          field: "delegation.issued_at",
+        });
+      }
+      if (delegation.not_after - delegation.not_before > issuerAuth.maxTtlMs) {
+        return err({
+          code: "InsufficientRole",
+          message: `Delegation certificate TTL (${delegation.not_after - delegation.not_before} ms) exceeds issuer maxTtlMs (${issuerAuth.maxTtlMs} ms)`,
+          artifactDigest,
+          signerId: delegation.issuer_id,
+          kind: artifact.kind,
+        });
+      }
+
+      for (const certKind of delegation.allowed_kinds) {
+        if (!issuerAuth.allowedKinds.includes(certKind)) {
+          return err({
+            code: "InsufficientRole",
+            message: `Delegation certificate kind "${certKind}" exceeds issuer allowedKinds [${issuerAuth.allowedKinds.join(", ")}]`,
+            artifactDigest,
+            signerId: delegation.issuer_id,
+            kind: artifact.kind,
+          });
+        }
+      }
+      if (!delegation.allowed_kinds.includes(artifact.kind as DelegatableArtifactKind)) {
+        return err({
+          code: "InsufficientRole",
+          message: `Delegated signer "${delegation.delegate_id}" is not authorized for artifact kind "${artifact.kind}" (allowed: [${delegation.allowed_kinds.join(", ")}])`,
+          artifactDigest,
+          signerId: delegation.delegate_id,
+          kind: artifact.kind,
+        });
+      }
+
+      // Path prefix attenuation (segment-safe)
+      if (issuerAuth.allowedPathPrefixes !== undefined) {
+        if (
+          delegation.allowed_path_prefixes === undefined ||
+          delegation.allowed_path_prefixes.length === 0
+        ) {
+          return err({
+            code: "InsufficientRole",
+            message: `Delegation certificate must specify allowed_path_prefixes within issuer bounds [${issuerAuth.allowedPathPrefixes.join(", ")}]`,
+            artifactDigest,
+            signerId: delegation.issuer_id,
+            kind: artifact.kind,
+          });
+        }
+        for (const certPrefix of delegation.allowed_path_prefixes) {
+          const covered = issuerAuth.allowedPathPrefixes.some((parentPrefix) =>
+            isPathPrefixWithin(certPrefix, parentPrefix),
+          );
+          if (!covered) {
+            return err({
+              code: "InsufficientRole",
+              message: `Delegation certificate path prefix "${certPrefix}" exceeds issuer allowedPathPrefixes [${issuerAuth.allowedPathPrefixes.join(", ")}]`,
+              artifactDigest,
+              signerId: delegation.issuer_id,
+              kind: artifact.kind,
+            });
+          }
+        }
+      }
+
+      if (
+        artifact.kind === "stage" &&
+        (delegation.allowed_path_prefixes !== undefined ||
+          issuerAuth.allowedPathPrefixes !== undefined)
+      ) {
+        if (stageChangedPaths === undefined) {
+          const baseTree = resolveTreeAtArtifactFromContext(ctx, artifact.base_commit);
+          stageChangedPaths = diffTrees(baseTree, artifact.tree).entries.map(
+            (e) => e.path,
+          );
+        }
+        for (const changedPath of stageChangedPaths) {
+          if (delegation.allowed_path_prefixes !== undefined) {
+            const matchedCert = delegation.allowed_path_prefixes.some((prefix) =>
+              matchesPathPrefix(changedPath, prefix),
+            );
+            if (!matchedCert) {
+              return err({
+                code: "InsufficientRole",
+                message: `Delegated stage modifies path "${changedPath}" outside certificate allowed_path_prefixes [${delegation.allowed_path_prefixes.join(", ")}]`,
+                artifactDigest,
+                signerId: delegation.delegate_id,
+                kind: artifact.kind,
+              });
+            }
+          }
+          if (issuerAuth.allowedPathPrefixes !== undefined) {
+            const matchedIssuer = issuerAuth.allowedPathPrefixes.some((prefix) =>
+              matchesPathPrefix(changedPath, prefix),
+            );
+            if (!matchedIssuer) {
+              return err({
+                code: "InsufficientRole",
+                message: `Delegated stage modifies path "${changedPath}" outside issuer allowedPathPrefixes [${issuerAuth.allowedPathPrefixes.join(", ")}]`,
+                artifactDigest,
+                signerId: delegation.issuer_id,
+                kind: artifact.kind,
+              });
+            }
+          }
+        }
+      }
+
+      // Target ref attenuation
+      if (issuerAuth.allowedTargetRefs !== undefined) {
+        if (
+          delegation.allowed_target_refs === undefined ||
+          delegation.allowed_target_refs.length === 0
+        ) {
+          return err({
+            code: "InsufficientRole",
+            message: `Delegation certificate must specify allowed_target_refs within issuer bounds [${issuerAuth.allowedTargetRefs.join(", ")}]`,
+            artifactDigest,
+            signerId: delegation.issuer_id,
+            kind: artifact.kind,
+          });
+        }
+        for (const certRef of delegation.allowed_target_refs) {
+          if (!issuerAuth.allowedTargetRefs.includes(certRef)) {
+            return err({
+              code: "InsufficientRole",
+              message: `Delegation certificate target ref "${certRef}" exceeds issuer allowedTargetRefs [${issuerAuth.allowedTargetRefs.join(", ")}]`,
+              artifactDigest,
+              signerId: delegation.issuer_id,
+              kind: artifact.kind,
+            });
+          }
+        }
+      }
+
+      if (artifact.kind === "stage") {
+        if (delegation.allowed_target_refs !== undefined) {
+          if (
+            artifact.target_ref === undefined ||
+            !delegation.allowed_target_refs.includes(artifact.target_ref)
+          ) {
+            return err({
+              code: "InsufficientRole",
+              message: `Delegated stage target_ref "${String(artifact.target_ref)}" is not permitted by certificate allowed_target_refs [${delegation.allowed_target_refs.join(", ")}]`,
+              artifactDigest,
+              signerId: delegation.delegate_id,
+              kind: artifact.kind,
+              ...(artifact.target_ref !== undefined ? { ref: artifact.target_ref } : {}),
+            });
+          }
+        }
+        if (issuerAuth.allowedTargetRefs !== undefined) {
+          if (
+            artifact.target_ref === undefined ||
+            !issuerAuth.allowedTargetRefs.includes(artifact.target_ref)
+          ) {
+            return err({
+              code: "InsufficientRole",
+              message: `Delegated stage target_ref "${String(artifact.target_ref)}" is not permitted by issuer allowedTargetRefs [${issuerAuth.allowedTargetRefs.join(", ")}]`,
+              artifactDigest,
+              signerId: delegation.issuer_id,
+              kind: artifact.kind,
+              ...(artifact.target_ref !== undefined ? { ref: artifact.target_ref } : {}),
+            });
+          }
+        }
+      }
+
+      // 6. Certificate validity & causal monotonicity
+      if (delegation.issued_at > artifact.signed_at) {
+        return err({
+          code: "BindingMismatch",
+          message: `Causal monotonicity violated: delegation issued_at (${delegation.issued_at}) > artifact signed_at (${artifact.signed_at})`,
+          artifactDigest,
+          field: "delegation.issued_at",
+          expected: `<=${artifact.signed_at}`,
+          actual: String(delegation.issued_at),
+        });
+      }
+      if (
+        artifact.signed_at < delegation.not_before ||
+        artifact.signed_at > delegation.not_after
+      ) {
+        return err({
+          code: "KeyExpired",
+          message: `Delegation certificate for "${delegation.delegate_id}" is outside its validity window [${delegation.not_before}, ${delegation.not_after}] at signed_at ${artifact.signed_at}`,
+          artifactDigest,
+          signerId: delegation.delegate_id,
+          timestamp: artifact.signed_at,
+          notBefore: delegation.not_before,
+          notAfter: delegation.not_after,
+        });
+      }
+      if (
+        clockNow !== undefined &&
+        (clockNow < delegation.not_before || clockNow > delegation.not_after)
+      ) {
+        return err({
+          code: "KeyExpired",
+          message: `Delegation certificate for "${delegation.delegate_id}" is outside its validity window [${delegation.not_before}, ${delegation.not_after}] at live host clock ${clockNow}`,
+          artifactDigest,
+          signerId: delegation.delegate_id,
+          timestamp: clockNow,
+          notBefore: delegation.not_before,
+          notAfter: delegation.not_after,
+        });
+      }
+
+      // 7. Cryptographic verification of issuer_signature over certDigest, then delegate signature over artifactDigest
+      const certDigestRes = await computeDelegationCertDigest(
+        delegation,
+        ports.crypto,
+      );
+      if (!certDigestRes.ok) {
+        return certDigestRes;
+      }
+      const certDigest = certDigestRes.value;
+
+      const issuerSig = delegation.issuer_signature;
+      if (issuerSig.algorithm !== issuer.algorithm) {
+        return err({
+          code: "BindingMismatch",
+          message: `Delegation issuer_signature algorithm "${issuerSig.algorithm}" does not match registered algorithm "${issuer.algorithm}" for "${delegation.issuer_id}"`,
+          artifactDigest,
+          field: "delegation.issuer_signature.algorithm",
+          expected: issuer.algorithm,
+          actual: issuerSig.algorithm,
+        });
+      }
+
+      if (issuerSig.algorithm === "ed25519") {
+        const issuerEdRes = await verifyEd25519(
+          issuer.public_key as string | Ed25519PublicKeyJwk,
+          certDigest,
+          issuerSig.signature,
+          ports.crypto,
+        );
+        if (!issuerEdRes.ok) {
+          return issuerEdRes;
+        }
+        if (!issuerEdRes.value) {
+          return err({
+            code: "BindingMismatch",
+            message: `Delegation certificate Ed25519 issuer_signature verification failed for issuer "${delegation.issuer_id}"`,
+            artifactDigest,
+            field: "delegation.issuer_signature",
+          });
+        }
+      } else {
+        if (
+          issuer.credential_id !== undefined &&
+          issuerSig.credential_id !== undefined &&
+          issuer.credential_id !== issuerSig.credential_id
+        ) {
+          return err({
+            code: "BindingMismatch",
+            message: `WebAuthn credential_id mismatch for delegation issuer "${delegation.issuer_id}"`,
+            artifactDigest,
+            field: "delegation.issuer_signature.credential_id",
+            expected: issuer.credential_id,
+            actual: issuerSig.credential_id,
+          });
+        }
+        const issuerWaRes = await verifyWebAuthnAssertion(
+          {
+            artifactDigest: certDigest,
+            rpId,
+            allowedOrigins,
+            publicKey: issuer.public_key as string | EcdsaP256PublicKeyJwk,
+            authenticatorData: issuerSig.authenticator_data,
+            clientDataJSON: issuerSig.client_data_json,
+            signature: issuerSig.signature,
+            deviceBoundOnly: effectivePolicy.deviceBoundOnly === true,
+            expectedOrigin: options?.expectedOrigin,
+            signerId: delegation.issuer_id,
+          },
+          ports.crypto,
+        );
+        if (!issuerWaRes.ok) {
+          return issuerWaRes;
+        }
+      }
+
+      const delegateEdRes = await verifyEd25519(
+        delegation.delegate_public_key,
+        artifactDigest,
+        sig.signature,
+        ports.crypto,
+      );
+      if (!delegateEdRes.ok) {
+        return delegateEdRes;
+      }
+      if (!delegateEdRes.value) {
+        return err({
+          code: "BindingMismatch",
+          message: `Delegated Ed25519 signature verification failed for delegate "${delegation.delegate_id}"`,
+          artifactDigest,
+          field: "signatures",
+        });
+      }
+
+      const delegateKeyFp = canonicalPublicKeyFingerprint(
+        "ed25519",
+        delegation.delegate_public_key,
+      );
+      if (!delegateKeyFp.ok) {
+        return delegateKeyFp;
+      }
+      verifiedSigners.add(sig.signer_id);
+      verifiedEntries.push({
+        signerId: sig.signer_id,
+        keyFp: delegateKeyFp.value,
+        roles: [],
+      });
+      if (verifiedDelegation === undefined) {
+        verifiedDelegation = {
+          issuerId: delegation.issuer_id,
+          delegateId: delegation.delegate_id,
+          certDigest,
+          ...(delegation.claims !== undefined ? { claims: delegation.claims } : {}),
+        };
+      }
+      continue;
+    }
+
     const signer = getOwn(effectivePolicy.signers, sig.signer_id);
     if (!signer) {
       return err({
@@ -1413,8 +2116,12 @@ async function verifyArtifactCore(
       });
     }
 
-    // Role check
-    if (!hasAnyRole(signer.roles, requiredRoles)) {
+    // Role check (also allows emergencyRevocation roles for strictly monotonic emergency revocations)
+    const hasPolicyOrKindRole = hasAnyRole(signer.roles, requiredRoles);
+    const hasEmergencyRole =
+      emergencyRevocationRule !== undefined &&
+      hasAnyRole(signer.roles, emergencyRevocationRule.roles);
+    if (!hasPolicyOrKindRole && !hasEmergencyRole) {
       return err({
         code: "InsufficientRole",
         message: `Signer "${sig.signer_id}" lacks required role [${requiredRoles.join(", ")}] for "${artifact.kind}"`,
@@ -1527,39 +2234,80 @@ async function verifyArtifactCore(
       return signerKeyFp;
     }
     verifiedSigners.add(sig.signer_id);
-    verifiedSignerKeys.set(sig.signer_id, signerKeyFp.value);
+    verifiedEntries.push({
+      signerId: sig.signer_id,
+      keyFp: signerKeyFp.value,
+      roles: signer.roles,
+    });
   }
 
   // 6. V6 — Quorum distinctness (by both signer_id and canonical key fingerprint) & distinctFromAuthor enforcement
-  const stageAuthorIdSet = new Set<string>(stageAuthorIds);
-  const eligibleKeyFingerprints = new Set<string>();
-  let excludedAuthor = false;
-  for (const [signerId, keyFp] of verifiedSignerKeys.entries()) {
-    if (
-      distinctFromAuthor &&
-      (stageAuthorIdSet.has(signerId) || stageAuthorKeyFingerprints.has(keyFp))
-    ) {
-      excludedAuthor = true;
-      continue;
+  if (emergencyRevocationRule !== undefined) {
+    const policyQuorumKeys = new Set<string>();
+    const emergencyQuorumKeys = new Set<string>();
+    for (const ve of verifiedEntries) {
+      if (hasAnyRole(ve.roles, requiredRoles)) {
+        policyQuorumKeys.add(ve.keyFp);
+      }
+      if (hasAnyRole(ve.roles, emergencyRevocationRule.roles)) {
+        emergencyQuorumKeys.add(ve.keyFp);
+      }
     }
-    eligibleKeyFingerprints.add(keyFp);
-  }
+    const satisfied =
+      policyQuorumKeys.size >= requiredQuorumK ||
+      emergencyQuorumKeys.size >= emergencyRevocationRule.k;
+    if (!satisfied) {
+      const useEmergencyMetrics =
+        emergencyQuorumKeys.size > 0 && policyQuorumKeys.size === 0;
+      const reqK = useEmergencyMetrics
+        ? emergencyRevocationRule.k
+        : requiredQuorumK;
+      const achK = useEmergencyMetrics
+        ? emergencyQuorumKeys.size
+        : policyQuorumKeys.size;
+      return err({
+        code: "QuorumNotMet",
+        message: `Quorum requires ${reqK} distinct authorized signer(s); got ${achK}`,
+        artifactDigest,
+        required: reqK,
+        achieved: achK,
+        reason:
+          artifact.signatures.length >= reqK
+            ? "duplicate_signer_ids"
+            : "insufficient_signatures",
+      });
+    }
+  } else {
+    const eligibleKeyFingerprints = new Set<string>();
+    let excludedAuthor = false;
+    for (const ve of verifiedEntries) {
+      if (
+        distinctFromAuthor &&
+        (stageAuthorIdSet.has(ve.signerId) ||
+          stageAuthorKeyFingerprints.has(ve.keyFp))
+      ) {
+        excludedAuthor = true;
+        continue;
+      }
+      eligibleKeyFingerprints.add(ve.keyFp);
+    }
 
-  if (eligibleKeyFingerprints.size < requiredQuorumK) {
-    return err({
-      code: "QuorumNotMet",
-      message: excludedAuthor
-        ? `Promotion quorum requires ${requiredQuorumK} distinct signer(s) excluding stage author; got ${eligibleKeyFingerprints.size}`
-        : `Quorum requires ${requiredQuorumK} distinct authorized signer(s); got ${eligibleKeyFingerprints.size}`,
-      artifactDigest,
-      required: requiredQuorumK,
-      achieved: eligibleKeyFingerprints.size,
-      reason: excludedAuthor
-        ? "distinctFromAuthor"
-        : artifact.signatures.length >= requiredQuorumK
-          ? "duplicate_signer_ids"
-          : "insufficient_signatures",
-    });
+    if (eligibleKeyFingerprints.size < requiredQuorumK) {
+      return err({
+        code: "QuorumNotMet",
+        message: excludedAuthor
+          ? `Promotion quorum requires ${requiredQuorumK} distinct signer(s) excluding stage author; got ${eligibleKeyFingerprints.size}`
+          : `Quorum requires ${requiredQuorumK} distinct authorized signer(s); got ${eligibleKeyFingerprints.size}`,
+        artifactDigest,
+        required: requiredQuorumK,
+        achieved: eligibleKeyFingerprints.size,
+        reason: excludedAuthor
+          ? "distinctFromAuthor"
+          : artifact.signatures.length >= requiredQuorumK
+            ? "duplicate_signer_ids"
+            : "insufficient_signatures",
+      });
+    }
   }
 
   const entry: VerifiedArtifactEntry = {
@@ -1567,6 +2315,9 @@ async function verifyArtifactCore(
     digest: artifactDigest,
     artifact,
     verifiedSigners: Array.from(verifiedSigners),
+    ...(verifiedDelegation !== undefined
+      ? { delegation: verifiedDelegation }
+      : {}),
   };
 
   return ok({

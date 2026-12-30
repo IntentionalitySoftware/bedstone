@@ -17,6 +17,7 @@ import {
   type StageProjection,
   type TicketProjection,
   type TreeDiff,
+  type VerifiedDelegationAttribution,
   type VerifyOptions,
 } from "@bedstone/core";
 import type { CliIo } from "./io.js";
@@ -73,6 +74,7 @@ export interface RemoteHistoryEntry {
   readonly summary: string;
   readonly message?: string;
   readonly signers: readonly string[];
+  readonly delegation?: VerifiedDelegationAttribution;
   readonly stageId?: string;
   readonly baseCommit?: string;
   readonly stageDigest?: string;

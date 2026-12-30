@@ -93,11 +93,11 @@ export async function runInspectCommand(
       ];
       if (policy) {
         lines.push(
-          `  policy (promotion quorum k=${policy.promotionQuorum.k}${policy.promotionQuorum.distinctFromAuthor ? ", distinctFromAuthor" : ""}):`,
+          `  policy (promotion quorum k=${policy.promotionQuorum.k}${policy.promotionQuorum.distinctFromAuthor ? ", distinctFromAuthor" : ""}${policy.emergencyRevocation ? `, emergencyRevocation k=${policy.emergencyRevocation.k} [${policy.emergencyRevocation.roles.join(",")}]` : ""}):`,
         );
         for (const s of policy.signers) {
           lines.push(
-            `    ${s.id} (${s.algorithm}) [${s.roles.join(", ")}]${s.revoked ? " REVOKED" : ""}`,
+            `    ${s.id} (${s.algorithm}) [${s.roles.join(", ")}]${s.revoked ? " REVOKED" : ""}${s.delegation ? ` delegate=[${s.delegation.allowedKinds.join(",")}] maxTtl=${s.delegation.maxTtlMs}ms` : ""}`,
           );
         }
       }
@@ -125,6 +125,15 @@ export async function runInspectCommand(
   const alerts = Object.values(state.alerts);
   const openAlerts = alerts.filter((a) => !a.resolved);
 
+  const delegations = state.artifacts
+    .filter((e) => e.delegation !== undefined)
+    .map((e) => ({
+      seq: e.seq,
+      digest: e.digest,
+      kind: e.artifact.kind,
+      ...e.delegation!,
+    }));
+
   const counts = {
     artifacts: state.artifacts.length,
     blobs: blobCount,
@@ -136,6 +145,7 @@ export async function runInspectCommand(
     alerts: alerts.length,
     openAlerts: openAlerts.length,
     approvals: state.approvals.length,
+    delegatedArtifacts: delegations.length,
   };
 
   const data = {
@@ -149,13 +159,14 @@ export async function runInspectCommand(
     refs: state.refs,
     heads: state.refs,
     activePolicy: policy,
+    ...(delegations.length > 0 ? { delegations } : {}),
     counts,
     projectionDigest,
   };
 
   const signerLines = policy.signers.map(
     (s) =>
-      `    ${s.id} (${s.algorithm}) [${s.roles.join(", ")}]${s.revoked ? " REVOKED" : ""}`,
+      `    ${s.id} (${s.algorithm}) [${s.roles.join(", ")}]${s.revoked ? " REVOKED" : ""}${s.delegation ? ` delegate=[${s.delegation.allowedKinds.join(",")}] maxTtl=${s.delegation.maxTtlMs}ms` : ""}`,
   );
 
   const human = [
@@ -169,10 +180,19 @@ export async function runInspectCommand(
     ...Object.entries(state.refs)
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([r, d]) => `    ${r}: ${d}`),
-    `  policy (promotion quorum k=${policy.promotionQuorum.k}${policy.promotionQuorum.distinctFromAuthor ? ", distinctFromAuthor" : ""}):`,
+    `  policy (promotion quorum k=${policy.promotionQuorum.k}${policy.promotionQuorum.distinctFromAuthor ? ", distinctFromAuthor" : ""}${policy.emergencyRevocation ? `, emergencyRevocation k=${policy.emergencyRevocation.k} [${policy.emergencyRevocation.roles.join(",")}]` : ""}):`,
     ...signerLines,
+    ...(delegations.length > 0
+      ? [
+          `  delegations (${delegations.length}):`,
+          ...delegations.map(
+            (d) =>
+              `    #${d.seq} ${d.digest.slice(0, 12)} [${d.kind}] ${d.delegateId} <- ${d.issuerId} (cert=${d.certDigest.slice(0, 12)})`,
+          ),
+        ]
+      : []),
     `  counts (ref=${ref}):`,
-    `    artifacts=${counts.artifacts} files=${counts.files} stages=${counts.stages} (open=${counts.openStages}) tickets=${counts.tickets} notes=${counts.notes} alerts=${counts.alerts} (open=${counts.openAlerts}) approvals=${counts.approvals}`,
+    `    artifacts=${counts.artifacts} files=${counts.files} stages=${counts.stages} (open=${counts.openStages}) tickets=${counts.tickets} notes=${counts.notes} alerts=${counts.alerts} (open=${counts.openAlerts}) approvals=${counts.approvals} delegated=${counts.delegatedArtifacts}`,
   ].join("\n");
 
   return ok({ data, human });

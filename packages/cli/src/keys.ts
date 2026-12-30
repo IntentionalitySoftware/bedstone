@@ -1,5 +1,5 @@
 import { constants as fsConstants } from "node:fs";
-import { lstat, mkdir, open, readFile } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import {
   base64UrlToBytes,
@@ -7,10 +7,12 @@ import {
   err,
   generateEd25519KeyPair,
   ok,
+  validateDelegationCertificate,
   validateSignature,
   validateSignerPublicKey,
   type ArtifactSignature,
   type BedstoneError,
+  type DelegationCertificate,
   type Ed25519PublicKeyJwk,
   type KeyAlgorithm,
   type Result,
@@ -360,4 +362,135 @@ export async function loadSignatureFiles(
     }
   }
   return ok(signatures);
+}
+
+export async function loadDelegationCertFile(
+  certPath: string,
+  cwd: string,
+): Promise<Result<DelegationCertificate, BedstoneError>> {
+  const abs = resolve(cwd, certPath);
+  let content: string;
+  try {
+    content = await readFile(abs, "utf8");
+  } catch {
+    return err({
+      code: "InvalidManifest",
+      message: `Unable to read delegation certificate file "${abs}"`,
+    });
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    return err({
+      code: "InvalidManifest",
+      message: `Invalid JSON in delegation certificate file "${abs}"`,
+    });
+  }
+  return validateDelegationCertificate(parsed, "delegation");
+}
+
+export async function writeFileAtomicNoFollow(
+  outPath: string,
+  content: string,
+  options?: { readonly mode?: number; readonly label?: string },
+): Promise<Result<string, BedstoneError>> {
+  const abs = resolve(outPath);
+  const label = options?.label ?? "file";
+  const mode = options?.mode ?? 0o644;
+  try {
+    const existing = await lstat(abs);
+    if (existing.isSymbolicLink()) {
+      return err({
+        code: "InvalidManifest",
+        message: `Refusing to write ${label} to symlink "${abs}"`,
+      });
+    }
+    if (existing.isDirectory()) {
+      return err({
+        code: "InvalidManifest",
+        message: `Refusing to write ${label} to directory "${abs}"`,
+      });
+    }
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT") {
+      return err({
+        code: "InvalidManifest",
+        message: `Unable to inspect ${label} output path "${abs}": ${e instanceof Error ? e.message : String(e)}`,
+      });
+    }
+  }
+
+  const parentDir = dirname(abs);
+  await mkdir(parentDir, { recursive: true });
+  const randBytes = new Uint8Array(8);
+  globalThis.crypto.getRandomValues(randBytes);
+  const suffix = bytesToBase64Url(randBytes);
+  const tmpPath = join(parentDir, `.bedstone-tmp-${process.pid}-${suffix}`);
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(
+      tmpPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow,
+      mode,
+    );
+  } catch (e) {
+    return err({
+      code: "InvalidManifest",
+      message: `Unable to create temporary ${label} "${tmpPath}": ${e instanceof Error ? e.message : String(e)}`,
+    });
+  }
+
+  try {
+    await handle.writeFile(content, "utf8");
+    try {
+      await handle.chmod(mode);
+    } catch {
+      // best-effort on platforms without POSIX chmod
+    }
+  } catch (e) {
+    await handle.close().catch(() => {});
+    await unlink(tmpPath).catch(() => {});
+    return err({
+      code: "InvalidManifest",
+      message: `Failed writing ${label} "${abs}": ${e instanceof Error ? e.message : String(e)}`,
+    });
+  }
+  await handle.close();
+
+  // Re-verify target is not a symlink or directory immediately before atomic rename
+  try {
+    const latest = await lstat(abs);
+    if (latest.isSymbolicLink() || latest.isDirectory()) {
+      await unlink(tmpPath).catch(() => {});
+      return err({
+        code: "InvalidManifest",
+        message: `Refusing to overwrite ${latest.isSymbolicLink() ? "symlink" : "directory"} "${abs}"`,
+      });
+    }
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT") {
+      await unlink(tmpPath).catch(() => {});
+      return err({
+        code: "InvalidManifest",
+        message: `Unable to verify ${label} output path "${abs}": ${e instanceof Error ? e.message : String(e)}`,
+      });
+    }
+  }
+
+  try {
+    await rename(tmpPath, abs);
+  } catch (e) {
+    await unlink(tmpPath).catch(() => {});
+    return err({
+      code: "InvalidManifest",
+      message: `Failed to finalize ${label} "${abs}": ${e instanceof Error ? e.message : String(e)}`,
+    });
+  }
+
+  return ok(abs);
 }

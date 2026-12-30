@@ -14,10 +14,12 @@ export {
 export {
   createLocalEd25519Key,
   isValidKeyId,
+  loadDelegationCertFile,
   loadLocalEd25519Key,
   loadSignatureFiles,
   sanitizeKeyFileName,
   saveLocalEd25519Key,
+  writeFileAtomicNoFollow,
   type LoadedEd25519Key,
   type LocalEd25519KeyFile,
 } from "./keys.js";

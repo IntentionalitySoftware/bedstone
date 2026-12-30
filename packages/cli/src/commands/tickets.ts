@@ -174,8 +174,14 @@ export async function runTicketsCommand(
       ...(ticket.linkedDigests.length > 0
         ? [`  linked:   ${ticket.linkedDigests.join(", ")}`]
         : []),
+      ...(ticket.delegation
+        ? [
+            `  delegation: issuer=${ticket.delegation.issuerId} delegate=${ticket.delegation.delegateId} cert=${ticket.delegation.certDigest.slice(0, 12)}`,
+          ]
+        : []),
       ...ticket.comments.map(
-        (c) => `  comment (${c.authorIds.join(",")}): ${c.body}`,
+        (c) =>
+          `  comment (${c.authorIds.join(",")}${c.delegation ? ` via ${c.delegation.issuerId}` : ""}): ${c.body}`,
       ),
     ];
     return ok({ data, human: lines.join("\n") });
@@ -190,6 +196,7 @@ export async function runTicketsCommand(
     field: { type: "string", multiple: true },
     link: { type: "string", multiple: true },
     key: { type: "string", multiple: true },
+    cert: { type: "string" },
     "signature-file": { type: "string", multiple: true },
     parent: { type: "string" },
     "policy-ref": { type: "string" },
@@ -294,6 +301,7 @@ export async function runTicketsCommand(
     unsigned,
     keySpecs: parseCommaOrRepeatList(values["key"]),
     signatureFiles: parseStringList(values["signature-file"]),
+    ...(typeof values["cert"] === "string" ? { certPath: values["cert"] } : {}),
     repo,
     globals,
     io,
@@ -306,6 +314,9 @@ export async function runTicketsCommand(
     digest: committed.value.digest,
     ticketId,
     signers: committed.value.signers,
+    ...(committed.value.delegation !== undefined
+      ? { delegation: committed.value.delegation }
+      : {}),
     ticket: updatedTicket,
   };
   const human = `Appended ticket_delta ${committed.value.digest} for ${ticketId} [${updatedTicket.status}]`;

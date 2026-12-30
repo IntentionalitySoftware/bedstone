@@ -30,6 +30,7 @@ import {
   type SignedArtifact,
   type StageProjection,
   type VerifiedArtifactEntry,
+  type VerifiedDelegationAttribution,
   type VerifiedRepoState,
 } from "@bedstone/core";
 import {
@@ -779,6 +780,37 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     return tree;
   }
 
+  private readArtifactDelegationByDigestSync(
+    digest: string,
+  ): VerifiedDelegationAttribution | undefined {
+    const row = this.sql
+      .exec<{
+        issuer_id: string;
+        delegate_id: string;
+        cert_digest: string;
+        claims_json: string | null;
+      }>(
+        "SELECT issuer_id, delegate_id, cert_digest, claims_json FROM artifact_delegations WHERE artifact_digest = ? LIMIT 1",
+        digest,
+      )
+      .toArray()[0];
+    if (!row) return undefined;
+    try {
+      const claims =
+        row.claims_json !== null
+          ? (JSON.parse(row.claims_json) as Readonly<Record<string, string>>)
+          : undefined;
+      return {
+        issuerId: row.issuer_id,
+        delegateId: row.delegate_id,
+        certDigest: row.cert_digest,
+        ...(claims !== undefined ? { claims } : {}),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
   private readArtifactEntryByDigestSync(
     digest: string,
   ): VerifiedArtifactEntry | undefined {
@@ -796,11 +828,13 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const verifiedSigners = Array.from(
       new Set(valRes.value.signatures.map((s) => s.signer_id)),
     );
+    const delegation = this.readArtifactDelegationByDigestSync(row.digest);
     return {
       seq: row.seq,
       digest: row.digest,
       artifact: valRes.value,
       verifiedSigners,
+      ...(delegation !== undefined ? { delegation } : {}),
     };
   }
 
@@ -825,6 +859,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       }>("SELECT * FROM stages WHERE digest = ? LIMIT 1", digest)
       .toArray()[0];
     if (!s) return undefined;
+    const delegation = this.readArtifactDelegationByDigestSync(s.digest);
     try {
       return {
         digest: s.digest,
@@ -842,6 +877,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         ...(s.promoted_by_digest !== null
           ? { promotedByDigest: s.promoted_by_digest }
           : {}),
+        ...(delegation !== undefined ? { delegation } : {}),
       };
     } catch {
       return undefined;
@@ -1704,6 +1740,9 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             kind: artifact.kind,
             ...(event.ref !== undefined ? { ref: event.ref } : {}),
             verifiedSigners: entry.verifiedSigners,
+            ...(entry.delegation !== undefined
+              ? { delegation: entry.delegation }
+              : {}),
             event,
           });
         },
@@ -2280,6 +2319,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       const signers = Array.from(
         new Set(artifact.signatures.map((s) => s.signer_id)),
       );
+      const delegation = this.readArtifactDelegationByDigestSync(row.digest);
       return ok({
         seq: row.seq,
         digest: row.digest,
@@ -2293,6 +2333,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         summary: buildArtifactSummary(artifact),
         ...(message !== undefined ? { message } : {}),
         signers,
+        ...(delegation !== undefined ? { delegation } : {}),
         ...(artifact.kind === "stage"
           ? { stageId: artifact.stage_id, baseCommit: artifact.base_commit }
           : {}),
@@ -3179,6 +3220,10 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         this.sql.exec("DELETE FROM artifacts WHERE digest = ?", digest);
         this.sql.exec(
           "DELETE FROM artifact_policies WHERE artifact_digest = ?",
+          digest,
+        );
+        this.sql.exec(
+          "DELETE FROM artifact_delegations WHERE artifact_digest = ?",
           digest,
         );
         this.sql.exec(

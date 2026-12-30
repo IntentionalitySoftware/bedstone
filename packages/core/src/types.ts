@@ -14,6 +14,23 @@ export const ARTIFACT_KINDS = [
 
 export type ArtifactKind = (typeof ARTIFACT_KINDS)[number];
 
+export const DELEGATABLE_ARTIFACT_KINDS = [
+  "stage",
+  "ticket_delta",
+  "note",
+  "alert",
+] as const;
+
+export type DelegatableArtifactKind =
+  (typeof DELEGATABLE_ARTIFACT_KINDS)[number];
+
+export interface DelegationAuthority {
+  readonly allowedKinds: readonly DelegatableArtifactKind[];
+  readonly maxTtlMs: number;
+  readonly allowedPathPrefixes?: readonly string[];
+  readonly allowedTargetRefs?: readonly string[];
+}
+
 export const ROLES = [
   "promoter",
   "steward",
@@ -97,12 +114,19 @@ export interface SignerEntry {
   readonly revoked?: boolean;
   /** Optional epoch ms revocation timestamp. */
   readonly revokedAt?: number;
+  /** Optional explicit 1-hop delegation issuer authority (never implied by roles). */
+  readonly delegation?: DelegationAuthority;
 }
 
 export interface QuorumRule {
   readonly k: number;
   readonly roles?: readonly Role[];
   readonly distinctFromAuthor?: boolean;
+}
+
+export interface EmergencyRevocationRule {
+  readonly k: number;
+  readonly roles: readonly Role[];
 }
 
 export interface PathRule {
@@ -114,6 +138,7 @@ export interface Policy {
   readonly signers: Readonly<Record<string, SignerEntry>>;
   readonly promotionQuorum: QuorumRule;
   readonly policyQuorum?: QuorumRule;
+  readonly emergencyRevocation?: EmergencyRevocationRule;
   readonly protectedRefs?: readonly string[];
   readonly commitRolesByRef?: Readonly<Record<string, readonly Role[]>>;
   readonly pathRules?: readonly PathRule[];
@@ -140,7 +165,48 @@ export interface WebAuthnEs256Signature {
   readonly signature: string;
 }
 
-export type ArtifactSignature = Ed25519Signature | WebAuthnEs256Signature;
+export type DirectArtifactSignature = Ed25519Signature | WebAuthnEs256Signature;
+
+export interface DelegationCertificateUnsigned {
+  readonly format: typeof FORMAT_VERSION;
+  readonly type: "delegation_cert";
+  readonly bedstone_id: string;
+  readonly issuer_id: string;
+  readonly policy_ref: string;
+  readonly delegate_id: string;
+  readonly delegate_algorithm: "ed25519";
+  readonly delegate_public_key: string | Ed25519PublicKeyJwk;
+  readonly allowed_kinds: readonly DelegatableArtifactKind[];
+  readonly allowed_path_prefixes?: readonly string[];
+  readonly allowed_target_refs?: readonly string[];
+  readonly issued_at: number;
+  readonly not_before: number;
+  readonly not_after: number;
+  readonly claims?: Readonly<Record<string, string>>;
+}
+
+export interface DelegationCertificate extends DelegationCertificateUnsigned {
+  readonly issuer_signature: Ed25519Signature | WebAuthnEs256Signature;
+}
+
+export interface DelegatedEd25519Signature {
+  readonly algorithm: "delegated-ed25519";
+  readonly signer_id: string;
+  readonly delegation: DelegationCertificate;
+  readonly signature: string;
+}
+
+export type ArtifactSignature =
+  | Ed25519Signature
+  | WebAuthnEs256Signature
+  | DelegatedEd25519Signature;
+
+export interface VerifiedDelegationAttribution {
+  readonly issuerId: string;
+  readonly delegateId: string;
+  readonly certDigest: string;
+  readonly claims?: Readonly<Record<string, string>>;
+}
 
 export interface InceptionManifestUnsigned {
   readonly format: typeof FORMAT_VERSION;
@@ -309,6 +375,7 @@ export interface VerifiedArtifactEntry {
   readonly digest: string;
   readonly artifact: SignedArtifact;
   readonly verifiedSigners: readonly string[];
+  readonly delegation?: VerifiedDelegationAttribution;
 }
 
 export interface StageProjection {
@@ -325,6 +392,7 @@ export interface StageProjection {
   readonly targetRef?: string;
   readonly status: "open" | "promoted" | "superseded";
   readonly promotedByDigest?: string;
+  readonly delegation?: VerifiedDelegationAttribution;
 }
 
 export interface TicketComment {
@@ -332,6 +400,7 @@ export interface TicketComment {
   readonly authorIds: readonly string[];
   readonly body: string;
   readonly signedAt: number;
+  readonly delegation?: VerifiedDelegationAttribution;
 }
 
 export interface TicketProjection {
@@ -344,6 +413,7 @@ export interface TicketProjection {
   readonly deltas: readonly string[];
   readonly createdAt: number;
   readonly updatedAt: number;
+  readonly delegation?: VerifiedDelegationAttribution;
 }
 
 export interface NoteProjection {
@@ -355,6 +425,7 @@ export interface NoteProjection {
   readonly tags: readonly string[];
   readonly authorIds: readonly string[];
   readonly signedAt: number;
+  readonly delegation?: VerifiedDelegationAttribution;
 }
 
 export interface AlertProjection {
@@ -370,6 +441,7 @@ export interface AlertProjection {
   readonly resolvedByDigest?: string;
   readonly authorIds: readonly string[];
   readonly signedAt: number;
+  readonly delegation?: VerifiedDelegationAttribution;
 }
 
 export interface ApprovalProjection {

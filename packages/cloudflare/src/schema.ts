@@ -145,6 +145,15 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     policy_digest TEXT NOT NULL
   )`,
 
+  // Derived projection: verified 1-hop delegation attribution per delegated artifact
+  `CREATE TABLE IF NOT EXISTS artifact_delegations (
+    artifact_digest TEXT PRIMARY KEY,
+    issuer_id TEXT NOT NULL,
+    delegate_id TEXT NOT NULL,
+    cert_digest TEXT NOT NULL,
+    claims_json TEXT
+  )`,
+
   // Derived projection: FTS5 full-text search index over files, tickets, notes, alerts, stages
   `CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
     entity_kind,
@@ -175,6 +184,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS idx_files_sha256 ON files(sha256)`,
   `CREATE INDEX IF NOT EXISTS idx_stages_status ON stages(status)`,
   `CREATE INDEX IF NOT EXISTS idx_artifact_policies_policy_digest ON artifact_policies(policy_digest)`,
+  `CREATE INDEX IF NOT EXISTS idx_artifact_delegations_issuer_id ON artifact_delegations(issuer_id)`,
   `CREATE INDEX IF NOT EXISTS idx_outbox_undelivered ON event_outbox(delivered_at, id)`,
   `CREATE INDEX IF NOT EXISTS idx_uploaded_blobs_uploaded_at ON uploaded_blobs(uploaded_at)`,
 ];
