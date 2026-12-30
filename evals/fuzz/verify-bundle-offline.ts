@@ -3,6 +3,7 @@ import {
   decodeBundle,
   sha256Hex,
   utf8Encode,
+  verifyCheckpoint,
   verifyRepository,
 } from "../../packages/core/dist/index.js";
 
@@ -48,6 +49,31 @@ if (!verified.ok) {
   process.exit(0);
 }
 
+let checkpointVersion: number | undefined;
+let checkpointDigest: string | undefined;
+let permanentNonBranchCount: number | undefined;
+let permanentNonBranchDigest: string | undefined;
+
+if (decoded.value.checkpoint !== undefined) {
+  const cpRes = await verifyCheckpoint(
+    {
+      checkpoint: decoded.value.checkpoint,
+      state: verified.value,
+    },
+    { mode: "offline" },
+  );
+  if (!cpRes.ok) {
+    process.stdout.write(
+      JSON.stringify({ ok: false, stage: "checkpoint", error: cpRes.error }),
+    );
+    process.exit(0);
+  }
+  checkpointVersion = cpRes.value.checkpoint.checkpoint_version;
+  checkpointDigest = cpRes.value.checkpointDigest;
+  permanentNonBranchCount = cpRes.value.checkpoint.permanent_non_branch_count;
+  permanentNonBranchDigest = cpRes.value.checkpoint.permanent_non_branch_digest;
+}
+
 const canon = canonicalizeJcs(verified.value);
 if (!canon.ok) {
   process.stdout.write(JSON.stringify({ ok: false, stage: "canonicalize", error: canon.error }));
@@ -61,5 +87,9 @@ process.stdout.write(
     artifactCount: verified.value.artifacts.length,
     blobCount: decoded.value.blobs.size,
     stateSha,
+    ...(checkpointVersion !== undefined ? { checkpointVersion } : {}),
+    ...(checkpointDigest !== undefined ? { checkpointDigest } : {}),
+    ...(permanentNonBranchCount !== undefined ? { permanentNonBranchCount } : {}),
+    ...(permanentNonBranchDigest !== undefined ? { permanentNonBranchDigest } : {}),
   }),
 );

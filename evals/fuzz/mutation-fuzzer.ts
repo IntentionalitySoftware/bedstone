@@ -3,22 +3,34 @@ import { fileURLToPath } from "node:url";
 import {
   base64UrlToBytes,
   BEDSTONE_ERROR_CODES,
+  buildUnsignedCheckpoint,
   bytesToBase64Url,
   canonicalizeJcs,
+  computeCheckpointDigest,
   computeTreeDigest,
   createMemoryBlobStore,
   decodeBundle,
   derToP1363Signature,
   digestManifest,
   encodeBundle,
+  FORMAT_VERSION,
   formatBedstoneId,
+  hexToBytes,
   parseStrictCanonicalJson,
   sha256Hex,
+  signArtifactWithDelegation,
+  signCheckpoint,
+  signDelegationCertificate,
   utf8Encode,
   validateSignedArtifact,
   verifyArtifact,
+  verifyCheckpoint,
   verifyRepository,
   verifyWebAuthnAssertion,
+  type CheckpointUnsigned,
+  type DelegationCertificateUnsigned,
+  type PinnedCheckpoint,
+  type SignedCheckpoint,
   type AlertManifestUnsigned,
   type ApprovalManifestUnsigned,
   type BedstoneError,
@@ -42,6 +54,7 @@ import {
 } from "../shared/crypto-fixtures.js";
 import { hasCliFlag, parseCliFlagInt, SeededPrng } from "../shared/prng.js";
 import { formatMarkdownTable, round2 } from "../shared/stats.js";
+import { ED25519_LOW_ORDER_HEX } from "./v02-differential-cases.js";
 
 const VALID_ERROR_CODES = new Set<string>(BEDSTONE_ERROR_CODES);
 
@@ -51,7 +64,9 @@ export type MutationSurface =
   | "der"
   | "webauthn"
   | "bundle"
-  | "blob";
+  | "blob"
+  | "delegation"
+  | "checkpoint";
 
 export interface MutationFailure {
   readonly index: number;
@@ -168,10 +183,17 @@ export async function runMutationFuzz(opts?: {
           algorithm: "ed25519",
           public_key: steward.publicKeyJwk,
           roles: ["steward", "contributor", "observer", "approver"],
+          delegation: {
+            allowedKinds: ["stage", "ticket_delta", "note", "alert"],
+            maxTtlMs: 120_000,
+            allowedPathPrefixes: ["canon/"],
+            allowedTargetRefs: ["main"],
+          },
         },
       },
       promotionQuorum: { k: 1, distinctFromAuthor: true },
       deviceBoundOnly: true,
+      checkpointPolicy: { signerIds: ["steward"], k: 1 },
     },
     initial_tree: baseFiles.tree,
     tree_digest: baseFiles.treeDigest,
@@ -397,6 +419,8 @@ export async function runMutationFuzz(opts?: {
     webauthn: { tested: 0, failClosed: 0, acceptedTamper: 0, uncaughtExceptions: 0, errorCodes: {} },
     bundle: { tested: 0, failClosed: 0, acceptedTamper: 0, uncaughtExceptions: 0, errorCodes: {} },
     blob: { tested: 0, failClosed: 0, acceptedTamper: 0, uncaughtExceptions: 0, errorCodes: {} },
+    delegation: { tested: 0, failClosed: 0, acceptedTamper: 0, uncaughtExceptions: 0, errorCodes: {} },
+    checkpoint: { tested: 0, failClosed: 0, acceptedTamper: 0, uncaughtExceptions: 0, errorCodes: {} },
   };
   const failures: MutationFailure[] = [];
 
@@ -443,7 +467,7 @@ export async function runMutationFuzz(opts?: {
     bucket.errorCodes[res.error.code] = (bucket.errorCodes[res.error.code] ?? 0) + 1;
   };
 
-  const perSurface = Math.max(20, Math.floor(totalTarget / 6));
+  const perSurface = Math.max(20, Math.floor(totalTarget / 8));
   let mutationIdx = 0;
 
   // ── Surface 1: Manifest mutations (structural + cryptographic tampering) ──
@@ -909,6 +933,192 @@ export async function runMutationFuzz(opts?: {
       recordOutcome(idx, "blob", strategy, res);
     } catch (e) {
       recordOutcome(idx, "blob", strategy, null, e);
+    }
+  }
+
+  // ── Surface 7: v0.2 Delegation certificate & delegated-ed25519 signature mutations ──
+  const delegateKey = await generateEd25519KeyPair();
+  const baseCertU: DelegationCertificateUnsigned = {
+    format: FORMAT_VERSION,
+    type: "delegation_cert",
+    bedstone_id: bedstoneId,
+    issuer_id: "steward",
+    policy_ref: incDigest,
+    delegate_id: "mut-delegate",
+    delegate_algorithm: "ed25519",
+    delegate_public_key: delegateKey.publicKeyBase64Url,
+    allowed_kinds: ["stage", "ticket_delta", "note", "alert"],
+    allowed_path_prefixes: ["canon/"],
+    allowed_target_refs: ["main"],
+    issued_at: tBase + 2500,
+    not_before: tBase + 2500,
+    not_after: tBase + 100_000,
+    claims: { job: "mut-fuzz" },
+  };
+  const baseCertRes = await signDelegationCertificate(steward.privateKey, baseCertU);
+  if (!baseCertRes.ok) throw new Error("Base delegation cert failed: " + baseCertRes.error.message);
+  const baseDelegNoteU: NoteManifestUnsigned = {
+    format: 1,
+    kind: "note",
+    bedstone_id: bedstoneId,
+    policy_ref: incDigest,
+    parents: [promoDigest],
+    signed_at: tBase + 3500,
+    body: "Delegated mutation base note",
+  };
+  const baseDelegSigRes = await signArtifactWithDelegation(
+    delegateKey.privateKey,
+    baseCertRes.value,
+    baseDelegNoteU,
+  );
+  if (!baseDelegSigRes.ok) throw new Error("Base delegated sig failed: " + baseDelegSigRes.error.message);
+  const baseDelegArt: SignedArtifact = { ...baseDelegNoteU, signatures: [baseDelegSigRes.value] };
+
+  for (let i = 0; i < perSurface; i++) {
+    const idx = mutationIdx++;
+    const strat = prng.int(12);
+    let strategy = "";
+    try {
+      const mut = cloneJson(baseDelegArt) as unknown as Record<string, unknown>;
+      const sigObj = (mut["signatures"] as Record<string, unknown>[])[0]!;
+      const delObj = sigObj["delegation"] as Record<string, unknown>;
+      const issuerSigObj = delObj["issuer_signature"] as Record<string, unknown>;
+
+      if (strat === 0) {
+        strategy = "deleg-sig-bitflip";
+        const raw = base64UrlToBytes(String(sigObj["signature"]));
+        if (raw.ok) sigObj["signature"] = bytesToBase64Url(flipBit(raw.value, prng));
+      } else if (strat === 1) {
+        strategy = "deleg-issuer-sig-bitflip";
+        const raw = base64UrlToBytes(String(issuerSigObj["signature"]));
+        if (raw.ok) issuerSigObj["signature"] = bytesToBase64Url(flipBit(raw.value, prng));
+      } else if (strat === 2) {
+        strategy = "deleg-claims-tamper";
+        (delObj["claims"] as Record<string, string>)["job"] = "tampered-" + i;
+      } else if (strat === 3) {
+        strategy = "deleg-claims-proto-key";
+        delObj["claims"] = { [prng.pick(["__proto__", "constructor", "prototype"])]: "x" };
+      } else if (strat === 4) {
+        strategy = "deleg-small-order-pubkey";
+        const hex = prng.pick(ED25519_LOW_ORDER_HEX);
+        delObj["delegate_public_key"] = bytesToBase64Url(
+          (hexToBytes(hex) as { ok: true; value: Uint8Array }).value,
+        );
+      } else if (strat === 5) {
+        strategy = "deleg-nested-issuer-sig";
+        issuerSigObj["algorithm"] = "delegated-ed25519";
+        issuerSigObj["delegation"] = cloneJson(baseCertRes.value);
+      } else if (strat === 6) {
+        strategy = "deleg-forbidden-allowed-kind";
+        delObj["allowed_kinds"] = [prng.pick(["promote", "policy", "commit", "approval"])];
+      } else if (strat === 7) {
+        strategy = "deleg-ttl-exceed";
+        delObj["not_after"] = Number(delObj["not_before"]) + 500_000;
+      } else if (strat === 8) {
+        strategy = "deleg-cross-repo";
+        delObj["bedstone_id"] = formatBedstoneId(prng.hex(64));
+      } else if (strat === 9) {
+        strategy = "deleg-proto-issuer-id";
+        const pk = prng.pick(["__proto__", "constructor", "toString", "valueOf"]);
+        delObj["issuer_id"] = pk;
+        issuerSigObj["signer_id"] = pk;
+      } else if (strat === 10) {
+        strategy = "deleg-delete-required-field";
+        const f = prng.pick(["type", "bedstone_id", "issuer_id", "delegate_id", "delegate_public_key", "allowed_kinds", "issuer_signature"]);
+        delete delObj[f];
+      } else {
+        strategy = "deleg-extra-unknown-field";
+        delObj["evil_field"] = prng.hex(8);
+      }
+
+      const res = await verifyArtifact(
+        { artifact: mut, state: baseState, expectedBedstoneId: bedstoneId },
+        { ports: { blobs: blobStore }, mode: "offline", verifyBlobs: true },
+      );
+      recordOutcome(idx, "delegation", strategy, res);
+    } catch (e) {
+      recordOutcome(idx, "delegation", strategy, null, e);
+    }
+  }
+
+  // ── Surface 8: v0.2 SignedCheckpoint & PinnedCheckpoint mutations ──
+  const cpUres = await buildUnsignedCheckpoint(baseState, {
+    checkpointVersion: 2,
+    prevCheckpointDigest: "1".repeat(64),
+    signedAt: tBase + 4000,
+    includeOpenStagesDigest: true,
+  });
+  if (!cpUres.ok) throw new Error("Base checkpoint build failed: " + cpUres.error.message);
+  const cpSignedRes = await signCheckpoint(cpUres.value, "steward", steward.privateKey);
+  if (!cpSignedRes.ok) throw new Error("Base checkpoint sign failed: " + cpSignedRes.error.message);
+  const baseCp: SignedCheckpoint = cpSignedRes.value;
+  const baseCpDigestRes = await computeCheckpointDigest(baseCp);
+  if (!baseCpDigestRes.ok) throw new Error("Base checkpoint digest failed");
+  const basePin: PinnedCheckpoint = {
+    bedstoneId,
+    checkpointVersion: 2,
+    checkpointDigest: baseCpDigestRes.value,
+  };
+
+  for (let i = 0; i < perSurface; i++) {
+    const idx = mutationIdx++;
+    const strat = prng.int(12);
+    let strategy = "";
+    try {
+      const mutCp = cloneJson(baseCp) as unknown as Record<string, unknown>;
+      let pin: PinnedCheckpoint | undefined = basePin;
+      if (strat === 0) {
+        strategy = "cp-sig-bitflip";
+        const s0 = (mutCp["signatures"] as Record<string, unknown>[])[0]!;
+        const raw = base64UrlToBytes(String(s0["signature"]));
+        if (raw.ok) s0["signature"] = bytesToBase64Url(flipBit(raw.value, prng));
+      } else if (strat === 1) {
+        strategy = "cp-tamper-refs";
+        (mutCp["refs"] as Record<string, string>)["main"] = prng.hex(64);
+      } else if (strat === 2) {
+        strategy = "cp-proto-ref-key";
+        Object.defineProperty(
+          mutCp["refs"] as Record<string, string>,
+          prng.pick(["__proto__", "constructor", "toString"]),
+          { value: prng.hex(64), enumerable: true, writable: true, configurable: true },
+        );
+      } else if (strat === 3) {
+        strategy = "cp-tamper-perm-count";
+        mutCp["permanent_non_branch_count"] = Number(mutCp["permanent_non_branch_count"]) + prng.range(1, 5);
+      } else if (strat === 4) {
+        strategy = "cp-tamper-perm-digest";
+        mutCp["permanent_non_branch_digest"] = prng.hex(64);
+      } else if (strat === 5) {
+        strategy = "cp-rollback-pin";
+        pin = { bedstoneId, checkpointVersion: 3, checkpointDigest: prng.hex(64) };
+      } else if (strat === 6) {
+        strategy = "cp-equivocation-pin";
+        pin = { bedstoneId, checkpointVersion: 2, checkpointDigest: prng.hex(64) };
+      } else if (strat === 7) {
+        strategy = "cp-broken-prev-digest-pin";
+        pin = { bedstoneId, checkpointVersion: 1, checkpointDigest: prng.hex(64) };
+      } else if (strat === 8) {
+        strategy = "cp-wrong-pin-bedstone-id";
+        pin = { bedstoneId: formatBedstoneId(prng.hex(64)), checkpointVersion: 2, checkpointDigest: baseCpDigestRes.value };
+      } else if (strat === 9) {
+        strategy = "cp-empty-signatures";
+        mutCp["signatures"] = [];
+      } else if (strat === 10) {
+        strategy = "cp-delete-field";
+        const f = prng.pick(["type", "bedstone_id", "checkpoint_version", "policy_ref", "active_policy_digest", "refs", "permanent_non_branch_digest", "permanent_non_branch_count"]);
+        delete mutCp[f];
+      } else {
+        strategy = "cp-bad-version";
+        mutCp["checkpoint_version"] = prng.pick([0, -1, 1.5, "2", null]);
+      }
+
+      const res = await verifyCheckpoint(
+        { checkpoint: mutCp, state: baseState, ...(pin ? { pinnedCheckpoint: pin } : {}) },
+        { mode: "offline" },
+      );
+      recordOutcome(idx, "checkpoint", strategy, res);
+    } catch (e) {
+      recordOutcome(idx, "checkpoint", strategy, null, e);
     }
   }
 

@@ -11,10 +11,20 @@ import {
   utf8Encode,
 } from "../../packages/core/dist/index.js";
 import { SeededPrng } from "../shared/prng.js";
+import {
+  evaluateV02DifferentialCase,
+  type V02DifferentialCase,
+  type V02DifferentialSurface,
+} from "./v02-differential-cases.js";
 
 const VALID_ERROR_CODES = new Set<string>(BEDSTONE_ERROR_CODES);
 
-export type DifferentialSurface = "jcs" | "parse_jcs" | "der" | "bundle";
+export type DifferentialSurface =
+  | "jcs"
+  | "parse_jcs"
+  | "der"
+  | "bundle"
+  | V02DifferentialSurface;
 
 export interface DifferentialCase {
   readonly id: string;
@@ -610,6 +620,15 @@ export async function evaluateDifferentialCases(
             uncaught: null,
           });
         }
+      } else if (
+        c.surface === "v02_delegation" ||
+        c.surface === "v02_revocation" ||
+        c.surface === "v02_approval_gates" ||
+        c.surface === "v02_checkpoint_ticket"
+      ) {
+        outcomes.push(
+          await evaluateV02DifferentialCase(c as unknown as V02DifferentialCase),
+        );
       }
     } catch (e) {
       outcomes.push({

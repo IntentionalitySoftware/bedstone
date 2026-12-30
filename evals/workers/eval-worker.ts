@@ -108,6 +108,8 @@ export default {
           nowMs?: number;
         }>;
         repeat?: number;
+        stageDigest?: string;
+        checkpointSigner?: { signerId: string; privateKey: string } | null;
       };
 
       const stub = getDoStub(env, body.repoKey);
@@ -233,6 +235,29 @@ export default {
 
         case "getState": {
           const res = await stub.getState({
+            token: body.token,
+            nowMs: body.nowMs,
+          });
+          return Response.json(res);
+        }
+
+        case "setCheckpointSigner": {
+          await stub.setCheckpointSigner(body.checkpointSigner ?? null);
+          return Response.json({ ok: true });
+        }
+
+        case "getCheckpoint": {
+          const res = await stub.getCheckpoint({
+            token: body.token,
+            nowMs: body.nowMs,
+          });
+          return Response.json(res);
+        }
+
+        case "getStageGates": {
+          const res = await stub.getStageGates({
+            stageDigest: body.stageDigest ?? "",
+            ref: body.ref,
             token: body.token,
             nowMs: body.nowMs,
           });

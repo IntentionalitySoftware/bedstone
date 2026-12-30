@@ -10,6 +10,7 @@ import {
   type DifferentialOutcome,
   type DifferentialSurface,
 } from "./differential-cases.js";
+import { generateV02DifferentialCases } from "./v02-differential-cases.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const RUNNER_PATH = resolve(__dirname, "./differential-worker-runner.js");
@@ -37,7 +38,7 @@ function runSubprocess(cmd: string, args: string[], input: string): Differential
   const proc = spawnSync(cmd, args, {
     input,
     encoding: "utf8",
-    maxBuffer: 25 * 1024 * 1024,
+    maxBuffer: 64 * 1024 * 1024,
   });
   if (proc.status !== 0) {
     throw new Error(`[${cmd}] exited ${proc.status}: ${proc.stderr}`);
@@ -53,7 +54,10 @@ export async function runDifferentialFuzz(opts?: {
   const t0 = performance.now();
   const seed = opts?.seed ?? 1337;
   const casesPerSurface = opts?.casesPerSurface ?? 60;
-  const cases: DifferentialCase[] = generateDifferentialCases(seed, casesPerSurface);
+  const v02RandomCount = Math.max(4, Math.min(40, Math.floor(casesPerSurface / 2)));
+  const v0Cases: DifferentialCase[] = generateDifferentialCases(seed, casesPerSurface);
+  const v02Cases: DifferentialCase[] = await generateV02DifferentialCases(seed, v02RandomCount);
+  const cases: DifferentialCase[] = [...v0Cases, ...v02Cases];
   const inputJson = JSON.stringify({ cases });
 
   const ownWorker = opts?.worker === undefined;
@@ -87,6 +91,10 @@ export async function runDifferentialFuzz(opts?: {
     parse_jcs: { total: 0, accepted: 0, rejected: 0 },
     der: { total: 0, accepted: 0, rejected: 0 },
     bundle: { total: 0, accepted: 0, rejected: 0 },
+    v02_delegation: { total: 0, accepted: 0, rejected: 0 },
+    v02_revocation: { total: 0, accepted: 0, rejected: 0 },
+    v02_approval_gates: { total: 0, accepted: 0, rejected: 0 },
+    v02_checkpoint_ticket: { total: 0, accepted: 0, rejected: 0 },
   };
 
   let uncaughtExceptions = 0;
@@ -138,9 +146,20 @@ export async function runDifferentialFuzz(opts?: {
 }
 
 export function formatDifferentialReport(report: DifferentialFuzzReport): string {
+  const mismatchCountBySurface = new Map<DifferentialSurface, number>();
+  for (const m of report.mismatches) {
+    mismatchCountBySurface.set(m.surface, (mismatchCountBySurface.get(m.surface) ?? 0) + 1);
+  }
   const rows = (Object.keys(report.bySurface) as DifferentialSurface[]).map((s) => {
     const b = report.bySurface[s];
-    return [s, String(b.total), String(b.accepted), String(b.rejected), "100% match"];
+    const mc = mismatchCountBySurface.get(s) ?? 0;
+    return [
+      s,
+      String(b.total),
+      String(b.accepted),
+      String(b.rejected),
+      mc === 0 ? "100% match" : String(mc) + " mismatch(es)",
+    ];
   });
   const lines = [
     `### Cross-Runtime Differential Fuzzer (Node 24 vs Bun 1.4.4 vs workerd)`,
