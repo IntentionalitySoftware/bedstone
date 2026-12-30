@@ -17,9 +17,10 @@ pnpm add @bedstone/cloudflare @bedstone/core
   - R2 spillover at `blobs/<bedstone_id>/<sha256>` for blobs `> 64 KiB` with fail-closed `DigestMismatch` verification on fetch.
   - Rebuildable derived projections: `refs`, `files`, `stages`, `tickets`, `notes`, `alerts`, `approvals`, `policy_state`, and `search_fts` (SQLite FTS5).
   - Strict Async / Sync Transaction Seam: R2 I/O, SHA-256 verification, capability token verification, and `@bedstone/core` V0–V7 WebCrypto checks complete before opening `ctx.storage.transactionSync(...)`.
-  - Partial-hydration HTTP endpoints with `ETag` / `304 Not Modified`: `GET /refs`, `GET /files`, `GET /files/:path`, `GET /history`, `GET /diff`, `GET /search`, `GET /stages/:digest/gates`, `GET /checkpoint`, and `GET /bundle`.
-  - `verifyAndRebuild()` verifies the authoritative artifact log and blobs via `@bedstone/core`, reports projection divergence, and atomically rebuilds all derived tables and FTS5.
-  - Alarm-driven, scope-aware `gcStages()` removes only unpromoted expired/rejected/superseded `stage` artifacts (recording replay-blocking tombstones) and unreferenced blobs while preserving promoted stages permanently.
+  - Partial-hydration HTTP endpoints with `ETag` / `304 Not Modified`: `GET /refs`, `GET /files`, `GET /files/:path`, `GET /history`, `GET /diff`, `GET /search`, `GET /stages/:digest/gates`, `GET /checkpoint`, `GET /bundle`, and authenticated `GET /resources` / `GET /health`.
+  - `verifyAndRebuild()` verifies the authoritative artifact log and blobs via `@bedstone/core`, reports projection divergence, and atomically rebuilds all derived tables and FTS5 (using O(1) `search_fts_keys` rowid cleanup).
+  - Alarm-driven, indexed O(1) `stages(status, protected_count, expires_at)` and `SQLITE_FULL`-safe `gcStages()` removes only unpromoted expired/rejected/superseded `stage` artifacts (freeing heavy rows before recording replay-blocking tombstones), unreferenced blobs, and expired delivered outbox rows while preserving promoted stages permanently.
+  - Configurable host resource management & admission control (`BedstoneResourceLimits`, 4-band hysteresis storage protection with `recoveryReserveBytes`, per-repo/signer/issuer rate & open-stage fairness quotas, streaming ingress body bounds, R2 upload/orphan budgets, outbox retention bounds, and optional Worker `BEDSTONE_RATE_LIMITER`) returning typed `PayloadTooLarge` (413), `RateLimited` (429), and `CapacityExceeded` (507) errors strictly distinct from protocol verification failures.
   - `exportBundle()` produces a deterministic NDJSON bundle verifiable completely offline.
 - **Scoped Capability Tokens (`@bedstone/cloudflare/tokens`):**
   - Short-lived `hs256` and `ed25519` bearer tokens with no 60-second TTL floor.

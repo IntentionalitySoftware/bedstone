@@ -9,6 +9,7 @@ import {
   BedstoneDO,
   createBedstoneWorker,
   type BedstoneEnv,
+  type BedstoneHostError,
   type GcStagesResult,
   type PutBlobResponse,
   type SearchEntityKind,
@@ -43,6 +44,13 @@ export class InstrumentedBedstoneDO extends BedstoneDO {
 
   constructor(ctx: DurableObjectState, env: BedstoneEnv) {
     super(ctx, env);
+    this.setResourceLimits({
+      repoMaxRequestsPerWindow: 100_000,
+      repoMaxWritesPerWindow: 100_000,
+      signerMaxWritesPerWindow: 100_000,
+      issuerMaxWritesPerWindow: 100_000,
+      maxPendingOutboxEvents: 200_000,
+    });
     this.rawSql = ctx.storage.sql;
     const rawSql = this.rawSql;
     const self = this;
@@ -75,7 +83,7 @@ export class InstrumentedBedstoneDO extends BedstoneDO {
   async submitArtifactMeasured(
     req: Parameters<BedstoneDO["submitArtifact"]>[0],
   ): Promise<{
-    readonly result: Result<SubmitArtifactResponse, BedstoneError>;
+    readonly result: Result<SubmitArtifactResponse, BedstoneHostError>;
     readonly workerdMs: number;
     readonly sql: SqlCallMetrics;
   }> {
@@ -85,7 +93,7 @@ export class InstrumentedBedstoneDO extends BedstoneDO {
     }> = [];
     this.activeTrace = trace;
     const t0 = performance.now();
-    let result: Result<SubmitArtifactResponse, BedstoneError>;
+    let result: Result<SubmitArtifactResponse, BedstoneHostError>;
     try {
       result = await super.submitArtifact(req);
     } finally {
@@ -344,7 +352,7 @@ export default {
             if (s.status === "rejected") {
               return { status: "threw", error: String(s.reason) };
             }
-            const r: Result<SubmitArtifactResponse, BedstoneError> = s.value;
+            const r: Result<SubmitArtifactResponse, BedstoneHostError> = s.value;
             return r.ok
               ? { status: "ok", seq: r.value.seq, digest: r.value.digest }
               : { status: "err", code: r.error.code, message: r.error.message };
@@ -380,7 +388,7 @@ export default {
 
         case "gcStages": {
           const t0 = performance.now();
-          const res: Result<GcStagesResult, BedstoneError> = await stub.gcStages({
+          const res: Result<GcStagesResult, BedstoneHostError> = await stub.gcStages({
             token: body.token,
             nowMs: body.nowMs,
           });
@@ -489,7 +497,7 @@ export default {
             bytes[i] = (i * 31 + salt) & 0xff;
           }
           const t0 = performance.now();
-          const res: Result<PutBlobResponse, BedstoneError> = await stub.putBlob({
+          const res: Result<PutBlobResponse, BedstoneHostError> = await stub.putBlob({
             bytes,
             bedstoneId: body.bedstoneId,
             token: body.token,

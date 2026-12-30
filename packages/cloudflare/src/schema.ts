@@ -1,4 +1,39 @@
-import { extractApprovalAssurance, type ApprovalArtifact } from "@bedstone/core";
+import {
+  extractApprovalAssurance,
+  type ApprovalArtifact,
+  type SignedArtifact,
+} from "@bedstone/core";
+
+export function computeStageExpiresAt(
+  createdAt: number,
+  ingestedAt: number | null | undefined,
+  ttlMs: number | null | undefined,
+): number | null {
+  if (ttlMs === null || ttlMs === undefined) return null;
+  const base =
+    ingestedAt !== null && ingestedAt !== undefined
+      ? Math.min(createdAt, ingestedAt)
+      : createdAt;
+  return base + ttlMs;
+}
+
+export function computeStageProtectedRefs(
+  artifact: SignedArtifact,
+): Set<string> {
+  const refs = new Set<string>();
+  if (artifact.kind !== "inception") {
+    for (const p of artifact.parents) {
+      refs.add(p);
+    }
+  }
+  if (artifact.kind === "stage") {
+    refs.add(artifact.base_commit);
+  }
+  if (artifact.kind === "promote") {
+    refs.add(artifact.stage_digest);
+  }
+  return refs;
+}
 
 /**
  * Bedstone DO SQLite Schema:
@@ -63,6 +98,11 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     created_at INTEGER NOT NULL,
     ingested_at INTEGER,
     ttl_ms INTEGER,
+    expires_at INTEGER,
+    protected_count INTEGER NOT NULL DEFAULT 0,
+    primary_signer_id TEXT,
+    issuer_id TEXT,
+    multi_signer INTEGER NOT NULL DEFAULT 0,
     target_ref TEXT,
     status TEXT NOT NULL,
     promoted_by_digest TEXT
@@ -171,6 +211,22 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     tokenize = 'unicode61'
   )`,
 
+  // Derived projection: O(1) rowid lookup table for search_fts deletes without full FTS5 scans
+  `CREATE TABLE IF NOT EXISTS search_fts_keys (
+    entity_kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    fts_rowid INTEGER NOT NULL,
+    PRIMARY KEY (entity_kind, ref, entity_id)
+  )`,
+
+  // Host-operational storage band hysteresis state (strictly outside signed history, bundles, checkpoints, and explain)
+  `CREATE TABLE IF NOT EXISTS host_resource_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    capacity_band TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+
   // Explicit tombstones for garbage-collected stage digests (prevents replay of deleted stages)
   `CREATE TABLE IF NOT EXISTS gc_stage_tombstones (
     digest TEXT PRIMARY KEY,
@@ -219,6 +275,98 @@ export function initializeSchema(sql: SqlStorage): void {
       "UPDATE stages SET ingested_at = COALESCE((SELECT a.created_at FROM artifacts a WHERE a.digest = stages.digest), created_at) WHERE ingested_at IS NULL",
     );
   }
+  if (!stageCols.includes("expires_at")) {
+    sql.exec("ALTER TABLE stages ADD COLUMN expires_at INTEGER");
+    sql.exec(
+      "UPDATE stages SET expires_at = MIN(created_at, COALESCE(ingested_at, created_at)) + ttl_ms WHERE ttl_ms IS NOT NULL AND expires_at IS NULL",
+    );
+  }
+  if (!stageCols.includes("protected_count")) {
+    sql.exec(
+      "ALTER TABLE stages ADD COLUMN protected_count INTEGER NOT NULL DEFAULT 0",
+    );
+    const refCounts = new Map<string, number>();
+    const artRows = sql
+      .exec<{ raw_json: string }>("SELECT raw_json FROM artifacts")
+      .toArray();
+    for (const row of artRows) {
+      try {
+        const parsed = JSON.parse(row.raw_json) as SignedArtifact;
+        for (const refDigest of computeStageProtectedRefs(parsed)) {
+          refCounts.set(refDigest, (refCounts.get(refDigest) ?? 0) + 1);
+        }
+      } catch {
+        // Leave for verifyAndRebuild() to detect and repair
+      }
+    }
+    for (const [stageDigest, count] of refCounts.entries()) {
+      sql.exec(
+        "UPDATE stages SET protected_count = ? WHERE digest = ?",
+        count,
+        stageDigest,
+      );
+    }
+  }
+  let migratedStageSigners = false;
+  if (!stageCols.includes("primary_signer_id")) {
+    sql.exec("ALTER TABLE stages ADD COLUMN primary_signer_id TEXT");
+    migratedStageSigners = true;
+  }
+  if (!stageCols.includes("issuer_id")) {
+    sql.exec("ALTER TABLE stages ADD COLUMN issuer_id TEXT");
+    migratedStageSigners = true;
+  }
+  if (!stageCols.includes("multi_signer")) {
+    sql.exec(
+      "ALTER TABLE stages ADD COLUMN multi_signer INTEGER NOT NULL DEFAULT 0",
+    );
+    migratedStageSigners = true;
+  }
+  if (migratedStageSigners) {
+    const existingStages = sql
+      .exec<{ digest: string; author_ids_json: string }>(
+        "SELECT digest, author_ids_json FROM stages",
+      )
+      .toArray();
+    for (const s of existingStages) {
+      let primarySigner: string | null = null;
+      let multi = 0;
+      try {
+        const authors = JSON.parse(s.author_ids_json) as string[];
+        if (Array.isArray(authors) && authors.length > 0) {
+          primarySigner = typeof authors[0] === "string" ? authors[0] : null;
+          multi = authors.length > 1 ? 1 : 0;
+        }
+      } catch {
+        // ignore
+      }
+      sql.exec(
+        "UPDATE stages SET primary_signer_id = ?, multi_signer = ?, issuer_id = (SELECT issuer_id FROM artifact_delegations WHERE artifact_digest = stages.digest LIMIT 1) WHERE digest = ?",
+        primarySigner,
+        multi,
+        s.digest,
+      );
+    }
+  }
+  // Indexes over newly-migrated columns run AFTER ALTER TABLE migrations so upgrades never fail.
+  sql.exec(
+    "CREATE INDEX IF NOT EXISTS idx_stages_open_expires ON stages(status, expires_at)",
+  );
+  sql.exec(
+    "CREATE INDEX IF NOT EXISTS idx_stages_open_alarm ON stages(status, protected_count, expires_at)",
+  );
+  sql.exec(
+    "CREATE INDEX IF NOT EXISTS idx_stages_open_signer ON stages(status, primary_signer_id)",
+  );
+  sql.exec(
+    "CREATE INDEX IF NOT EXISTS idx_stages_open_issuer ON stages(status, issuer_id)",
+  );
+  sql.exec(
+    "CREATE INDEX IF NOT EXISTS idx_stages_open_multi ON stages(status, multi_signer) WHERE status = 'open' AND multi_signer = 1",
+  );
+  sql.exec(
+    "CREATE INDEX IF NOT EXISTS idx_outbox_delivered ON event_outbox(delivered_at, id)",
+  );
   const psCols = sql
     .exec<{ name: string }>("PRAGMA table_info(policy_state)")
     .toArray()
@@ -300,6 +448,20 @@ export function initializeSchema(sql: SqlStorage): void {
       } catch {
         // Leave NULL for verifyAndRebuild() to detect and repair
       }
+    }
+  }
+  // One-time backfill of search_fts_keys on upgrade from pre-Wave-3 DOs
+  const hasFtsKey = sql
+    .exec<{ found: number }>("SELECT 1 AS found FROM search_fts_keys LIMIT 1")
+    .toArray()[0];
+  if (!hasFtsKey) {
+    const hasFts = sql
+      .exec<{ found: number }>("SELECT 1 AS found FROM search_fts LIMIT 1")
+      .toArray()[0];
+    if (hasFts) {
+      sql.exec(
+        "INSERT OR REPLACE INTO search_fts_keys (entity_kind, ref, entity_id, fts_rowid) SELECT entity_kind, ref, entity_id, rowid FROM search_fts",
+      );
     }
   }
 }

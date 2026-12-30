@@ -65,6 +65,7 @@ import {
 } from "./events.js";
 import {
   applyVerifiedArtifactSync,
+  deleteFtsRowSync,
   detectProjectionDivergenceSync,
   querySearchFtsSync,
   readRefsSummarySync,
@@ -72,7 +73,36 @@ import {
   rebuildDerivedProjectionsSync,
   type PreservedCheckpointState,
 } from "./projection-sql.js";
-import { initializeSchema, sqlBlobToUint8Array } from "./schema.js";
+import {
+  BoundedKeyedSlidingWindow,
+  buildCapacityWarning,
+  capacityExceededError,
+  checkArtifactPayloadBounds,
+  computeCapacityBand,
+  InFlightReservationManager,
+  isCriticalWrite,
+  isHostCapacityError,
+  isSqliteFullError,
+  isValidCapacityBand,
+  payloadTooLargeError,
+  rateLimitedError,
+  resolveResourceLimits,
+  SlidingWindowCounter,
+  utf8ByteLength,
+  type BedstoneHostError,
+  type BedstoneResourceLimits,
+  type CapacityBand,
+  type CapacityWarning,
+  type InFlightReservation,
+  type ResolvedBedstoneResourceLimits,
+  type ResourceStatusResponse,
+} from "./resources.js";
+import {
+  computeStageExpiresAt,
+  computeStageProtectedRefs,
+  initializeSchema,
+  sqlBlobToUint8Array,
+} from "./schema.js";
 import {
   extractBearerToken,
   requiredScopeForArtifactKind,
@@ -82,6 +112,7 @@ import {
   bedstoneErrorToHttpStatus,
   DEFAULT_ORPHAN_BLOB_GRACE_MS,
   DEFAULT_OUTBOX_MAX_ATTEMPTS,
+  DEFAULT_PENDING_OUTBOX_LIMIT,
   INLINE_BLOB_MAX_BYTES,
   LIST_FILES_DEFAULT_LIMIT,
   LIST_FILES_MAX_INLINE_BYTES,
@@ -90,6 +121,7 @@ import {
   MAX_BLOB_MAP_ENTRIES,
   MAX_BLOB_REQUEST_BYTES,
   MAX_JSON_REQUEST_BYTES,
+  MAX_PENDING_OUTBOX_LIMIT,
   MAX_SEARCH_QUERY_CHARS,
   type AdminRequest,
   type BedstoneEnv,
@@ -109,8 +141,6 @@ import {
   type GetBlobRequest,
   type GetBlobResponse,
   type GetCheckpointResponse,
-  DEFAULT_PENDING_OUTBOX_LIMIT,
-  MAX_PENDING_OUTBOX_LIMIT,
   type GetFileRequest,
   type GetFileResponse,
   type GetHistoryRequest,
@@ -382,13 +412,50 @@ function jsonResponse(
 }
 
 function resultToHttpResponse<T>(
-  result: Result<T, BedstoneError>,
+  result: Result<T, BedstoneHostError>,
   okStatus = 200,
+  extraHeaders?: Record<string, string>,
 ): Response {
   if (!result.ok) {
-    return jsonResponse(result, bedstoneErrorToHttpStatus(result.error));
+    const headers: Record<string, string> = { ...(extraHeaders ?? {}) };
+    if (isHostCapacityError(result.error)) {
+      if (
+        "retryAfterMs" in result.error &&
+        result.error.retryAfterMs !== undefined
+      ) {
+        headers["retry-after"] = String(
+          Math.max(1, Math.ceil(result.error.retryAfterMs / 1000)),
+        );
+      }
+      if (result.error.capacityBand !== undefined) {
+        headers["x-bedstone-capacity-band"] = result.error.capacityBand;
+      }
+    }
+    return jsonResponse(
+      result,
+      bedstoneErrorToHttpStatus(result.error),
+      Object.keys(headers).length > 0 ? headers : undefined,
+    );
   }
-  return jsonResponse(result, okStatus);
+  const headers: Record<string, string> = { ...(extraHeaders ?? {}) };
+  if (
+    result.value !== null &&
+    typeof result.value === "object" &&
+    "capacityWarning" in (result.value as Record<string, unknown>)
+  ) {
+    const warning = (
+      result.value as { readonly capacityWarning?: CapacityWarning }
+    ).capacityWarning;
+    if (warning !== undefined) {
+      headers["x-bedstone-capacity-band"] = warning.band;
+      headers["x-bedstone-capacity-warning"] = warning.message;
+    }
+  }
+  return jsonResponse(
+    result,
+    okStatus,
+    Object.keys(headers).length > 0 ? headers : undefined,
+  );
 }
 
 const MAX_REBUILD_ATTEMPTS = 4;
@@ -486,22 +553,35 @@ function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function payloadTooLargeResponse(maxBytes: number): Response {
-  return jsonResponse(
-    {
-      ok: false,
-      error: {
-        code: "InvalidManifest",
-        message: `Request body exceeds maximum allowed size of ${maxBytes} bytes`,
-      },
-    },
-    413,
-  );
+function payloadTooLargeResponse(params: {
+  readonly maxBytes: number;
+  readonly actualBytes?: number;
+  readonly resource: "json_body" | "blob_body";
+  readonly capacityBand?: CapacityBand;
+}): Response {
+  const nextAction =
+    params.resource === "json_body"
+      ? "Upload large blobs separately via PUT /blobs and submit a manifest-only POST /artifacts request"
+      : "Reduce blob size below limitBytes or split large content into smaller files";
+  const error = payloadTooLargeError({
+    resource: params.resource,
+    limitBytes: params.maxBytes,
+    actualBytes: params.actualBytes,
+    capacityBand: params.capacityBand,
+    message:
+      params.actualBytes !== undefined
+        ? `Request body (${params.actualBytes} bytes) exceeds maximum allowed size of ${params.maxBytes} bytes`
+        : `Request body exceeds maximum allowed size of ${params.maxBytes} bytes`,
+    nextAction,
+  });
+  return resultToHttpResponse(err(error));
 }
 
 function checkContentLengthHeader(
   request: Request,
   maxBytes: number,
+  resource: "json_body" | "blob_body",
+  capacityBand?: CapacityBand,
 ): Response | null {
   const raw = request.headers.get("content-length");
   if (raw === null) return null;
@@ -509,7 +589,12 @@ function checkContentLengthHeader(
   if (!/^[0-9]+$/.test(trimmed)) return null;
   const parsed = Number(trimmed);
   if (Number.isFinite(parsed) && parsed > maxBytes) {
-    return payloadTooLargeResponse(maxBytes);
+    return payloadTooLargeResponse({
+      maxBytes,
+      actualBytes: parsed,
+      resource,
+      capacityBand,
+    });
   }
   return null;
 }
@@ -543,8 +628,19 @@ async function drainAndDiscardBody(
 async function readRequestBodyBounded(
   request: Request,
   maxBytes: number,
+  resource: "json_body" | "blob_body",
+  options?: {
+    readonly reservation?: InFlightReservation;
+    readonly maxInFlightBytes?: number;
+    readonly capacityBand?: CapacityBand;
+  },
 ): Promise<Result<Uint8Array, Response>> {
-  const headerErr = checkContentLengthHeader(request, maxBytes);
+  const headerErr = checkContentLengthHeader(
+    request,
+    maxBytes,
+    resource,
+    options?.capacityBand,
+  );
   if (headerErr !== null) return err(headerErr);
 
   if (request.body === null) {
@@ -561,7 +657,28 @@ async function readRequestBodyBounded(
         totalBytes += value.byteLength;
         if (totalBytes > maxBytes) {
           await reader.cancel().catch(() => {});
-          return err(payloadTooLargeResponse(maxBytes));
+          return err(
+            payloadTooLargeResponse({
+              maxBytes,
+              actualBytes: totalBytes,
+              resource,
+              capacityBand: options?.capacityBand,
+            }),
+          );
+        }
+        if (
+          options?.reservation !== undefined &&
+          options.maxInFlightBytes !== undefined
+        ) {
+          const reserveRes = options.reservation.addBytes(
+            value.byteLength,
+            options.maxInFlightBytes,
+            options.capacityBand ?? "normal",
+          );
+          if (!reserveRes.ok) {
+            await reader.cancel().catch(() => {});
+            return err(resultToHttpResponse(reserveRes));
+          }
         }
         chunks.push(value);
       }
@@ -586,8 +703,10 @@ async function readRequestBodyBounded(
 
 function decodeBase64UrlBlobMap(
   raw: unknown,
-  maxTotalBytes = MAX_JSON_REQUEST_BYTES,
-): Result<Record<string, Uint8Array> | undefined, BedstoneError> {
+  maxTotalBytes: number = MAX_JSON_REQUEST_BYTES,
+  maxEntries: number = MAX_BLOB_MAP_ENTRIES,
+  capacityBand?: CapacityBand,
+): Result<Record<string, Uint8Array> | undefined, BedstoneHostError> {
   if (raw === undefined) return ok(undefined);
   if (!isPlainJsonObject(raw)) {
     return err({
@@ -597,12 +716,17 @@ function decodeBase64UrlBlobMap(
     });
   }
   const entries = Object.entries(raw);
-  if (entries.length > MAX_BLOB_MAP_ENTRIES) {
-    return err({
-      code: "InvalidManifest",
-      message: `blobs map exceeds maximum of ${MAX_BLOB_MAP_ENTRIES} entries`,
-      path: "blobs",
-    });
+  if (entries.length > maxEntries) {
+    return err(
+      payloadTooLargeError({
+        resource: "blob_map_entries",
+        limitBytes: maxTotalBytes,
+        limitCount: maxEntries,
+        capacityBand,
+        message: `blobs map contains ${entries.length} entries, exceeding maximum of ${maxEntries} entries`,
+        nextAction: "Upload blobs individually via PUT /blobs and submit a manifest-only POST /artifacts request",
+      }),
+    );
   }
   const out: Record<string, Uint8Array> = {};
   let totalDecodedBytes = 0;
@@ -616,11 +740,16 @@ function decodeBase64UrlBlobMap(
     }
     const approxBytes = Math.ceil((b64u.length * 3) / 4);
     if (totalDecodedBytes + approxBytes > maxTotalBytes) {
-      return err({
-        code: "InvalidManifest",
-        message: `Decoded blobs payload exceeds maximum allowed size of ${maxTotalBytes} bytes`,
-        path: "blobs",
-      });
+      return err(
+        payloadTooLargeError({
+          resource: "json_body",
+          limitBytes: maxTotalBytes,
+          actualBytes: totalDecodedBytes + approxBytes,
+          capacityBand,
+          message: `Decoded blobs payload exceeds maximum allowed size of ${maxTotalBytes} bytes`,
+          nextAction: "Upload blobs individually via PUT /blobs and submit a manifest-only POST /artifacts request",
+        }),
+      );
     }
     const normalized = b64u.replace(/-/g, "+").replace(/_/g, "/");
     const pad =
@@ -629,11 +758,16 @@ function decodeBase64UrlBlobMap(
       const bin = atob(normalized + pad);
       totalDecodedBytes += bin.length;
       if (totalDecodedBytes > maxTotalBytes) {
-        return err({
-          code: "InvalidManifest",
-          message: `Decoded blobs payload exceeds maximum allowed size of ${maxTotalBytes} bytes`,
-          path: "blobs",
-        });
+        return err(
+          payloadTooLargeError({
+            resource: "json_body",
+            limitBytes: maxTotalBytes,
+            actualBytes: totalDecodedBytes,
+            capacityBand,
+            message: `Decoded blobs payload exceeds maximum allowed size of ${maxTotalBytes} bytes`,
+            nextAction: "Upload blobs individually via PUT /blobs and submit a manifest-only POST /artifacts request",
+          }),
+        );
       }
       const bytes = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) {
@@ -680,11 +814,339 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
   private readonly gcProtectedBlobs = new Set<string>();
   private readonly verifiedBlobSizes = new Map<string, number>();
   private static readonly MAX_VERIFIED_BLOB_CACHE = 100_000;
+  private customResourceLimits: BedstoneResourceLimits | null = null;
+  private resolvedLimits: ResolvedBedstoneResourceLimits;
+  private cachedCapacityBand: CapacityBand | null = null;
+  private pendingOutboxCountCache: number | null = null;
+  private elevatedCleanupRunning = false;
+  private readonly reservations = new InFlightReservationManager();
+  private readonly repoRequestWindow = new SlidingWindowCounter();
+  private readonly repoWriteWindow = new SlidingWindowCounter();
+  private readonly repoIngressBytesWindow = new SlidingWindowCounter();
+  private readonly r2UploadBytesWindow = new SlidingWindowCounter();
+  private readonly signerWriteWindow = new BoundedKeyedSlidingWindow();
+  private readonly issuerWriteWindow = new BoundedKeyedSlidingWindow();
 
   constructor(ctx: DurableObjectState, env: BedstoneEnv) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
     initializeSchema(this.sql);
+    this.resolvedLimits = resolveResourceLimits(
+      null,
+      env.BEDSTONE_RESOURCE_LIMITS,
+    );
+    try {
+      this.refreshCapacityBandSync(this.clockPort.now());
+    } catch {
+      // Never fail DO construction on a near-full database
+    }
+  }
+
+  /** Configures host resource limits for this Durable Object instance (pass null to reset to env/defaults). */
+  setResourceLimits(limits: BedstoneResourceLimits | null): void {
+    this.customResourceLimits = limits;
+    this.resolvedLimits = resolveResourceLimits(
+      limits,
+      this.env.BEDSTONE_RESOURCE_LIMITS,
+    );
+    try {
+      this.refreshCapacityBandSync(this.clockPort.now());
+    } catch {
+      // ignore persistence failure under SQLITE_FULL
+    }
+  }
+
+  /** Returns the currently active resolved host resource limits. */
+  getResourceLimits(): ResolvedBedstoneResourceLimits {
+    return this.resolvedLimits;
+  }
+
+  private getDatabaseSizeBytesSync(): number {
+    const raw = (this.sql as { readonly databaseSize?: unknown }).databaseSize;
+    return typeof raw === "number" && Number.isFinite(raw) && raw >= 0
+      ? raw
+      : 0;
+  }
+
+  private readPersistedCapacityBandSync(): CapacityBand {
+    if (this.cachedCapacityBand !== null) {
+      return this.cachedCapacityBand;
+    }
+    try {
+      const row = this.sql
+        .exec<{ capacity_band: string }>(
+          "SELECT capacity_band FROM host_resource_state WHERE id = 1",
+        )
+        .toArray()[0];
+      if (row && isValidCapacityBand(row.capacity_band)) {
+        this.cachedCapacityBand = row.capacity_band;
+        return row.capacity_band;
+      }
+    } catch {
+      // Default cleanly if table cannot be read
+    }
+    this.cachedCapacityBand = "normal";
+    return "normal";
+  }
+
+  private persistCapacityBandSync(band: CapacityBand, nowMs: number): void {
+    this.cachedCapacityBand = band;
+    try {
+      this.sql.exec(
+        "INSERT OR REPLACE INTO host_resource_state (id, capacity_band, updated_at) VALUES (1, ?, ?)",
+        band,
+        nowMs,
+      );
+    } catch {
+      // Never crash admission, reads, or GC if SQLite is full
+    }
+  }
+
+  private refreshCapacityBandSync(nowMs: number): {
+    readonly band: CapacityBand;
+    readonly databaseSizeBytes: number;
+    readonly utilizationRatio: number;
+  } {
+    const prevBand = this.readPersistedCapacityBandSync();
+    const databaseSizeBytes = this.getDatabaseSizeBytesSync();
+    const evaluated = computeCapacityBand(
+      prevBand,
+      databaseSizeBytes,
+      this.resolvedLimits,
+    );
+    if (evaluated.band !== prevBand) {
+      this.persistCapacityBandSync(evaluated.band, nowMs);
+    } else {
+      this.cachedCapacityBand = evaluated.band;
+    }
+    return {
+      band: evaluated.band,
+      databaseSizeBytes,
+      utilizationRatio: evaluated.utilizationRatio,
+    };
+  }
+
+  private getPendingOutboxCountSync(forceRefresh = false): number {
+    if (!forceRefresh && this.pendingOutboxCountCache !== null) {
+      return this.pendingOutboxCountCache;
+    }
+    const cnt =
+      this.sql
+        .exec<{ cnt: number }>(
+          "SELECT COUNT(*) AS cnt FROM event_outbox WHERE delivered_at IS NULL AND dead_lettered_at IS NULL",
+        )
+        .toArray()[0]?.cnt ?? 0;
+    this.pendingOutboxCountCache = cnt;
+    return cnt;
+  }
+
+  private countOpenStagesRepoSync(): number {
+    return (
+      this.sql
+        .exec<{ cnt: number }>(
+          "SELECT COUNT(*) AS cnt FROM stages WHERE status = 'open'",
+        )
+        .toArray()[0]?.cnt ?? 0
+    );
+  }
+
+  private countOpenStagesForSignerSync(signerId: string): number {
+    let count =
+      this.sql
+        .exec<{ cnt: number }>(
+          "SELECT COUNT(*) AS cnt FROM stages WHERE status = 'open' AND primary_signer_id = ?",
+          signerId,
+        )
+        .toArray()[0]?.cnt ?? 0;
+    const multiRows = this.sql
+      .exec<{ primary_signer_id: string | null; author_ids_json: string }>(
+        "SELECT primary_signer_id, author_ids_json FROM stages WHERE status = 'open' AND multi_signer = 1",
+      )
+      .toArray();
+    for (const row of multiRows) {
+      if (row.primary_signer_id === signerId) continue;
+      try {
+        const authors = JSON.parse(row.author_ids_json) as string[];
+        if (authors.includes(signerId)) count++;
+      } catch {
+        // ignore malformed json
+      }
+    }
+    return count;
+  }
+
+  private countOpenStagesForIssuerSync(issuerId: string): number {
+    return (
+      this.sql
+        .exec<{ cnt: number }>(
+          "SELECT COUNT(*) AS cnt FROM stages WHERE status = 'open' AND issuer_id = ?",
+          issuerId,
+        )
+        .toArray()[0]?.cnt ?? 0
+    );
+  }
+
+  private readR2OrphanSummarySync(): { readonly count: number; readonly bytes: number } {
+    const row = this.sql
+      .exec<{ cnt: number; bytes: number }>(
+        "SELECT COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS bytes FROM uploaded_blobs WHERE storage = 'r2'",
+      )
+      .toArray()[0];
+    return {
+      count: row?.cnt ?? 0,
+      bytes: row?.bytes ?? 0,
+    };
+  }
+
+  private readActivePolicyQuickSync(): Policy | undefined {
+    try {
+      const row = this.sql
+        .exec<{ active_policy_json: string }>(
+          "SELECT active_policy_json FROM policy_state WHERE id = 1",
+        )
+        .toArray()[0];
+      if (!row) return undefined;
+      return JSON.parse(row.active_policy_json) as Policy;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async maybeRunElevatedBoundedCleanup(nowMs: number): Promise<void> {
+    if (this.elevatedCleanupRunning) return;
+    const limits = this.resolvedLimits;
+    const deliveredCutoff = nowMs - limits.deliveredOutboxRetentionMs;
+
+    const hasExpiredOrSupersededStage =
+      this.sql
+        .exec<{ found: number }>(
+          "SELECT 1 AS found FROM stages WHERE status = 'superseded' OR (status = 'open' AND protected_count = 0 AND expires_at IS NOT NULL AND expires_at <= ?) LIMIT 1",
+          nowMs,
+        )
+        .toArray().length > 0;
+
+    const hasRejectedApproval =
+      !hasExpiredOrSupersededStage &&
+      this.sql
+        .exec<{ found: number }>(
+          "SELECT 1 AS found FROM approvals WHERE decision = 'rejected' LIMIT 1",
+        )
+        .toArray().length > 0;
+
+    const hasPrunableOutbox =
+      deliveredCutoff >= 0 &&
+      this.sql
+        .exec<{ found: number }>(
+          "SELECT 1 AS found FROM event_outbox WHERE delivered_at IS NOT NULL AND delivered_at <= ? LIMIT 1",
+          deliveredCutoff,
+        )
+        .toArray().length > 0;
+
+    if (!hasExpiredOrSupersededStage && !hasRejectedApproval && !hasPrunableOutbox) {
+      return;
+    }
+
+    this.elevatedCleanupRunning = true;
+    try {
+      await this.gcStagesInternal(nowMs, DEFAULT_ORPHAN_BLOB_GRACE_MS, {
+        maxStages: limits.backgroundCleanupBatchSize,
+        pruneDeliveredOutboxLimit: limits.backgroundCleanupOutboxBatchSize,
+      });
+    } catch {
+      // Bounded background cleanup must never fail an already-committed write
+    } finally {
+      this.elevatedCleanupRunning = false;
+    }
+  }
+
+  /**
+   * Returns live host storage, capacity band, outbox, tombstone, and R2 orphan diagnostics.
+   * Strictly host-operational: never included in exported bundles, checkpoints, or portable `explain`.
+   */
+  async getResourceStatus(
+    req: ReadRequest = {},
+  ): Promise<Result<ResourceStatusResponse, BedstoneHostError>> {
+    const bedstoneId = this.getInitializedBedstoneIdSync();
+    const authRes = await this.authorize({
+      token: req.token,
+      requiredScope: "read",
+      expectedBedstoneId: bedstoneId ?? undefined,
+    });
+    if (!authRes.ok) return authRes;
+
+    const nowMs = this.resolveNowMs(req.nowMs);
+    const bandState = this.refreshCapacityBandSync(nowMs);
+    const limits = this.resolvedLimits;
+
+    const openStagesCount = this.countOpenStagesRepoSync();
+    const totalStagesCount =
+      this.sql
+        .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM stages")
+        .toArray()[0]?.cnt ?? 0;
+    const artifactCount =
+      this.sql
+        .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM artifacts")
+        .toArray()[0]?.cnt ?? 0;
+    const pendingOutboxCount = this.getPendingOutboxCountSync(true);
+    const deliveredOutboxCount =
+      this.sql
+        .exec<{ cnt: number }>(
+          "SELECT COUNT(*) AS cnt FROM event_outbox WHERE delivered_at IS NOT NULL",
+        )
+        .toArray()[0]?.cnt ?? 0;
+    const deadLetteredOutboxCount =
+      this.sql
+        .exec<{ cnt: number }>(
+          "SELECT COUNT(*) AS cnt FROM event_outbox WHERE dead_lettered_at IS NOT NULL AND delivered_at IS NULL",
+        )
+        .toArray()[0]?.cnt ?? 0;
+    const tombstoneCount =
+      this.sql
+        .exec<{ cnt: number }>(
+          "SELECT COUNT(*) AS cnt FROM gc_stage_tombstones",
+        )
+        .toArray()[0]?.cnt ?? 0;
+    const inlineRow = this.sql
+      .exec<{ cnt: number; bytes: number }>(
+        "SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(bytes)), 0) AS bytes FROM inline_blobs",
+      )
+      .toArray()[0];
+    const orphanBlobCount =
+      this.sql
+        .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM uploaded_blobs")
+        .toArray()[0]?.cnt ?? 0;
+    const r2Orphans = this.readR2OrphanSummarySync();
+    let nextAlarmAt: number | null = null;
+    try {
+      nextAlarmAt = await this.ctx.storage.getAlarm();
+    } catch {
+      nextAlarmAt = null;
+    }
+
+    return ok({
+      bedstoneId,
+      databaseSizeBytes: bandState.databaseSizeBytes,
+      operatingStorageBudgetBytes: limits.operatingStorageBudgetBytes,
+      recoveryReserveBytes: limits.recoveryReserveBytes,
+      utilizationRatio: bandState.utilizationRatio,
+      capacityBand: bandState.band,
+      limits,
+      openStagesCount,
+      totalStagesCount,
+      artifactCount,
+      pendingOutboxCount,
+      deliveredOutboxCount,
+      deadLetteredOutboxCount,
+      tombstoneCount,
+      inlineBlobCount: inlineRow?.cnt ?? 0,
+      inlineBlobBytes: inlineRow?.bytes ?? 0,
+      orphanBlobCount,
+      r2OrphanCount: r2Orphans.count,
+      r2OrphanBytes: r2Orphans.bytes,
+      inFlightOperations: this.reservations.inFlightOperations,
+      inFlightBytes: this.reservations.inFlightBytes,
+      nextAlarmAt,
+    });
   }
 
   /** Plugs in a host callback emitter for draining `event_outbox` without needing `CF_API_TOKEN`. */
@@ -1270,51 +1732,17 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     return ok(ctx);
   }
 
-  private computeProtectedStageDigestsSync(): Set<string> {
-    const protectedDigests = new Set<string>();
-    const rows = this.sql
-      .exec<{ kind: string; parent_digests: string; raw_json: string }>(
-        "SELECT kind, parent_digests, raw_json FROM artifacts",
-      )
-      .toArray();
-    for (const row of rows) {
-      if (row.kind !== "inception") {
-        const parents = JSON.parse(row.parent_digests) as string[];
-        for (const p of parents) {
-          protectedDigests.add(p);
-        }
-      }
-      if (row.kind === "promote") {
-        const parsed = JSON.parse(row.raw_json) as SignedArtifact;
-        if (parsed.kind === "promote") {
-          protectedDigests.add(parsed.stage_digest);
-        }
-      }
-    }
-    return protectedDigests;
-  }
-
+  /**
+   * O(1) indexed expiry alarm scheduling using stages(status, protected_count, expires_at).
+   * Excludes parent-protected open stages without scanning the artifacts log.
+   */
   private async scheduleNextStageAlarm(nowMs?: number): Promise<number | null> {
-    const openStages = this.sql
-      .exec<{ digest: string; expiry: number }>(
-        "SELECT digest, (MIN(created_at, COALESCE(ingested_at, created_at)) + ttl_ms) AS expiry FROM stages WHERE status = 'open' AND ttl_ms IS NOT NULL",
+    const row = this.sql
+      .exec<{ next_expiry: number | null }>(
+        "SELECT MIN(expires_at) AS next_expiry FROM stages WHERE status = 'open' AND protected_count = 0 AND expires_at IS NOT NULL",
       )
-      .toArray();
-    if (openStages.length === 0) {
-      await this.ctx.storage.deleteAlarm();
-      return null;
-    }
-
-    const protectedDigests = this.computeProtectedStageDigestsSync();
-    let nextExpiry: number | null = null;
-    for (const stage of openStages) {
-      if (protectedDigests.has(stage.digest)) {
-        continue;
-      }
-      if (nextExpiry === null || stage.expiry < nextExpiry) {
-        nextExpiry = stage.expiry;
-      }
-    }
+      .toArray()[0];
+    const nextExpiry = row?.next_expiry ?? null;
 
     if (nextExpiry !== null) {
       const effectiveNow = Math.max(
@@ -1337,14 +1765,17 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
   /** Initializes a repository with its root `inception` artifact. */
   async inception(
     req: InceptionRequest,
-  ): Promise<Result<SubmitArtifactResponse, BedstoneError>> {
-    return this.submitArtifact({
-      artifact: req.artifact,
-      rawJson: req.rawJson,
-      blobs: req.blobs,
-      token: req.token,
-      nowMs: req.nowMs,
-    });
+  ): Promise<Result<SubmitArtifactResponse, BedstoneHostError>> {
+    return this.submitArtifactInternal(
+      {
+        artifact: req.artifact,
+        rawJson: req.rawJson,
+        blobs: req.blobs,
+        token: req.token,
+        nowMs: req.nowMs,
+      },
+      undefined,
+    );
   }
 
   /**
@@ -1354,7 +1785,87 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
    */
   async submitArtifact(
     req: SubmitArtifactRequest,
-  ): Promise<Result<SubmitArtifactResponse, BedstoneError>> {
+  ): Promise<Result<SubmitArtifactResponse, BedstoneHostError>> {
+    return this.submitArtifactInternal(req, undefined);
+  }
+
+  private async submitArtifactInternal(
+    req: SubmitArtifactRequest,
+    externalReservation: InFlightReservation | undefined,
+  ): Promise<Result<SubmitArtifactResponse, BedstoneHostError>> {
+    const limits = this.resolvedLimits;
+    const preNowMs = this.resolveNowMs(req.nowMs);
+    const currentBandHint = this.readPersistedCapacityBandSync();
+
+    // Early direct-RPC / raw payload byte & map count bounds before parsing/hashing
+    let rawJsonBytes = 0;
+    if (req.rawJson !== undefined) {
+      rawJsonBytes = utf8ByteLength(req.rawJson);
+      if (rawJsonBytes > limits.maxJsonRequestBytes) {
+        return err(
+          payloadTooLargeError({
+            resource: "json_body",
+            limitBytes: limits.maxJsonRequestBytes,
+            actualBytes: rawJsonBytes,
+            capacityBand: currentBandHint,
+            message: `rawJson payload (${rawJsonBytes} bytes) exceeds maximum allowed size of ${limits.maxJsonRequestBytes} bytes`,
+            nextAction:
+              "Upload large blobs separately via PUT /blobs and submit a smaller manifest",
+          }),
+        );
+      }
+    }
+    let reqBlobsTotalBytes = 0;
+    if (req.blobs !== undefined) {
+      const entries = Object.entries(req.blobs);
+      if (entries.length > limits.maxBlobMapEntries) {
+        return err(
+          payloadTooLargeError({
+            resource: "blob_map_entries",
+            limitBytes: limits.maxJsonRequestBytes,
+            limitCount: limits.maxBlobMapEntries,
+            capacityBand: currentBandHint,
+            message: `blobs map contains ${entries.length} entries, exceeding maximum of ${limits.maxBlobMapEntries} entries`,
+            nextAction:
+              "Upload blobs individually via PUT /blobs and submit a manifest-only artifact",
+          }),
+        );
+      }
+      for (const [, rawBytes] of entries) {
+        const len =
+          rawBytes instanceof Uint8Array
+            ? rawBytes.byteLength
+            : new Uint8Array(rawBytes).byteLength;
+        if (len > limits.maxBlobRequestBytes) {
+          return err(
+            payloadTooLargeError({
+              resource: "blob_body",
+              limitBytes: limits.maxBlobRequestBytes,
+              actualBytes: len,
+              capacityBand: currentBandHint,
+              message: `Blob (${len} bytes) exceeds maximum allowed blob size of ${limits.maxBlobRequestBytes} bytes`,
+              nextAction:
+                "Reduce blob size below limitBytes or split large content into smaller files",
+            }),
+          );
+        }
+        reqBlobsTotalBytes += len;
+        if (rawJsonBytes + reqBlobsTotalBytes > limits.maxJsonRequestBytes) {
+          return err(
+            payloadTooLargeError({
+              resource: "json_body",
+              limitBytes: limits.maxJsonRequestBytes,
+              actualBytes: rawJsonBytes + reqBlobsTotalBytes,
+              capacityBand: currentBandHint,
+              message: `Combined artifact submission payload (${rawJsonBytes + reqBlobsTotalBytes} bytes) exceeds maximum allowed size of ${limits.maxJsonRequestBytes} bytes`,
+              nextAction:
+                "Upload blobs individually via PUT /blobs and submit a manifest-only artifact",
+            }),
+          );
+        }
+      }
+    }
+
     let candidate: unknown = req.artifact;
     if (req.rawJson !== undefined) {
       const parsedRes = parseStrictCanonicalJson(req.rawJson);
@@ -1368,6 +1879,16 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const canonicalRes = canonicalizeJcs(artifact);
     if (!canonicalRes.ok) return canonicalRes;
     const canonicalJson = canonicalRes.value;
+
+    // Enforce SQLite row ceiling, manifest bytes, tree file count, and path metadata bounds early
+    const boundsRes = checkArtifactPayloadBounds(
+      artifact,
+      canonicalJson,
+      limits,
+      currentBandHint,
+    );
+    if (!boundsRes.ok) return boundsRes;
+    const { manifestBytes } = boundsRes.value;
 
     const digestRes = await digestManifest(
       artifact as unknown as Record<string, unknown>,
@@ -1402,6 +1923,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       }
     }
     const releaseBlobPins = this.pinInFlightBlobs(pinnedBlobHashes);
+    let ownedReservation: InFlightReservation | null = null;
 
     try {
       const authRes = await this.authorize({
@@ -1410,6 +1932,158 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         expectedBedstoneId: targetBedstoneId,
       });
       if (!authRes.ok) return authRes;
+
+      const bandState = this.refreshCapacityBandSync(preNowMs);
+      const ingressBytes = manifestBytes + reqBlobsTotalBytes;
+
+      if (externalReservation === undefined) {
+        const resAcquire = this.reservations.acquire(
+          ingressBytes,
+          limits,
+          bandState.band,
+        );
+        if (!resAcquire.ok) return resAcquire;
+        ownedReservation = resAcquire.value;
+      }
+
+      // Coarse authenticated per-repository sliding-window budgets (requests, writes, ingress bytes)
+      const reqWindowCheck = this.repoRequestWindow.check(
+        preNowMs,
+        limits.rateWindowMs,
+        1,
+        limits.repoMaxRequestsPerWindow,
+      );
+      if (!reqWindowCheck.allowed) {
+        return err(
+          rateLimitedError({
+            scope: "repository",
+            retryAfterMs: reqWindowCheck.retryAfterMs,
+            capacityBand: bandState.band,
+            limitCount: limits.repoMaxRequestsPerWindow,
+            message: `Repository request rate limit (${limits.repoMaxRequestsPerWindow} per ${limits.rateWindowMs}ms) exceeded`,
+            nextAction: "Wait for retryAfterMs and retry with backoff",
+          }),
+        );
+      }
+      const writeWindowCheck = this.repoWriteWindow.check(
+        preNowMs,
+        limits.rateWindowMs,
+        1,
+        limits.repoMaxWritesPerWindow,
+      );
+      if (!writeWindowCheck.allowed) {
+        return err(
+          rateLimitedError({
+            scope: "repository",
+            retryAfterMs: writeWindowCheck.retryAfterMs,
+            capacityBand: bandState.band,
+            limitCount: limits.repoMaxWritesPerWindow,
+            message: `Repository write rate limit (${limits.repoMaxWritesPerWindow} per ${limits.rateWindowMs}ms) exceeded`,
+            nextAction: "Wait for retryAfterMs and retry with backoff",
+          }),
+        );
+      }
+      const ingressWindowCheck = this.repoIngressBytesWindow.check(
+        preNowMs,
+        limits.rateWindowMs,
+        ingressBytes,
+        limits.repoMaxIngressBytesPerWindow,
+      );
+      if (!ingressWindowCheck.allowed) {
+        return err(
+          rateLimitedError({
+            scope: "repository",
+            retryAfterMs: ingressWindowCheck.retryAfterMs,
+            capacityBand: bandState.band,
+            limitBytes: limits.repoMaxIngressBytesPerWindow,
+            message: `Repository ingress byte budget (${limits.repoMaxIngressBytesPerWindow} bytes per ${limits.rateWindowMs}ms) exceeded`,
+            nextAction:
+              "Wait for retryAfterMs, deduplicate unchanged blobs, and retry",
+          }),
+        );
+      }
+      this.repoRequestWindow.record(preNowMs, limits.rateWindowMs, 1);
+      this.repoWriteWindow.record(preNowMs, limits.rateWindowMs, 1);
+      this.repoIngressBytesWindow.record(
+        preNowMs,
+        limits.rateWindowMs,
+        ingressBytes,
+      );
+
+      // Pre-crypto storage band & outbox backpressure admission checks
+      const activePolicyForAdmission =
+        artifact.kind === "policy"
+          ? this.readActivePolicyQuickSync()
+          : undefined;
+      const isCriticalAdmission =
+        artifact.kind === "inception" ||
+        isCriticalWrite(artifact, activePolicyForAdmission);
+
+      if (bandState.band === "constrained" && artifact.kind === "stage") {
+        return err(
+          capacityExceededError({
+            resource: "storage",
+            capacityBand: "constrained",
+            retryable: true,
+            retryAfterMs: 5_000,
+            limitBytes: limits.operatingStorageBudgetBytes,
+            message:
+              "Repository storage utilization is constrained; speculative stage submissions are temporarily paused",
+            nextAction:
+              "Complete or clean up existing stages via POST /gc-stages and drain delivered outbox events, then retry",
+          }),
+        );
+      }
+      if (bandState.band === "critical" && !isCriticalAdmission) {
+        return err(
+          capacityExceededError({
+            resource: "storage",
+            capacityBand: "critical",
+            retryable: false,
+            limitBytes: limits.operatingStorageBudgetBytes,
+            message:
+              "Repository storage utilization is critical; discretionary writes are paused to preserve recovery reserve",
+            nextAction:
+              "Run POST /gc-stages and POST /drain-outbox, or contact an operator to increase operatingStorageBudgetBytes",
+          }),
+        );
+      }
+      if (artifact.kind !== "inception" && !isCriticalAdmission) {
+        const pendingOutbox = this.getPendingOutboxCountSync();
+        if (pendingOutbox >= limits.maxPendingOutboxEvents) {
+          return err(
+            capacityExceededError({
+              resource: "outbox_pending",
+              capacityBand: bandState.band,
+              retryable: true,
+              retryAfterMs: 5_000,
+              limitCount: limits.maxPendingOutboxEvents,
+              currentCount: pendingOutbox,
+              message: `Pending outbox backlog (${pendingOutbox}) reached host limit of ${limits.maxPendingOutboxEvents} undelivered events`,
+              nextAction:
+                "Drain pending outbox events via POST /drain-outbox before submitting additional writes",
+            }),
+          );
+        }
+      }
+      if (artifact.kind === "stage") {
+        const openRepoStages = this.countOpenStagesRepoSync();
+        if (openRepoStages >= limits.maxOpenStagesPerRepo) {
+          return err(
+            capacityExceededError({
+              resource: "open_stages_repo",
+              capacityBand: bandState.band,
+              retryable: true,
+              retryAfterMs: 5_000,
+              limitCount: limits.maxOpenStagesPerRepo,
+              currentCount: openRepoStages,
+              message: `Repository has ${openRepoStages} open stages, reaching host limit of ${limits.maxOpenStagesPerRepo}`,
+              nextAction:
+                "Promote, reject, or garbage-collect open stages via POST /gc-stages before staging new proposals",
+            }),
+          );
+        }
+      }
 
       await this.awaitActiveR2Deletes(pinnedBlobHashes);
 
@@ -1579,8 +2253,123 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         }
       }
 
-      // L-4 & M-5: Persist >64 KiB R2 blobs only AFTER cryptographic verification succeeds
+      // Charge & enforce per-verified-signer and per-verified-issuer budgets ONLY after cryptographic verification!
+      const verifiedNowMs = clock.now();
+      for (const signerId of entry.verifiedSigners) {
+        const signerRate = this.signerWriteWindow.check(
+          signerId,
+          verifiedNowMs,
+          limits.rateWindowMs,
+          1,
+          limits.signerMaxWritesPerWindow,
+        );
+        if (!signerRate.allowed) {
+          return err(
+            rateLimitedError({
+              scope: "signer",
+              retryAfterMs: signerRate.retryAfterMs,
+              capacityBand: bandState.band,
+              limitCount: limits.signerMaxWritesPerWindow,
+              message: `Signer "${signerId}" exceeded write rate limit (${limits.signerMaxWritesPerWindow} per ${limits.rateWindowMs}ms)`,
+              nextAction: "Wait for retryAfterMs and retry with backoff",
+            }),
+          );
+        }
+      }
+      if (entry.delegation !== undefined) {
+        const issuerRate = this.issuerWriteWindow.check(
+          entry.delegation.issuerId,
+          verifiedNowMs,
+          limits.rateWindowMs,
+          1,
+          limits.issuerMaxWritesPerWindow,
+        );
+        if (!issuerRate.allowed) {
+          return err(
+            rateLimitedError({
+              scope: "issuer",
+              retryAfterMs: issuerRate.retryAfterMs,
+              capacityBand: bandState.band,
+              limitCount: limits.issuerMaxWritesPerWindow,
+              message: `Delegating issuer "${entry.delegation.issuerId}" exceeded write rate limit (${limits.issuerMaxWritesPerWindow} per ${limits.rateWindowMs}ms)`,
+              nextAction:
+                "Reduce delegate burst rate under this issuer and retry after retryAfterMs",
+            }),
+          );
+        }
+      }
+
+      if (artifact.kind === "stage") {
+        for (const signerId of entry.verifiedSigners) {
+          const signerOpen = this.countOpenStagesForSignerSync(signerId);
+          if (signerOpen >= limits.maxOpenStagesPerSigner) {
+            return err(
+              capacityExceededError({
+                resource: "open_stages_signer",
+                capacityBand: bandState.band,
+                retryable: true,
+                retryAfterMs: 5_000,
+                limitCount: limits.maxOpenStagesPerSigner,
+                currentCount: signerOpen,
+                message: `Signer "${signerId}" has ${signerOpen} open stages, reaching host limit of ${limits.maxOpenStagesPerSigner}`,
+                nextAction:
+                  "Wait for existing stages to expire, be promoted, or be collected via POST /gc-stages",
+              }),
+            );
+          }
+        }
+        if (entry.delegation !== undefined) {
+          const issuerOpen = this.countOpenStagesForIssuerSync(
+            entry.delegation.issuerId,
+          );
+          if (issuerOpen >= limits.maxOpenStagesPerIssuer) {
+            return err(
+              capacityExceededError({
+                resource: "open_stages_issuer",
+                capacityBand: bandState.band,
+                retryable: true,
+                retryAfterMs: 5_000,
+                limitCount: limits.maxOpenStagesPerIssuer,
+                currentCount: issuerOpen,
+                message: `Delegating issuer "${entry.delegation.issuerId}" has ${issuerOpen} open stages across delegates, reaching host limit of ${limits.maxOpenStagesPerIssuer}`,
+                nextAction:
+                  "Promote or clean up open delegated stages under this issuer before submitting more",
+              }),
+            );
+          }
+        }
+      }
+
+      // L-4 & M-5: Persist >64 KiB R2 blobs only AFTER cryptographic verification and quota pre-checks succeed
       // and only when referenced by the verified artifact's tree.
+      let r2BatchBytes = 0;
+      for (const [sha, bytes] of r2BlobsToCommit.entries()) {
+        if (verifiedReferencedBlobs.has(sha)) {
+          r2BatchBytes += bytes.byteLength;
+        }
+      }
+      if (r2BatchBytes > 0) {
+        const r2Check = this.r2UploadBytesWindow.check(
+          verifiedNowMs,
+          limits.rateWindowMs,
+          r2BatchBytes,
+          limits.maxR2UploadBytesPerWindow,
+        );
+        if (!r2Check.allowed) {
+          return err(
+            capacityExceededError({
+              resource: "r2_uploads",
+              capacityBand: bandState.band,
+              retryable: true,
+              retryAfterMs: r2Check.retryAfterMs,
+              limitBytes: limits.maxR2UploadBytesPerWindow,
+              message: `Repository R2 upload byte budget (${limits.maxR2UploadBytesPerWindow} bytes per ${limits.rateWindowMs}ms) exceeded`,
+              nextAction:
+                "Wait for retryAfterMs and upload only changed >64 KiB blobs",
+            }),
+          );
+        }
+      }
       for (const [sha, bytes] of r2BlobsToCommit.entries()) {
         if (!verifiedReferencedBlobs.has(sha)) continue;
         const putRes = await storeBlob({
@@ -1594,6 +2383,11 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           deferInlineWrite: true,
         });
         if (!putRes.ok) return putRes;
+        this.r2UploadBytesWindow.record(
+          verifiedNowMs,
+          limits.rateWindowMs,
+          bytes.byteLength,
+        );
       }
 
       const isPermanentWrite = artifact.kind !== "stage";
@@ -1636,7 +2430,8 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         return refs;
       };
 
-      let txResult: Result<SubmitArtifactResponse, BedstoneError> | null = null;
+      let txResult: Result<SubmitArtifactResponse, BedstoneHostError> | null = null;
+      let protectedStagesChanged = false;
 
       for (
         let cpAttempt = 0;
@@ -1801,8 +2596,14 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           }
         }
 
-        const txOutcome = this.ctx.storage.transactionSync(
-          (): Result<SubmitArtifactResponse, BedstoneError> | "retry_checkpoint" => {
+        let txOutcome:
+          | Result<SubmitArtifactResponse, BedstoneHostError>
+          | "retry_checkpoint";
+        try {
+          txOutcome = this.ctx.storage.transactionSync(
+            ():
+              | Result<SubmitArtifactResponse, BedstoneHostError>
+              | "retry_checkpoint" => {
           if (artifact.kind === "inception") {
             const cnt =
               this.sql
@@ -2060,14 +2861,6 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             }
           }
 
-          for (const [sha, bytes] of inlineBlobsToCommit.entries()) {
-            if (!verifiedReferencedBlobs.has(sha)) continue;
-            writeInlineBlobSync(this.sql, sha, bytes);
-          }
-          for (const sha of verifiedReferencedBlobs) {
-            this.sql.exec("DELETE FROM uploaded_blobs WHERE sha256 = ?", sha);
-          }
-
           const txTombstone = this.sql
             .exec<{ digest: string }>(
               "SELECT digest FROM gc_stage_tombstones WHERE digest = ? LIMIT 1",
@@ -2081,6 +2874,215 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
               artifactDigest,
               field: "digest",
             });
+          }
+
+          // Atomic budget recheck inside transactionSync so concurrent submissions can NEVER overspend quota
+          let projectedNewInlineBytes = 0;
+          for (const [sha, bytes] of inlineBlobsToCommit.entries()) {
+            if (
+              verifiedReferencedBlobs.has(sha) &&
+              !hasInlineBlobSync(this.sql, sha)
+            ) {
+              projectedNewInlineBytes += bytes.byteLength + 128;
+            }
+          }
+          const projectedSqliteDelta =
+            manifestBytes + projectedNewInlineBytes + 1_024;
+          const liveDbSize = this.getDatabaseSizeBytesSync();
+          const liveBandEval = computeCapacityBand(
+            this.readPersistedCapacityBandSync(),
+            liveDbSize,
+            limits,
+          );
+          const liveActivePolicy =
+            artifact.kind === "policy"
+              ? this.readActivePolicyQuickSync()
+              : undefined;
+          const isLiveCritical =
+            artifact.kind === "inception" ||
+            isCriticalWrite(artifact, liveActivePolicy);
+
+          if (liveBandEval.band === "constrained" && artifact.kind === "stage") {
+            return err(
+              capacityExceededError({
+                resource: "storage",
+                capacityBand: "constrained",
+                retryable: true,
+                retryAfterMs: 5_000,
+                limitBytes: limits.operatingStorageBudgetBytes,
+                message:
+                  "Repository storage utilization is constrained; speculative stage submissions are temporarily paused",
+                nextAction:
+                  "Run POST /gc-stages and drain delivered outbox events, then retry",
+              }),
+            );
+          }
+          if (liveBandEval.band === "critical" && !isLiveCritical) {
+            return err(
+              capacityExceededError({
+                resource: "storage",
+                capacityBand: "critical",
+                retryable: false,
+                limitBytes: limits.operatingStorageBudgetBytes,
+                message:
+                  "Repository storage utilization is critical; discretionary writes are paused to preserve recovery reserve",
+                nextAction:
+                  "Run POST /gc-stages and POST /drain-outbox, or contact an operator to increase operatingStorageBudgetBytes",
+              }),
+            );
+          }
+          const allowedStorageCeiling = isLiveCritical
+            ? limits.operatingStorageBudgetBytes
+            : Math.max(
+                0,
+                limits.operatingStorageBudgetBytes - limits.recoveryReserveBytes,
+              );
+          if (
+            artifact.kind !== "inception" &&
+            liveDbSize + projectedSqliteDelta > allowedStorageCeiling
+          ) {
+            return err(
+              capacityExceededError({
+                resource: "storage",
+                capacityBand: isLiveCritical ? "critical" : liveBandEval.band,
+                retryable: !isLiveCritical,
+                ...(!isLiveCritical ? { retryAfterMs: 5_000 } : {}),
+                limitBytes: limits.operatingStorageBudgetBytes,
+                message: isLiveCritical
+                  ? `Critical write (${projectedSqliteDelta} projected bytes) exceeds remaining recovery reserve below operating budget (${limits.operatingStorageBudgetBytes} bytes)`
+                  : `Projected write (${projectedSqliteDelta} bytes) would exhaust operating storage headroom before recovery reserve (${limits.operatingStorageBudgetBytes} bytes budget)`,
+                nextAction:
+                  "Run POST /gc-stages and POST /drain-outbox, or ask an operator to raise operatingStorageBudgetBytes",
+              }),
+            );
+          }
+
+          if (artifact.kind !== "inception" && !isLiveCritical) {
+            const livePendingOutbox = this.getPendingOutboxCountSync();
+            if (livePendingOutbox >= limits.maxPendingOutboxEvents) {
+              return err(
+                capacityExceededError({
+                  resource: "outbox_pending",
+                  capacityBand: liveBandEval.band,
+                  retryable: true,
+                  retryAfterMs: 5_000,
+                  limitCount: limits.maxPendingOutboxEvents,
+                  currentCount: livePendingOutbox,
+                  message: `Pending outbox backlog (${livePendingOutbox}) reached host limit of ${limits.maxPendingOutboxEvents} undelivered events`,
+                  nextAction:
+                    "Drain pending outbox events via POST /drain-outbox before submitting additional writes",
+                }),
+              );
+            }
+          }
+
+          for (const signerId of entry.verifiedSigners) {
+            const txSignerRate = this.signerWriteWindow.check(
+              signerId,
+              ingestNowMs,
+              limits.rateWindowMs,
+              1,
+              limits.signerMaxWritesPerWindow,
+            );
+            if (!txSignerRate.allowed) {
+              return err(
+                rateLimitedError({
+                  scope: "signer",
+                  retryAfterMs: txSignerRate.retryAfterMs,
+                  capacityBand: liveBandEval.band,
+                  limitCount: limits.signerMaxWritesPerWindow,
+                  message: `Signer "${signerId}" exceeded write rate limit (${limits.signerMaxWritesPerWindow} per ${limits.rateWindowMs}ms)`,
+                  nextAction: "Wait for retryAfterMs and retry with backoff",
+                }),
+              );
+            }
+          }
+          if (entry.delegation !== undefined) {
+            const txIssuerRate = this.issuerWriteWindow.check(
+              entry.delegation.issuerId,
+              ingestNowMs,
+              limits.rateWindowMs,
+              1,
+              limits.issuerMaxWritesPerWindow,
+            );
+            if (!txIssuerRate.allowed) {
+              return err(
+                rateLimitedError({
+                  scope: "issuer",
+                  retryAfterMs: txIssuerRate.retryAfterMs,
+                  capacityBand: liveBandEval.band,
+                  limitCount: limits.issuerMaxWritesPerWindow,
+                  message: `Delegating issuer "${entry.delegation.issuerId}" exceeded write rate limit (${limits.issuerMaxWritesPerWindow} per ${limits.rateWindowMs}ms)`,
+                  nextAction:
+                    "Reduce delegate burst rate under this issuer and retry after retryAfterMs",
+                }),
+              );
+            }
+          }
+
+          if (artifact.kind === "stage") {
+            const txOpenRepo = this.countOpenStagesRepoSync();
+            if (txOpenRepo >= limits.maxOpenStagesPerRepo) {
+              return err(
+                capacityExceededError({
+                  resource: "open_stages_repo",
+                  capacityBand: liveBandEval.band,
+                  retryable: true,
+                  retryAfterMs: 5_000,
+                  limitCount: limits.maxOpenStagesPerRepo,
+                  currentCount: txOpenRepo,
+                  message: `Repository has ${txOpenRepo} open stages, reaching host limit of ${limits.maxOpenStagesPerRepo}`,
+                  nextAction:
+                    "Promote, reject, or garbage-collect open stages via POST /gc-stages before staging new proposals",
+                }),
+              );
+            }
+            for (const signerId of entry.verifiedSigners) {
+              const txSignerOpen = this.countOpenStagesForSignerSync(signerId);
+              if (txSignerOpen >= limits.maxOpenStagesPerSigner) {
+                return err(
+                  capacityExceededError({
+                    resource: "open_stages_signer",
+                    capacityBand: liveBandEval.band,
+                    retryable: true,
+                    retryAfterMs: 5_000,
+                    limitCount: limits.maxOpenStagesPerSigner,
+                    currentCount: txSignerOpen,
+                    message: `Signer "${signerId}" has ${txSignerOpen} open stages, reaching host limit of ${limits.maxOpenStagesPerSigner}`,
+                    nextAction:
+                      "Wait for existing stages to expire, be promoted, or be collected via POST /gc-stages",
+                  }),
+                );
+              }
+            }
+            if (entry.delegation !== undefined) {
+              const txIssuerOpen = this.countOpenStagesForIssuerSync(
+                entry.delegation.issuerId,
+              );
+              if (txIssuerOpen >= limits.maxOpenStagesPerIssuer) {
+                return err(
+                  capacityExceededError({
+                    resource: "open_stages_issuer",
+                    capacityBand: liveBandEval.band,
+                    retryable: true,
+                    retryAfterMs: 5_000,
+                    limitCount: limits.maxOpenStagesPerIssuer,
+                    currentCount: txIssuerOpen,
+                    message: `Delegating issuer "${entry.delegation.issuerId}" has ${txIssuerOpen} open stages across delegates, reaching host limit of ${limits.maxOpenStagesPerIssuer}`,
+                    nextAction:
+                      "Promote or clean up open delegated stages under this issuer before submitting more",
+                  }),
+                );
+              }
+            }
+          }
+
+          for (const [sha, bytes] of inlineBlobsToCommit.entries()) {
+            if (!verifiedReferencedBlobs.has(sha)) continue;
+            writeInlineBlobSync(this.sql, sha, bytes);
+          }
+          for (const sha of verifiedReferencedBlobs) {
+            this.sql.exec("DELETE FROM uploaded_blobs WHERE sha256 = ?", sha);
           }
 
           this.sql.exec(
@@ -2157,7 +3159,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             }
           }
 
-          applyVerifiedArtifactSync(
+          protectedStagesChanged = applyVerifiedArtifactSync(
             this.sql,
             {
               entry: committedEntry,
@@ -2261,6 +3263,24 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             event,
           });
         });
+        } catch (txErr) {
+          if (isSqliteFullError(txErr)) {
+            this.persistCapacityBandSync("critical", ingestNowMs);
+            return err(
+              capacityExceededError({
+                resource: "storage",
+                capacityBand: "critical",
+                retryable: false,
+                limitBytes: limits.operatingStorageBudgetBytes,
+                message:
+                  "SQLite storage is full (SQLITE_FULL); artifact write rolled back without advancing state or outbox",
+                nextAction:
+                  "Run POST /gc-stages and POST /drain-outbox or contact an operator to expand storage capacity",
+              }),
+            );
+          }
+          throw txErr;
+        }
 
         if (txOutcome === "retry_checkpoint") {
           continue;
@@ -2281,6 +3301,28 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         return txResult;
       }
 
+      // Atomically committed: record verified signer/issuer rate usage and update pending outbox count cache
+      const commitNowMs = clock.now();
+      if (this.pendingOutboxCountCache !== null) {
+        this.pendingOutboxCountCache += 1;
+      }
+      for (const signerId of entry.verifiedSigners) {
+        this.signerWriteWindow.record(
+          signerId,
+          commitNowMs,
+          limits.rateWindowMs,
+          1,
+        );
+      }
+      if (entry.delegation !== undefined) {
+        this.issuerWriteWindow.record(
+          entry.delegation.issuerId,
+          commitNowMs,
+          limits.rateWindowMs,
+          1,
+        );
+      }
+
       if (stepVerifiedBlobs && stepVerifiedBlobs.size > priorVerifiedCount) {
         if (stepVerifiedBlobs.size > BedstoneDO.MAX_VERIFIED_BLOB_CACHE) {
           this.verifiedBlobSizes.clear();
@@ -2290,16 +3332,40 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         }
       }
 
-      if (artifact.kind === "stage" && artifact.ttl_ms !== undefined) {
+      let postBand = this.refreshCapacityBandSync(commitNowMs);
+      if (postBand.band === "elevated") {
+        await this.maybeRunElevatedBoundedCleanup(commitNowMs);
+        postBand = this.refreshCapacityBandSync(commitNowMs);
+      }
+
+      if (
+        artifact.kind === "stage" ||
+        artifact.kind === "promote" ||
+        protectedStagesChanged
+      ) {
         try {
-          await this.scheduleNextStageAlarm(clock.now());
+          await this.scheduleNextStageAlarm(commitNowMs);
         } catch {
           // Post-commit alarm scheduling error must never fail an already-committed artifact
         }
       }
 
+      const capacityWarning = buildCapacityWarning(
+        postBand.band,
+        postBand.utilizationRatio,
+        postBand.databaseSizeBytes,
+        limits.operatingStorageBudgetBytes,
+      );
+      if (capacityWarning !== undefined) {
+        return ok({
+          ...txResult.value,
+          capacityWarning,
+        });
+      }
+
       return txResult;
     } finally {
+      ownedReservation?.release();
       releaseBlobPins();
     }
   }
@@ -2307,7 +3373,16 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
   /** Stores a content-addressed blob: <= 64 KiB inline in SQLite, > 64 KiB in R2. */
   async putBlob(
     req: PutBlobRequest,
-  ): Promise<Result<PutBlobResponse, BedstoneError>> {
+  ): Promise<Result<PutBlobResponse, BedstoneHostError>> {
+    return this.putBlobInternal(req, undefined);
+  }
+
+  private async putBlobInternal(
+    req: PutBlobRequest,
+    externalReservation: InFlightReservation | undefined,
+  ): Promise<Result<PutBlobResponse, BedstoneHostError>> {
+    const limits = this.resolvedLimits;
+    const nowMs = this.resolveNowMs(req.nowMs);
     const existingBedstoneId = this.getInitializedBedstoneIdSync();
     if (existingBedstoneId === null) {
       return err({
@@ -2326,60 +3401,347 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
 
     const bytes =
       req.bytes instanceof Uint8Array ? req.bytes : new Uint8Array(req.bytes);
-    if (bytes.byteLength > MAX_BLOB_REQUEST_BYTES) {
-      return err({
-        code: "InvalidManifest",
-        message: `Blob exceeds maximum allowed size of ${MAX_BLOB_REQUEST_BYTES} bytes`,
-        path: "bytes",
-      });
-    }
-    const actualSha = await sha256Hex(bytes, this.cryptoPort);
-    if (
-      req.expectedSha256 !== undefined &&
-      req.expectedSha256 !== actualSha
-    ) {
-      return err({
-        code: "DigestMismatch",
-        message: "Blob SHA-256 does not match expected sha256",
-        expected: req.expectedSha256,
-        actual: actualSha,
-        target: `blob:${req.expectedSha256}`,
-      });
+    const bandState = this.refreshCapacityBandSync(nowMs);
+
+    if (bytes.byteLength > limits.maxBlobRequestBytes) {
+      return err(
+        payloadTooLargeError({
+          resource: "blob_body",
+          limitBytes: limits.maxBlobRequestBytes,
+          actualBytes: bytes.byteLength,
+          capacityBand: bandState.band,
+          message: `Blob (${bytes.byteLength} bytes) exceeds maximum allowed size of ${limits.maxBlobRequestBytes} bytes`,
+          nextAction:
+            "Reduce blob size below limitBytes or split large content into smaller files",
+        }),
+      );
     }
 
-    const releasePin = this.pinInFlightBlobs([actualSha]);
-    if (this.activeGcCount > 0) {
-      this.gcProtectedBlobs.add(actualSha);
+    let ownedReservation: InFlightReservation | null = null;
+    if (externalReservation === undefined) {
+      const resAcquire = this.reservations.acquire(
+        bytes.byteLength,
+        limits,
+        bandState.band,
+      );
+      if (!resAcquire.ok) return resAcquire;
+      ownedReservation = resAcquire.value;
     }
+
     try {
-      await this.awaitActiveR2Deletes([actualSha]);
-      const stored = await storeBlob({
-        sql: this.sql,
-        bucket: this.env.BEDSTONE_BLOBS,
-        bytes,
-        bedstoneId: targetBedstoneId,
-        expectedSha256: actualSha,
-        precomputedSha256: actualSha,
-        crypto: this.cryptoPort,
-      });
-      if (stored.ok) {
-        const uploadedAt = this.resolveNowMs(req.nowMs);
-        this.sql.exec(
-          `INSERT INTO uploaded_blobs (sha256, storage, size, uploaded_at)
-           VALUES (?, ?, ?, ?)
-           ON CONFLICT(sha256) DO UPDATE SET
-             storage = excluded.storage,
-             size = excluded.size,
-             uploaded_at = excluded.uploaded_at`,
-          actualSha,
-          stored.value.storage,
-          stored.value.size,
-          uploadedAt,
+      // Repository sliding-window budgets
+      const reqCheck = this.repoRequestWindow.check(
+        nowMs,
+        limits.rateWindowMs,
+        1,
+        limits.repoMaxRequestsPerWindow,
+      );
+      if (!reqCheck.allowed) {
+        return err(
+          rateLimitedError({
+            scope: "repository",
+            retryAfterMs: reqCheck.retryAfterMs,
+            capacityBand: bandState.band,
+            limitCount: limits.repoMaxRequestsPerWindow,
+            message: `Repository request rate limit (${limits.repoMaxRequestsPerWindow} per ${limits.rateWindowMs}ms) exceeded`,
+            nextAction: "Wait for retryAfterMs and retry with backoff",
+          }),
         );
       }
-      return stored;
+      const writeCheck = this.repoWriteWindow.check(
+        nowMs,
+        limits.rateWindowMs,
+        1,
+        limits.repoMaxWritesPerWindow,
+      );
+      if (!writeCheck.allowed) {
+        return err(
+          rateLimitedError({
+            scope: "repository",
+            retryAfterMs: writeCheck.retryAfterMs,
+            capacityBand: bandState.band,
+            limitCount: limits.repoMaxWritesPerWindow,
+            message: `Repository write rate limit (${limits.repoMaxWritesPerWindow} per ${limits.rateWindowMs}ms) exceeded`,
+            nextAction: "Wait for retryAfterMs and retry with backoff",
+          }),
+        );
+      }
+      const ingressCheck = this.repoIngressBytesWindow.check(
+        nowMs,
+        limits.rateWindowMs,
+        bytes.byteLength,
+        limits.repoMaxIngressBytesPerWindow,
+      );
+      if (!ingressCheck.allowed) {
+        return err(
+          rateLimitedError({
+            scope: "repository",
+            retryAfterMs: ingressCheck.retryAfterMs,
+            capacityBand: bandState.band,
+            limitBytes: limits.repoMaxIngressBytesPerWindow,
+            message: `Repository ingress byte budget (${limits.repoMaxIngressBytesPerWindow} bytes per ${limits.rateWindowMs}ms) exceeded`,
+            nextAction: "Wait for retryAfterMs and upload only missing blobs",
+          }),
+        );
+      }
+      this.repoRequestWindow.record(nowMs, limits.rateWindowMs, 1);
+      this.repoWriteWindow.record(nowMs, limits.rateWindowMs, 1);
+      this.repoIngressBytesWindow.record(
+        nowMs,
+        limits.rateWindowMs,
+        bytes.byteLength,
+      );
+
+      // Constrained & critical bands refuse new standalone blob uploads
+      if (bandState.band === "constrained" || bandState.band === "critical") {
+        return err(
+          capacityExceededError({
+            resource: "storage",
+            capacityBand: bandState.band,
+            retryable: bandState.band === "constrained",
+            ...(bandState.band === "constrained"
+              ? { retryAfterMs: 5_000 }
+              : {}),
+            limitBytes: limits.operatingStorageBudgetBytes,
+            message: `Repository storage utilization is ${bandState.band}; standalone blob uploads are paused`,
+            nextAction:
+              "Run POST /gc-stages and POST /drain-outbox to reclaim space before uploading new blobs",
+          }),
+        );
+      }
+
+      const actualSha = await sha256Hex(bytes, this.cryptoPort);
+      if (
+        req.expectedSha256 !== undefined &&
+        req.expectedSha256 !== actualSha
+      ) {
+        return err({
+          code: "DigestMismatch",
+          message: "Blob SHA-256 does not match expected sha256",
+          expected: req.expectedSha256,
+          actual: actualSha,
+          target: `blob:${req.expectedSha256}`,
+        });
+      }
+
+      const isR2Blob = bytes.byteLength > INLINE_BLOB_MAX_BYTES;
+      const alreadyTrackedOrphan =
+        this.sql
+          .exec<{ found: number }>(
+            "SELECT 1 AS found FROM uploaded_blobs WHERE sha256 = ? LIMIT 1",
+            actualSha,
+          )
+          .toArray().length > 0;
+
+      if (isR2Blob) {
+        const r2RateCheck = this.r2UploadBytesWindow.check(
+          nowMs,
+          limits.rateWindowMs,
+          bytes.byteLength,
+          limits.maxR2UploadBytesPerWindow,
+        );
+        if (!r2RateCheck.allowed) {
+          return err(
+            capacityExceededError({
+              resource: "r2_uploads",
+              capacityBand: bandState.band,
+              retryable: true,
+              retryAfterMs: r2RateCheck.retryAfterMs,
+              limitBytes: limits.maxR2UploadBytesPerWindow,
+              message: `Repository R2 upload byte budget (${limits.maxR2UploadBytesPerWindow} bytes per ${limits.rateWindowMs}ms) exceeded`,
+              nextAction: "Wait for retryAfterMs and retry blob upload",
+            }),
+          );
+        }
+        if (!alreadyTrackedOrphan) {
+          const r2Orphans = this.readR2OrphanSummarySync();
+          if (r2Orphans.bytes + bytes.byteLength > limits.maxR2OrphanBytes) {
+            return err(
+              capacityExceededError({
+                resource: "r2_orphans",
+                capacityBand: bandState.band,
+                retryable: true,
+                retryAfterMs: 5_000,
+                limitBytes: limits.maxR2OrphanBytes,
+                message: `Unreferenced R2 orphan blob budget (${limits.maxR2OrphanBytes} bytes) would be exceeded (current: ${r2Orphans.bytes} bytes)`,
+                nextAction:
+                  "Submit the artifact referencing already-uploaded blobs or run POST /gc-stages to reclaim expired orphans",
+              }),
+            );
+          }
+        }
+      }
+
+      const releasePin = this.pinInFlightBlobs([actualSha]);
+      if (this.activeGcCount > 0) {
+        this.gcProtectedBlobs.add(actualSha);
+      }
+      try {
+        await this.awaitActiveR2Deletes([actualSha]);
+        const stored = await storeBlob({
+          sql: this.sql,
+          bucket: this.env.BEDSTONE_BLOBS,
+          bytes,
+          bedstoneId: targetBedstoneId,
+          expectedSha256: actualSha,
+          precomputedSha256: actualSha,
+          crypto: this.cryptoPort,
+          deferInlineWrite: true,
+        });
+        if (!stored.ok) return stored;
+        if (isR2Blob) {
+          this.r2UploadBytesWindow.record(
+            nowMs,
+            limits.rateWindowMs,
+            bytes.byteLength,
+          );
+        }
+
+        // Atomic storage & orphan budget recheck + SQLite write inside transactionSync
+        let txBlobRes: Result<PutBlobResponse, BedstoneHostError>;
+        try {
+          txBlobRes = this.ctx.storage.transactionSync(
+            (): Result<PutBlobResponse, BedstoneHostError> => {
+              const liveDbSize = this.getDatabaseSizeBytesSync();
+              const liveBandEval = computeCapacityBand(
+                this.readPersistedCapacityBandSync(),
+                liveDbSize,
+                limits,
+              );
+              if (
+                liveBandEval.band === "constrained" ||
+                liveBandEval.band === "critical"
+              ) {
+                return err(
+                  capacityExceededError({
+                    resource: "storage",
+                    capacityBand: liveBandEval.band,
+                    retryable: liveBandEval.band === "constrained",
+                    ...(liveBandEval.band === "constrained"
+                      ? { retryAfterMs: 5_000 }
+                      : {}),
+                    limitBytes: limits.operatingStorageBudgetBytes,
+                    message: `Repository storage utilization is ${liveBandEval.band}; standalone blob uploads are paused`,
+                    nextAction:
+                      "Run POST /gc-stages and POST /drain-outbox to reclaim space before uploading new blobs",
+                  }),
+                );
+              }
+
+              if (!isR2Blob) {
+                const alreadyInline = hasInlineBlobSync(this.sql, actualSha);
+                const projectedDelta = alreadyInline
+                  ? 128
+                  : bytes.byteLength + 256;
+                const ceiling = Math.max(
+                  0,
+                  limits.operatingStorageBudgetBytes -
+                    limits.recoveryReserveBytes,
+                );
+                if (liveDbSize + projectedDelta > ceiling) {
+                  return err(
+                    capacityExceededError({
+                      resource: "storage",
+                      capacityBand: liveBandEval.band,
+                      retryable: true,
+                      retryAfterMs: 5_000,
+                      limitBytes: limits.operatingStorageBudgetBytes,
+                      message: `Inline blob upload (${bytes.byteLength} bytes) would exhaust operating storage headroom before recovery reserve`,
+                      nextAction:
+                        "Run POST /gc-stages and POST /drain-outbox or raise operatingStorageBudgetBytes",
+                    }),
+                  );
+                }
+                writeInlineBlobSync(this.sql, actualSha, bytes);
+              } else {
+                const trackedNow =
+                  this.sql
+                    .exec<{ found: number }>(
+                      "SELECT 1 AS found FROM uploaded_blobs WHERE sha256 = ? LIMIT 1",
+                      actualSha,
+                    )
+                    .toArray().length > 0;
+                if (!trackedNow) {
+                  const liveR2Orphans = this.readR2OrphanSummarySync();
+                  if (
+                    liveR2Orphans.bytes + bytes.byteLength >
+                    limits.maxR2OrphanBytes
+                  ) {
+                    return err(
+                      capacityExceededError({
+                        resource: "r2_orphans",
+                        capacityBand: liveBandEval.band,
+                        retryable: true,
+                        retryAfterMs: 5_000,
+                        limitBytes: limits.maxR2OrphanBytes,
+                        message: `Unreferenced R2 orphan blob budget (${limits.maxR2OrphanBytes} bytes) would be exceeded`,
+                        nextAction:
+                          "Submit the artifact referencing already-uploaded blobs or run POST /gc-stages",
+                      }),
+                    );
+                  }
+                }
+              }
+
+              this.sql.exec(
+                `INSERT INTO uploaded_blobs (sha256, storage, size, uploaded_at)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT(sha256) DO UPDATE SET
+                   storage = excluded.storage,
+                   size = excluded.size,
+                   uploaded_at = excluded.uploaded_at`,
+                actualSha,
+                stored.value.storage,
+                stored.value.size,
+                nowMs,
+              );
+              return ok(stored.value);
+            },
+          );
+        } catch (txErr) {
+          if (isSqliteFullError(txErr)) {
+            this.persistCapacityBandSync("critical", nowMs);
+            return err(
+              capacityExceededError({
+                resource: "storage",
+                capacityBand: "critical",
+                retryable: false,
+                limitBytes: limits.operatingStorageBudgetBytes,
+                message:
+                  "SQLite storage is full (SQLITE_FULL); blob upload rolled back cleanly",
+                nextAction:
+                  "Run POST /gc-stages and POST /drain-outbox or contact an operator to expand storage capacity",
+              }),
+            );
+          }
+          throw txErr;
+        }
+
+        if (!txBlobRes.ok) return txBlobRes;
+
+        let postBand = this.refreshCapacityBandSync(nowMs);
+        if (postBand.band === "elevated") {
+          await this.maybeRunElevatedBoundedCleanup(nowMs);
+          postBand = this.refreshCapacityBandSync(nowMs);
+        }
+        const capacityWarning = buildCapacityWarning(
+          postBand.band,
+          postBand.utilizationRatio,
+          postBand.databaseSizeBytes,
+          limits.operatingStorageBudgetBytes,
+        );
+        if (capacityWarning !== undefined) {
+          return ok({
+            ...txBlobRes.value,
+            capacityWarning,
+          });
+        }
+        return txBlobRes;
+      } finally {
+        releasePin();
+      }
     } finally {
-      releasePin();
+      ownedReservation?.release();
     }
   }
 
@@ -3596,6 +4958,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             this.sql,
             verifiedState,
             emptyOverlay,
+            stageIngestedAt,
           ),
           ...(checkpointDivergent ? ["checkpoint"] : []),
         ];
@@ -3614,6 +4977,13 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       }
 
       if (txOutcome.status === "ok") {
+        if (txOutcome.divergentFields.length > 0) {
+          try {
+            await this.scheduleNextStageAlarm(req.nowMs);
+          } catch {
+            // Best-effort alarm resync after rebuild
+          }
+        }
         return ok({
           bedstoneId: verifiedState.bedstoneId,
           artifactCount: verifiedState.artifacts.length,
@@ -3632,12 +5002,14 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
   }
 
   /**
-   * Alarm-driven and explicitly callable GC for expired, rejected, or superseded stages
-   * and their unreferenced staged blobs (both inline SQLite and R2).
+   * Alarm-driven and explicitly callable GC for expired, rejected, or superseded stages,
+   * unreferenced staged/orphan blobs (both inline SQLite and R2), and expired delivered outbox rows.
+   * SQLITE_FULL-safe: always frees heavy stage/artifact/blob/FTS rows BEFORE inserting compact replay
+   * tombstones inside the same atomic transaction, with pure-delete + reverse-topological micro-batch fallback.
    */
   async gcStages(
     req: GcStagesRequest = {},
-  ): Promise<Result<GcStagesResult, BedstoneError>> {
+  ): Promise<Result<GcStagesResult, BedstoneHostError>> {
     const bedstoneId = this.getInitializedBedstoneIdSync();
     const authRes = await this.authorize({
       token: req.token,
@@ -3666,200 +5038,298 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         path: "orphanBlobGraceMs",
       });
     }
+    if (
+      req.maxStages !== undefined &&
+      (!Number.isSafeInteger(req.maxStages) || req.maxStages < 1)
+    ) {
+      return err({
+        code: "InvalidManifest",
+        message: "gcStages maxStages must be a positive safe integer",
+        path: "maxStages",
+      });
+    }
+    if (
+      req.pruneDeliveredOutboxLimit !== undefined &&
+      (!Number.isSafeInteger(req.pruneDeliveredOutboxLimit) ||
+        req.pruneDeliveredOutboxLimit < 0)
+    ) {
+      return err({
+        code: "InvalidManifest",
+        message:
+          "gcStages pruneDeliveredOutboxLimit must be a non-negative safe integer",
+        path: "pruneDeliveredOutboxLimit",
+      });
+    }
 
     return this.gcStagesInternal(
       this.resolveNowMs(req.nowMs),
       req.orphanBlobGraceMs ?? DEFAULT_ORPHAN_BLOB_GRACE_MS,
+      {
+        ...(req.maxStages !== undefined ? { maxStages: req.maxStages } : {}),
+        ...(req.pruneDeliveredOutboxLimit !== undefined
+          ? { pruneDeliveredOutboxLimit: req.pruneDeliveredOutboxLimit }
+          : {}),
+      },
     );
   }
 
   override async alarm(): Promise<void> {
-    await this.gcStagesInternal(this.clockPort.now(), DEFAULT_ORPHAN_BLOB_GRACE_MS);
+    await this.gcStagesInternal(
+      this.clockPort.now(),
+      DEFAULT_ORPHAN_BLOB_GRACE_MS,
+    );
   }
 
   private async gcStagesInternal(
     nowMs: number,
     orphanBlobGraceMs = DEFAULT_ORPHAN_BLOB_GRACE_MS,
-  ): Promise<Result<GcStagesResult, BedstoneError>> {
-    const plan = this.ctx.storage.transactionSync(() => {
-      const bedstoneId = this.getInitializedBedstoneIdSync();
-      if (!bedstoneId) {
-        return {
-          bedstoneId: null as string | null,
-          deletedStages: [] as string[],
-          deletedInlineBlobs: [] as string[],
-          r2CandidateBlobs: [] as string[],
-        };
+    options?: {
+      readonly maxStages?: number;
+      readonly pruneDeliveredOutboxLimit?: number;
+    },
+  ): Promise<Result<GcStagesResult, BedstoneHostError>> {
+    const limits = this.resolvedLimits;
+    const deliveredCutoff = nowMs - limits.deliveredOutboxRetentionMs;
+    const defaultOutboxPruneLimit = options?.pruneDeliveredOutboxLimit ?? 1_000;
+
+    interface PlannedStageDeletion {
+      readonly digest: string;
+      readonly seq: number;
+      readonly targetRef: string | null;
+      readonly reason: string;
+      readonly protectedRefs: readonly string[];
+    }
+    type ExpiredUploadedBlobRow = {
+      readonly sha256: string;
+      readonly storage: string;
+      readonly size: number;
+      readonly uploaded_at: number;
+    };
+
+    // Read-only planning pass: identifies eligible unprotected stages (reverse-topological seq DESC)
+    // plus expired orphan blobs and prunable delivered outbox rows.
+    const bedstoneId = this.getInitializedBedstoneIdSync();
+    if (!bedstoneId) {
+      return ok({
+        deletedStages: [],
+        deletedInlineBlobs: [],
+        deletedR2Blobs: [],
+        prunedDeliveredOutboxCount: 0,
+        nextAlarmAt: null,
+      });
+    }
+
+    const stageRows = this.sql
+      .exec<{
+        digest: string;
+        tree_json: string;
+        created_at: number;
+        ingested_at: number;
+        ttl_ms: number | null;
+        expires_at: number | null;
+        target_ref: string | null;
+        status: string;
+        author_ids_json: string;
+      }>(
+        "SELECT digest, tree_json, created_at, COALESCE(ingested_at, created_at) AS ingested_at, ttl_ms, expires_at, target_ref, status, author_ids_json FROM stages",
+      )
+      .toArray();
+
+    const sqlCtxRes = this.createSqlVerificationContextSync();
+    const sqlCtx = sqlCtxRes.ok ? sqlCtxRes.value : null;
+    const activePolicy = sqlCtx?.activePolicy;
+
+    const eligibleStageDigests = new Set<string>();
+    const stageGcReason = new Map<string, string>();
+    const stageTargetRefByDigest = new Map<string, string | null>();
+
+    const isUngatedStageRejected = (s: {
+      readonly digest: string;
+      readonly author_ids_json: string;
+    }): boolean => {
+      if (!activePolicy || !sqlCtx) return false;
+      const promoRoles = activePolicy.promotionQuorum.roles ?? ["promoter"];
+      const approvalKindRoles = activePolicy.kindRoles?.approval ?? [
+        "approver",
+        "promoter",
+      ];
+      const distinctFromAuthor =
+        activePolicy.promotionQuorum.distinctFromAuthor === true;
+
+      const excludedIds = new Set<string>();
+      const excludedFps = new Set<string>();
+      if (distinctFromAuthor) {
+        try {
+          const authors = JSON.parse(s.author_ids_json) as string[];
+          for (const aid of authors) excludedIds.add(aid);
+        } catch {
+          // ignore
+        }
+        const stageProj = sqlCtx.getStage(s.digest);
+        if (stageProj?.delegation !== undefined) {
+          excludedIds.add(stageProj.delegation.delegateId);
+          excludedIds.add(stageProj.delegation.issuerId);
+        }
+        for (const aid of excludedIds) {
+          if (Object.hasOwn(activePolicy.signers, aid)) {
+            const as = activePolicy.signers[aid]!;
+            const fp = canonicalPublicKeyFingerprint(as.algorithm, as.public_key);
+            if (fp.ok) excludedFps.add(fp.value);
+          }
+        }
       }
 
-      const stageRows = this.sql
+      const rows = this.sql
         .exec<{
           digest: string;
-          tree_json: string;
-          created_at: number;
-          ingested_at: number;
-          ttl_ms: number | null;
-          target_ref: string | null;
-          status: string;
-          author_ids_json: string;
+          policy_ref: string;
+          decision: string;
+          scope: string | null;
+          approver_ids_json: string;
+          seq: number;
         }>(
-          "SELECT digest, tree_json, created_at, COALESCE(ingested_at, created_at) AS ingested_at, ttl_ms, target_ref, status, author_ids_json FROM stages",
+          "SELECT ap.digest, ap.policy_ref, ap.decision, ap.scope, ap.approver_ids_json, a.seq FROM approvals ap JOIN artifacts a ON a.digest = ap.digest WHERE ap.target_digest = ? ORDER BY a.seq ASC",
+          s.digest,
         )
         .toArray();
 
-      const sqlCtxRes = this.createSqlVerificationContextSync();
-      const sqlCtx = sqlCtxRes.ok ? sqlCtxRes.value : null;
-      const activePolicy = sqlCtx?.activePolicy;
-
-      const eligibleStageDigests = new Set<string>();
-      const stageGcReason = new Map<string, string>();
-
-      const isUngatedStageRejected = (s: {
-        readonly digest: string;
-        readonly author_ids_json: string;
-      }): boolean => {
-        if (!activePolicy || !sqlCtx) return false;
-        const promoRoles = activePolicy.promotionQuorum.roles ?? ["promoter"];
-        const approvalKindRoles = activePolicy.kindRoles?.approval ?? ["approver", "promoter"];
-        const distinctFromAuthor = activePolicy.promotionQuorum.distinctFromAuthor === true;
-
-        const excludedIds = new Set<string>();
-        const excludedFps = new Set<string>();
-        if (distinctFromAuthor) {
-          try {
-            const authors = JSON.parse(s.author_ids_json) as string[];
-            for (const aid of authors) excludedIds.add(aid);
-          } catch {
-            // ignore
-          }
-          const stageProj = sqlCtx.getStage(s.digest);
-          if (stageProj?.delegation !== undefined) {
-            excludedIds.add(stageProj.delegation.delegateId);
-            excludedIds.add(stageProj.delegation.issuerId);
-          }
-          for (const aid of excludedIds) {
-            if (Object.hasOwn(activePolicy.signers, aid)) {
-              const as = activePolicy.signers[aid]!;
-              const fp = canonicalPublicKeyFingerprint(as.algorithm, as.public_key);
-              if (fp.ok) excludedFps.add(fp.value);
-            }
-          }
+      const latestByFp = new Map<
+        string,
+        { readonly decision: string; readonly seq: number }
+      >();
+      for (const row of rows) {
+        // Only unscoped decisions apply to ungated promotionQuorum
+        if (row.scope !== null) continue;
+        let signers: string[];
+        try {
+          signers = JSON.parse(row.approver_ids_json) as string[];
+        } catch {
+          continue;
         }
-
-        const rows = this.sql
-          .exec<{
-            digest: string;
-            policy_ref: string;
-            decision: string;
-            scope: string | null;
-            approver_ids_json: string;
-            seq: number;
-          }>(
-            "SELECT ap.digest, ap.policy_ref, ap.decision, ap.scope, ap.approver_ids_json, a.seq FROM approvals ap JOIN artifacts a ON a.digest = ap.digest WHERE ap.target_digest = ? ORDER BY a.seq ASC",
-            s.digest,
-          )
-          .toArray();
-
-        const latestByFp = new Map<string, { readonly decision: string; readonly seq: number }>();
-        for (const row of rows) {
-          // Only unscoped decisions apply to ungated promotionQuorum
-          if (row.scope !== null) continue;
-          let signers: string[];
-          try {
-            signers = JSON.parse(row.approver_ids_json) as string[];
-          } catch {
+        const appPolicy = sqlCtx.getPolicyAtArtifact(row.policy_ref);
+        for (const signerId of signers) {
+          if (!Object.hasOwn(activePolicy.signers, signerId)) continue;
+          const signer = activePolicy.signers[signerId]!;
+          if (signer.revoked === true) continue;
+          if (signer.revokedAt !== undefined && nowMs >= signer.revokedAt) continue;
+          if (signer.notBefore !== undefined && nowMs < signer.notBefore) continue;
+          if (signer.notAfter !== undefined && nowMs > signer.notAfter) continue;
+          if (!signer.roles.some((r) => promoRoles.includes(r))) continue;
+          if (!signer.roles.some((r) => approvalKindRoles.includes(r))) continue;
+          const fpRes = canonicalPublicKeyFingerprint(
+            signer.algorithm,
+            signer.public_key,
+          );
+          if (!fpRes.ok) continue;
+          const keyFp = fpRes.value;
+          if (appPolicy && Object.hasOwn(appPolicy.signers, signerId)) {
+            const appSigner = appPolicy.signers[signerId]!;
+            const appFp = canonicalPublicKeyFingerprint(
+              appSigner.algorithm,
+              appSigner.public_key,
+            );
+            if (!appFp.ok || appFp.value !== keyFp) continue;
+          }
+          if (
+            distinctFromAuthor &&
+            (excludedIds.has(signerId) || excludedFps.has(keyFp))
+          ) {
             continue;
           }
-          const appPolicy = sqlCtx.getPolicyAtArtifact(row.policy_ref);
-          for (const signerId of signers) {
-            if (!Object.hasOwn(activePolicy.signers, signerId)) continue;
-            const signer = activePolicy.signers[signerId]!;
-            if (signer.revoked === true) continue;
-            if (signer.revokedAt !== undefined && nowMs >= signer.revokedAt) continue;
-            if (signer.notBefore !== undefined && nowMs < signer.notBefore) continue;
-            if (signer.notAfter !== undefined && nowMs > signer.notAfter) continue;
-            if (!signer.roles.some((r) => promoRoles.includes(r))) continue;
-            if (!signer.roles.some((r) => approvalKindRoles.includes(r))) continue;
-            const fpRes = canonicalPublicKeyFingerprint(signer.algorithm, signer.public_key);
-            if (!fpRes.ok) continue;
-            const keyFp = fpRes.value;
-            if (appPolicy && Object.hasOwn(appPolicy.signers, signerId)) {
-              const appSigner = appPolicy.signers[signerId]!;
-              const appFp = canonicalPublicKeyFingerprint(appSigner.algorithm, appSigner.public_key);
-              if (!appFp.ok || appFp.value !== keyFp) continue;
-            }
-            if (distinctFromAuthor && (excludedIds.has(signerId) || excludedFps.has(keyFp))) {
-              continue;
-            }
-            const prev = latestByFp.get(keyFp);
-            if (!prev || row.seq > prev.seq) {
-              latestByFp.set(keyFp, { decision: row.decision, seq: row.seq });
-            }
+          const prev = latestByFp.get(keyFp);
+          if (!prev || row.seq > prev.seq) {
+            latestByFp.set(keyFp, { decision: row.decision, seq: row.seq });
           }
         }
+      }
 
-        let approvedCount = 0;
-        let rejectedCount = 0;
-        for (const dec of latestByFp.values()) {
-          if (dec.decision === "approved") approvedCount++;
-          else if (dec.decision === "rejected") rejectedCount++;
-        }
-        return rejectedCount > 0 && approvedCount < activePolicy.promotionQuorum.k;
-      };
+      let approvedCount = 0;
+      let rejectedCount = 0;
+      for (const dec of latestByFp.values()) {
+        if (dec.decision === "approved") approvedCount++;
+        else if (dec.decision === "rejected") rejectedCount++;
+      }
+      return rejectedCount > 0 && approvedCount < activePolicy.promotionQuorum.k;
+    };
 
-      for (const s of stageRows) {
-        if (s.status === "promoted") continue;
-        const isSuperseded = s.status === "superseded";
-        const isExpired =
-          s.status === "open" &&
-          s.ttl_ms !== null &&
-          Math.min(s.created_at, s.ingested_at) + s.ttl_ms <= nowMs;
-        let isRejected = false;
-        if (s.status === "open" && !isSuperseded && !isExpired && activePolicy && sqlCtx) {
-          const targetRef = s.target_ref ?? "main";
-          const applicableGates = getApplicableApprovalGates(targetRef, activePolicy);
-          if (applicableGates.length > 0) {
-            const evalRes = evaluateStageGatesWithContext(sqlCtx, s.digest, targetRef, nowMs);
-            if (
-              evalRes.ok &&
-              evalRes.value.ready === false &&
-              evalRes.value.gates.some((g) => !g.satisfied && g.rejectedBy.length > 0)
-            ) {
-              isRejected = true;
-            }
-          } else {
-            isRejected = isUngatedStageRejected(s);
-          }
-        }
-        if (isSuperseded || isExpired || isRejected) {
-          eligibleStageDigests.add(s.digest);
-          stageGcReason.set(
+    for (const s of stageRows) {
+      stageTargetRefByDigest.set(s.digest, s.target_ref);
+      if (s.status === "promoted") continue;
+      const isSuperseded = s.status === "superseded";
+      const effectiveExpiresAt =
+        s.expires_at ??
+        computeStageExpiresAt(s.created_at, s.ingested_at, s.ttl_ms);
+      const isExpired =
+        s.status === "open" &&
+        effectiveExpiresAt !== null &&
+        effectiveExpiresAt <= nowMs;
+      let isRejected = false;
+      if (
+        s.status === "open" &&
+        !isSuperseded &&
+        !isExpired &&
+        activePolicy &&
+        sqlCtx
+      ) {
+        const targetRef = s.target_ref ?? "main";
+        const applicableGates = getApplicableApprovalGates(
+          targetRef,
+          activePolicy,
+        );
+        if (applicableGates.length > 0) {
+          const evalRes = evaluateStageGatesWithContext(
+            sqlCtx,
             s.digest,
-            isSuperseded ? "superseded" : isExpired ? "expired" : "rejected",
+            targetRef,
+            nowMs,
           );
+          if (
+            evalRes.ok &&
+            evalRes.value.ready === false &&
+            evalRes.value.gates.some(
+              (g) => !g.satisfied && g.rejectedBy.length > 0,
+            )
+          ) {
+            isRejected = true;
+          }
+        } else {
+          isRejected = isUngatedStageRejected(s);
         }
       }
-
-      const expiredUploadedBlobs = this.sql
-        .exec<{ sha256: string; storage: string; size: number; uploaded_at: number }>(
-          "SELECT sha256, storage, size, uploaded_at FROM uploaded_blobs WHERE uploaded_at + ? <= ?",
-          orphanBlobGraceMs,
-          nowMs,
-        )
-        .toArray();
-
-      if (eligibleStageDigests.size === 0 && expiredUploadedBlobs.length === 0) {
-        return {
-          bedstoneId,
-          deletedStages: [] as string[],
-          deletedInlineBlobs: [] as string[],
-          r2CandidateBlobs: [] as string[],
-        };
+      if (isSuperseded || isExpired || isRejected) {
+        eligibleStageDigests.add(s.digest);
+        stageGcReason.set(
+          s.digest,
+          isSuperseded ? "superseded" : isExpired ? "expired" : "rejected",
+        );
       }
+    }
 
+    const expiredUploadedBlobs = this.sql
+      .exec<ExpiredUploadedBlobRow>(
+        "SELECT sha256, storage, size, uploaded_at FROM uploaded_blobs WHERE uploaded_at + ? <= ?",
+        orphanBlobGraceMs,
+        nowMs,
+      )
+      .toArray();
+
+    const hasPrunableDeliveredOutbox =
+      defaultOutboxPruneLimit > 0 &&
+      deliveredCutoff >= 0 &&
+      this.sql
+        .exec<{ found: number }>(
+          "SELECT 1 AS found FROM event_outbox WHERE delivered_at IS NOT NULL AND delivered_at <= ? LIMIT 1",
+          deliveredCutoff,
+        )
+        .toArray().length > 0;
+
+    let plannedStages: PlannedStageDeletion[] = [];
+    const parsedArtifactsByDigest = new Map<string, SignedArtifact>();
+    const seqByDigest = new Map<string, number>();
+
+    if (eligibleStageDigests.size > 0 || expiredUploadedBlobs.length > 0) {
       const allArtifacts = this.readAllArtifactRowsSync();
       const protectedDigests = new Set<string>();
-      const parsedArtifactsByDigest = new Map<string, SignedArtifact>();
       const protectionQueue: string[] = [];
 
       const markProtected = (digest: string) => {
@@ -3872,17 +5342,10 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       for (const row of allArtifacts) {
         const parsed = JSON.parse(row.raw_json) as SignedArtifact;
         parsedArtifactsByDigest.set(row.digest, parsed);
+        seqByDigest.set(row.digest, row.seq);
         if (eligibleStageDigests.has(row.digest)) continue;
-        if (parsed.kind !== "inception") {
-          for (const p of parsed.parents) {
-            markProtected(p);
-          }
-        }
-        if (parsed.kind === "stage") {
-          markProtected(parsed.base_commit);
-        }
-        if (parsed.kind === "promote") {
-          markProtected(parsed.stage_digest);
+        for (const refDigest of computeStageProtectedRefs(parsed)) {
+          markProtected(refDigest);
         }
       }
 
@@ -3891,134 +5354,272 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         const d = protectionQueue.pop()!;
         const art = parsedArtifactsByDigest.get(d);
         if (!art) continue;
-        if (art.kind !== "inception") {
-          for (const p of art.parents) {
-            markProtected(p);
-          }
-        }
-        if (art.kind === "stage") {
-          markProtected(art.base_commit);
-        }
-        if (art.kind === "promote") {
-          markProtected(art.stage_digest);
+        for (const refDigest of computeStageProtectedRefs(art)) {
+          markProtected(refDigest);
         }
       }
 
-      const deletedStages: string[] = [];
       for (const d of eligibleStageDigests) {
         if (!protectedDigests.has(d)) {
-          deletedStages.push(d);
+          const art = parsedArtifactsByDigest.get(d);
+          plannedStages.push({
+            digest: d,
+            seq: seqByDigest.get(d) ?? 0,
+            targetRef: stageTargetRefByDigest.get(d) ?? null,
+            reason: stageGcReason.get(d) ?? "gc",
+            protectedRefs: art ? Array.from(computeStageProtectedRefs(art)) : [],
+          });
         }
       }
 
-      if (deletedStages.length === 0 && expiredUploadedBlobs.length === 0) {
-        return {
-          bedstoneId,
-          deletedStages: [] as string[],
-          deletedInlineBlobs: [] as string[],
-          r2CandidateBlobs: [] as string[],
-        };
+      // Sort in reverse topological order (children have strictly higher seq than parents)
+      // so bounded maxStages slicing and SQLITE_FULL micro-batches NEVER leave a dangling parent!
+      plannedStages.sort((a, b) => b.seq - a.seq);
+      if (
+        options?.maxStages !== undefined &&
+        plannedStages.length > options.maxStages
+      ) {
+        plannedStages = plannedStages.slice(0, options.maxStages);
       }
+    }
 
-      const deletedSet = new Set(deletedStages);
-      const stillReferencedBlobs = new Set<string>();
-      const candidateBlobs = new Map<string, number>();
+    const executeAtomicGcBatchSync = (
+      batchStages: readonly PlannedStageDeletion[],
+      orphansToProcess: readonly ExpiredUploadedBlobRow[],
+      outboxPruneLimit: number,
+    ): {
+      readonly deletedStages: string[];
+      readonly deletedInlineBlobs: string[];
+      readonly r2CandidateBlobs: string[];
+      readonly prunedDeliveredOutboxCount: number;
+    } => {
+      return this.ctx.storage.transactionSync(() => {
+        // Phase 1A: Pure DELETE of expired DELIVERED outbox rows FIRST (never touches pending/undelivered retries!)
+        let prunedDeliveredOutboxCount = 0;
+        if (outboxPruneLimit > 0 && deliveredCutoff >= 0) {
+          const prunableIds = this.sql
+            .exec<{ id: number }>(
+              "SELECT id FROM event_outbox WHERE delivered_at IS NOT NULL AND delivered_at <= ? ORDER BY delivered_at ASC, id ASC LIMIT ?",
+              deliveredCutoff,
+              outboxPruneLimit,
+            )
+            .toArray();
+          for (const row of prunableIds) {
+            this.sql.exec("DELETE FROM event_outbox WHERE id = ?", row.id);
+            prunedDeliveredOutboxCount++;
+          }
+        }
 
-      for (const [digest, art] of parsedArtifactsByDigest.entries()) {
-        if (deletedSet.has(digest)) {
-          if (art.kind === "stage") {
-            for (const entry of Object.values(art.tree)) {
-              candidateBlobs.set(entry.sha256, entry.size);
+        const batchSet = new Set(batchStages.map((s) => s.digest));
+        const deletedInlineBlobs: string[] = [];
+        const r2CandidateBlobs: string[] = [];
+
+        if (batchStages.length > 0 || orphansToProcess.length > 0) {
+          const stillReferencedBlobs = new Set<string>();
+          const candidateBlobs = new Map<string, number>();
+
+          for (const [digest, art] of parsedArtifactsByDigest.entries()) {
+            if (batchSet.has(digest)) {
+              if (art.kind === "stage") {
+                for (const entry of Object.values(art.tree)) {
+                  candidateBlobs.set(entry.sha256, entry.size);
+                }
+              }
+            } else {
+              for (const sha of collectArtifactTreeBlobHashes(art)) {
+                stillReferencedBlobs.add(sha);
+              }
             }
           }
-        } else {
-          for (const sha of collectArtifactTreeBlobHashes(art)) {
-            stillReferencedBlobs.add(sha);
+
+          for (const f of this.sql
+            .exec<{ sha256: string }>("SELECT DISTINCT sha256 FROM files")
+            .toArray()) {
+            stillReferencedBlobs.add(f.sha256);
+          }
+
+          for (const ub of orphansToProcess) {
+            if (stillReferencedBlobs.has(ub.sha256)) {
+              this.sql.exec(
+                "DELETE FROM uploaded_blobs WHERE sha256 = ?",
+                ub.sha256,
+              );
+            } else {
+              candidateBlobs.set(ub.sha256, ub.size);
+            }
+          }
+
+          // Phase 1B: Delete unreferenced inline_blobs & uploaded_blobs BEFORE inserting tombstones
+          for (const [sha] of candidateBlobs.entries()) {
+            if (stillReferencedBlobs.has(sha)) continue;
+            if (hasInlineBlobSync(this.sql, sha)) {
+              if (
+                (this.inFlightBlobs.get(sha) ?? 0) > 0 ||
+                this.gcProtectedBlobs.has(sha)
+              ) {
+                continue;
+              }
+              this.sql.exec("DELETE FROM inline_blobs WHERE sha256 = ?", sha);
+              this.sql.exec("DELETE FROM uploaded_blobs WHERE sha256 = ?", sha);
+              deletedInlineBlobs.push(sha);
+            } else {
+              r2CandidateBlobs.push(sha);
+            }
           }
         }
-      }
 
-      for (const f of this.sql
-        .exec<{ sha256: string }>("SELECT DISTINCT sha256 FROM files")
-        .toArray()) {
-        stillReferencedBlobs.add(f.sha256);
-      }
-
-      // Include expired standalone PUT /blobs uploads that remain unreferenced past the grace period.
-      for (const ub of expiredUploadedBlobs) {
-        if (stillReferencedBlobs.has(ub.sha256)) {
-          this.sql.exec("DELETE FROM uploaded_blobs WHERE sha256 = ?", ub.sha256);
-        } else {
-          candidateBlobs.set(ub.sha256, ub.size);
+        // Phase 1C: Delete heavy stage, artifact, and normalized projection rows FIRST so pages
+        // are freed on the SQLite freelist before FTS5 segment updates and compact tombstone inserts.
+        for (const st of batchStages) {
+          this.sql.exec("DELETE FROM stages WHERE digest = ?", st.digest);
+          this.sql.exec("DELETE FROM artifacts WHERE digest = ?", st.digest);
+          this.sql.exec(
+            "DELETE FROM artifact_policies WHERE artifact_digest = ?",
+            st.digest,
+          );
+          this.sql.exec(
+            "DELETE FROM artifact_delegations WHERE artifact_digest = ?",
+            st.digest,
+          );
         }
-      }
-
-      const deletedInlineBlobs: string[] = [];
-      const r2CandidateBlobs: string[] = [];
-
-      for (const [sha, size] of candidateBlobs.entries()) {
-        if (stillReferencedBlobs.has(sha)) continue;
-        if (hasInlineBlobSync(this.sql, sha)) {
-          if (
-            (this.inFlightBlobs.get(sha) ?? 0) > 0 ||
-            this.gcProtectedBlobs.has(sha)
-          ) {
-            continue;
+        for (const st of batchStages) {
+          deleteFtsRowSync(this.sql, "stage", st.targetRef ?? "", st.digest);
+          for (const parentDigest of st.protectedRefs) {
+            if (!batchSet.has(parentDigest)) {
+              this.sql.exec(
+                "UPDATE stages SET protected_count = MAX(0, protected_count - 1) WHERE digest = ?",
+                parentDigest,
+              );
+            }
           }
-          this.sql.exec("DELETE FROM inline_blobs WHERE sha256 = ?", sha);
-          this.sql.exec("DELETE FROM uploaded_blobs WHERE sha256 = ?", sha);
-          deletedInlineBlobs.push(sha);
-        } else if (size > INLINE_BLOB_MAX_BYTES) {
-          r2CandidateBlobs.push(sha);
-        } else {
-          r2CandidateBlobs.push(sha);
+        }
+
+        if (batchStages.length > 0) {
+          this.sql.exec(
+            "UPDATE policy_state SET expected_artifact_count = MAX(0, expected_artifact_count - ?) WHERE id = 1",
+            batchStages.length,
+          );
+        }
+
+        // Phase 2: Insert compact replay tombstones LAST (inside the SAME atomic transaction,
+        // after heavy pages have been freed so SQLite can reuse freed B-tree pages under SQLITE_FULL!)
+        for (const st of batchStages) {
+          this.sql.exec(
+            "INSERT OR REPLACE INTO gc_stage_tombstones (digest, deleted_at, reason) VALUES (?, ?, ?)",
+            st.digest,
+            nowMs,
+            st.reason,
+          );
+        }
+
+        return {
+          deletedStages: batchStages.map((s) => s.digest),
+          deletedInlineBlobs,
+          r2CandidateBlobs,
+          prunedDeliveredOutboxCount,
+        };
+      });
+    };
+
+    const deletedStages: string[] = [];
+    const deletedInlineBlobs: string[] = [];
+    const r2CandidateSet = new Set<string>();
+    let prunedDeliveredOutboxCount = 0;
+
+    if (
+      plannedStages.length > 0 ||
+      expiredUploadedBlobs.length > 0 ||
+      hasPrunableDeliveredOutbox
+    ) {
+      try {
+        const res = executeAtomicGcBatchSync(
+          plannedStages,
+          expiredUploadedBlobs,
+          defaultOutboxPruneLimit,
+        );
+        deletedStages.push(...res.deletedStages);
+        deletedInlineBlobs.push(...res.deletedInlineBlobs);
+        for (const sha of res.r2CandidateBlobs) r2CandidateSet.add(sha);
+        prunedDeliveredOutboxCount += res.prunedDeliveredOutboxCount;
+        for (const d of res.deletedStages) parsedArtifactsByDigest.delete(d);
+      } catch (gcErr) {
+        if (!isSqliteFullError(gcErr)) {
+          throw gcErr;
+        }
+        // Full-batch transaction rolled back atomically by SQLite (zero partial state, zero missing tombstones).
+        // Recovery Pass A: pure-DELETE transaction (ZERO inserts) to free delivered outbox & orphan inline blobs.
+        try {
+          const pureDeleteRes = executeAtomicGcBatchSync(
+            [],
+            expiredUploadedBlobs,
+            defaultOutboxPruneLimit,
+          );
+          deletedInlineBlobs.push(...pureDeleteRes.deletedInlineBlobs);
+          for (const sha of pureDeleteRes.r2CandidateBlobs) {
+            r2CandidateSet.add(sha);
+          }
+          prunedDeliveredOutboxCount += pureDeleteRes.prunedDeliveredOutboxCount;
+        } catch (pureErr) {
+          if (!isSqliteFullError(pureErr)) throw pureErr;
+        }
+
+        // Recovery Pass B: reverse-topological micro-batch fallback (halving down to 1 stage per atomic tx)
+        let cursor = 0;
+        let chunkSize = Math.max(1, Math.floor(plannedStages.length / 2));
+        let sqliteFullBlocked = false;
+        while (cursor < plannedStages.length) {
+          const chunk = plannedStages.slice(cursor, cursor + chunkSize);
+          try {
+            const chunkRes = executeAtomicGcBatchSync(chunk, [], 0);
+            deletedStages.push(...chunkRes.deletedStages);
+            deletedInlineBlobs.push(...chunkRes.deletedInlineBlobs);
+            for (const sha of chunkRes.r2CandidateBlobs) r2CandidateSet.add(sha);
+            for (const d of chunkRes.deletedStages) {
+              parsedArtifactsByDigest.delete(d);
+            }
+            cursor += chunk.length;
+          } catch (chunkErr) {
+            if (!isSqliteFullError(chunkErr)) throw chunkErr;
+            if (chunkSize > 1) {
+              chunkSize = Math.max(1, Math.floor(chunkSize / 2));
+              continue;
+            }
+            sqliteFullBlocked = true;
+            break;
+          }
+        }
+
+        if (
+          sqliteFullBlocked &&
+          deletedStages.length === 0 &&
+          deletedInlineBlobs.length === 0 &&
+          prunedDeliveredOutboxCount === 0 &&
+          r2CandidateSet.size === 0
+        ) {
+          this.persistCapacityBandSync("critical", nowMs);
+          return err(
+            capacityExceededError({
+              resource: "storage",
+              capacityBand: "critical",
+              retryable: false,
+              limitBytes: limits.operatingStorageBudgetBytes,
+              message:
+                "SQLite storage is full (SQLITE_FULL); stage cleanup rolled back cleanly without losing replay protection",
+              nextAction:
+                "Drain pending outbox events, prune delivered outbox rows, or contact an operator to expand storage capacity",
+            }),
+          );
         }
       }
+    }
 
-      for (const digest of deletedStages) {
-        this.sql.exec(
-          "INSERT OR REPLACE INTO gc_stage_tombstones (digest, deleted_at, reason) VALUES (?, ?, ?)",
-          digest,
-          nowMs,
-          stageGcReason.get(digest) ?? "gc",
-        );
-        this.sql.exec("DELETE FROM stages WHERE digest = ?", digest);
-        this.sql.exec("DELETE FROM artifacts WHERE digest = ?", digest);
-        this.sql.exec(
-          "DELETE FROM artifact_policies WHERE artifact_digest = ?",
-          digest,
-        );
-        this.sql.exec(
-          "DELETE FROM artifact_delegations WHERE artifact_digest = ?",
-          digest,
-        );
-        this.sql.exec(
-          "DELETE FROM search_fts WHERE entity_kind = 'stage' AND entity_id = ?",
-          digest,
-        );
-      }
-
-      if (deletedStages.length > 0) {
-        this.sql.exec(
-          "UPDATE policy_state SET expected_artifact_count = MAX(0, expected_artifact_count - ?) WHERE id = 1",
-          deletedStages.length,
-        );
-      }
-
-      return {
-        bedstoneId,
-        deletedStages,
-        deletedInlineBlobs,
-        r2CandidateBlobs,
-      };
-    });
-
-    for (const sha of plan.deletedInlineBlobs) {
+    for (const sha of deletedInlineBlobs) {
       this.verifiedBlobSizes.delete(sha);
     }
 
+    const r2CandidateBlobs = Array.from(r2CandidateSet);
     const deletedR2Blobs: string[] = [];
-    if (plan.bedstoneId && plan.r2CandidateBlobs.length > 0) {
+    if (r2CandidateBlobs.length > 0) {
       this.activeGcCount++;
       try {
         const isStillUnreferenced = (sha: string): boolean => {
@@ -4033,11 +5634,11 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           );
         };
 
-        for (const sha of plan.r2CandidateBlobs) {
+        for (const sha of r2CandidateBlobs) {
           if (!isStillUnreferenced(sha)) {
             continue;
           }
-          const r2Key = formatR2BlobKey(plan.bedstoneId, sha);
+          const r2Key = formatR2BlobKey(bedstoneId, sha);
           const head = await this.env.BEDSTONE_BLOBS.head(r2Key);
           if (head === null) {
             this.sql.exec("DELETE FROM uploaded_blobs WHERE sha256 = ?", sha);
@@ -4074,10 +5675,17 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       nextAlarmAt = null;
     }
 
+    try {
+      this.refreshCapacityBandSync(nowMs);
+    } catch {
+      // ignore persistence errors under SQLITE_FULL
+    }
+
     return ok({
-      deletedStages: plan.deletedStages,
-      deletedInlineBlobs: plan.deletedInlineBlobs,
+      deletedStages,
+      deletedInlineBlobs,
       deletedR2Blobs,
+      prunedDeliveredOutboxCount,
       nextAlarmAt,
     });
   }
@@ -4241,6 +5849,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           "SELECT COUNT(*) AS cnt FROM event_outbox WHERE delivered_at IS NULL AND dead_lettered_at IS NULL",
         )
         .toArray()[0]?.cnt ?? 0;
+    this.pendingOutboxCountCache = remainingCount;
 
     return ok({
       deliveredCount: deliveredEvents.length,
@@ -4666,54 +6275,93 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const pathname = url.pathname.replace(/\/+$/, "") || "/";
 
     try {
+      const limits = this.resolvedLimits;
+
+      if (method === "GET" && (pathname === "/resources" || pathname === "/health")) {
+        return resultToHttpResponse(await this.getResourceStatus({ token }));
+      }
+
       if (method === "POST" && pathname === "/inception") {
-        const oversize = checkContentLengthHeader(request, MAX_JSON_REQUEST_BYTES);
+        const bandHint = this.readPersistedCapacityBandSync();
+        const oversize = checkContentLengthHeader(
+          request,
+          limits.maxJsonRequestBytes,
+          "json_body",
+          bandHint,
+        );
         if (oversize !== null) return oversize;
         const earlyAuth = await this.authorize({
           token,
           requiredScope: "promote",
         });
         if (!earlyAuth.ok) {
-          await drainAndDiscardBody(request, MAX_JSON_REQUEST_BYTES);
+          await drainAndDiscardBody(request, limits.maxJsonRequestBytes);
           return resultToHttpResponse(earlyAuth);
         }
-        const bodyRes = await readRequestBodyBounded(
-          request,
-          MAX_JSON_REQUEST_BYTES,
-        );
-        if (!bodyRes.ok) return bodyRes.error;
-        const rawBody: unknown = JSON.parse(
-          new TextDecoder().decode(bodyRes.value),
-        );
-        if (!isPlainJsonObject(rawBody)) {
-          return resultToHttpResponse(
-            err({
-              code: "InvalidManifest",
-              message: "Request body must be a JSON object",
-            }),
-          );
+        const resAcquire = this.reservations.acquire(0, limits, bandHint);
+        if (!resAcquire.ok) {
+          await drainAndDiscardBody(request, limits.maxJsonRequestBytes);
+          return resultToHttpResponse(resAcquire);
         }
-        const blobs = decodeBase64UrlBlobMap(
-          rawBody["blobs"],
-          MAX_JSON_REQUEST_BYTES,
-        );
-        if (!blobs.ok) return resultToHttpResponse(blobs);
-        return resultToHttpResponse(
-          await this.inception({
-            artifact: rawBody["artifact"],
-            rawJson:
-              typeof rawBody["rawJson"] === "string"
-                ? rawBody["rawJson"]
-                : undefined,
-            blobs: blobs.value,
-            token,
-          }),
-          201,
-        );
+        const reservation = resAcquire.value;
+        try {
+          const bodyRes = await readRequestBodyBounded(
+            request,
+            limits.maxJsonRequestBytes,
+            "json_body",
+            {
+              reservation,
+              maxInFlightBytes: limits.maxInFlightBytes,
+              capacityBand: bandHint,
+            },
+          );
+          if (!bodyRes.ok) return bodyRes.error;
+          const rawBody: unknown = JSON.parse(
+            new TextDecoder().decode(bodyRes.value),
+          );
+          if (!isPlainJsonObject(rawBody)) {
+            return resultToHttpResponse(
+              err({
+                code: "InvalidManifest",
+                message: "Request body must be a JSON object",
+              }),
+            );
+          }
+          const blobs = decodeBase64UrlBlobMap(
+            rawBody["blobs"],
+            limits.maxJsonRequestBytes,
+            limits.maxBlobMapEntries,
+            bandHint,
+          );
+          if (!blobs.ok) return resultToHttpResponse(blobs);
+          return resultToHttpResponse(
+            await this.submitArtifactInternal(
+              {
+                artifact: rawBody["artifact"],
+                rawJson:
+                  typeof rawBody["rawJson"] === "string"
+                    ? rawBody["rawJson"]
+                    : undefined,
+                blobs: blobs.value,
+                token,
+              },
+              reservation,
+            ),
+            201,
+          );
+        } finally {
+          reservation.release();
+        }
       }
 
       if (method === "POST" && pathname === "/artifacts") {
-        const oversize = checkContentLengthHeader(request, MAX_JSON_REQUEST_BYTES);
+        const bandHint = this.readPersistedCapacityBandSync();
+        const oversize = checkContentLengthHeader(
+          request,
+          limits.maxJsonRequestBytes,
+          "json_body",
+          bandHint,
+        );
         if (oversize !== null) return oversize;
         const existingBedstoneId = this.getInitializedBedstoneIdSync();
         const earlyAuth = await this.authorize({
@@ -4722,53 +6370,80 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           expectedBedstoneId: existingBedstoneId ?? undefined,
         });
         if (!earlyAuth.ok) {
-          await drainAndDiscardBody(request, MAX_JSON_REQUEST_BYTES);
+          await drainAndDiscardBody(request, limits.maxJsonRequestBytes);
           return resultToHttpResponse(earlyAuth);
         }
-        const bodyRes = await readRequestBodyBounded(
-          request,
-          MAX_JSON_REQUEST_BYTES,
-        );
-        if (!bodyRes.ok) return bodyRes.error;
-        const rawBody: unknown = JSON.parse(
-          new TextDecoder().decode(bodyRes.value),
-        );
-        if (!isPlainJsonObject(rawBody)) {
-          return resultToHttpResponse(
-            err({
-              code: "InvalidManifest",
-              message: "Request body must be a JSON object",
-            }),
-          );
+        const resAcquire = this.reservations.acquire(0, limits, bandHint);
+        if (!resAcquire.ok) {
+          await drainAndDiscardBody(request, limits.maxJsonRequestBytes);
+          return resultToHttpResponse(resAcquire);
         }
-        const blobs = decodeBase64UrlBlobMap(
-          rawBody["blobs"],
-          MAX_JSON_REQUEST_BYTES,
-        );
-        if (!blobs.ok) return resultToHttpResponse(blobs);
-        // Never trust client-supplied enforceClockWindow, requireActivePolicyHead, or expectedPolicyRef on public HTTP ingress.
-        return resultToHttpResponse(
-          await this.submitArtifact({
-            artifact: rawBody["artifact"] ?? rawBody["manifest"],
-            rawJson:
-              typeof rawBody["rawJson"] === "string"
-                ? rawBody["rawJson"]
-                : undefined,
-            blobs: blobs.value,
-            enforceClockWindow: true,
-            requireActivePolicyHead: true,
-            token,
-          }),
-          201,
-        );
+        const reservation = resAcquire.value;
+        try {
+          const bodyRes = await readRequestBodyBounded(
+            request,
+            limits.maxJsonRequestBytes,
+            "json_body",
+            {
+              reservation,
+              maxInFlightBytes: limits.maxInFlightBytes,
+              capacityBand: bandHint,
+            },
+          );
+          if (!bodyRes.ok) return bodyRes.error;
+          const rawBody: unknown = JSON.parse(
+            new TextDecoder().decode(bodyRes.value),
+          );
+          if (!isPlainJsonObject(rawBody)) {
+            return resultToHttpResponse(
+              err({
+                code: "InvalidManifest",
+                message: "Request body must be a JSON object",
+              }),
+            );
+          }
+          const blobs = decodeBase64UrlBlobMap(
+            rawBody["blobs"],
+            limits.maxJsonRequestBytes,
+            limits.maxBlobMapEntries,
+            bandHint,
+          );
+          if (!blobs.ok) return resultToHttpResponse(blobs);
+          // Never trust client-supplied enforceClockWindow, requireActivePolicyHead, or expectedPolicyRef on public HTTP ingress.
+          return resultToHttpResponse(
+            await this.submitArtifactInternal(
+              {
+                artifact: rawBody["artifact"] ?? rawBody["manifest"],
+                rawJson:
+                  typeof rawBody["rawJson"] === "string"
+                    ? rawBody["rawJson"]
+                    : undefined,
+                blobs: blobs.value,
+                enforceClockWindow: true,
+                requireActivePolicyHead: true,
+                token,
+              },
+              reservation,
+            ),
+            201,
+          );
+        } finally {
+          reservation.release();
+        }
       }
 
       if (method === "PUT" && pathname === "/blobs") {
-        const oversize = checkContentLengthHeader(request, MAX_BLOB_REQUEST_BYTES);
+        const bandHint = this.readPersistedCapacityBandSync();
+        const oversize = checkContentLengthHeader(
+          request,
+          limits.maxBlobRequestBytes,
+          "blob_body",
+          bandHint,
+        );
         if (oversize !== null) return oversize;
         const existingBedstoneId = this.getInitializedBedstoneIdSync();
         if (existingBedstoneId === null) {
-          await drainAndDiscardBody(request, MAX_BLOB_REQUEST_BYTES);
+          await drainAndDiscardBody(request, limits.maxBlobRequestBytes);
           return resultToHttpResponse(
             err({
               code: "InvalidManifest",
@@ -4783,25 +6458,44 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           expectedBedstoneId: existingBedstoneId,
         });
         if (!earlyAuth.ok) {
-          await drainAndDiscardBody(request, MAX_BLOB_REQUEST_BYTES);
+          await drainAndDiscardBody(request, limits.maxBlobRequestBytes);
           return resultToHttpResponse(earlyAuth);
         }
-        const bodyRes = await readRequestBodyBounded(
-          request,
-          MAX_BLOB_REQUEST_BYTES,
-        );
-        if (!bodyRes.ok) return bodyRes.error;
-        const expectedSha256 = url.searchParams.get("sha256") ?? undefined;
-        const bedstoneId = url.searchParams.get("bedstoneId") ?? undefined;
-        return resultToHttpResponse(
-          await this.putBlob({
-            bytes: bodyRes.value,
-            expectedSha256,
-            bedstoneId,
-            token,
-          }),
-          201,
-        );
+        const resAcquire = this.reservations.acquire(0, limits, bandHint);
+        if (!resAcquire.ok) {
+          await drainAndDiscardBody(request, limits.maxBlobRequestBytes);
+          return resultToHttpResponse(resAcquire);
+        }
+        const reservation = resAcquire.value;
+        try {
+          const bodyRes = await readRequestBodyBounded(
+            request,
+            limits.maxBlobRequestBytes,
+            "blob_body",
+            {
+              reservation,
+              maxInFlightBytes: limits.maxInFlightBytes,
+              capacityBand: bandHint,
+            },
+          );
+          if (!bodyRes.ok) return bodyRes.error;
+          const expectedSha256 = url.searchParams.get("sha256") ?? undefined;
+          const bedstoneId = url.searchParams.get("bedstoneId") ?? undefined;
+          return resultToHttpResponse(
+            await this.putBlobInternal(
+              {
+                bytes: bodyRes.value,
+                expectedSha256,
+                bedstoneId,
+                token,
+              },
+              reservation,
+            ),
+            201,
+          );
+        } finally {
+          reservation.release();
+        }
       }
 
       if (method === "GET" && pathname.startsWith("/blobs/")) {

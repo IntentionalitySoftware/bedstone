@@ -28,6 +28,7 @@ import {
   type VerifiedRepoState,
 } from "@bedstone/core";
 import { readInlineBlobSync } from "./blobs.js";
+import { computeStageExpiresAt, computeStageProtectedRefs } from "./schema.js";
 import {
   INLINE_BLOB_MAX_BYTES,
   MAX_SEARCH_QUERY_CHARS,
@@ -202,7 +203,7 @@ export function buildExpectedFtsRows(
   return rows;
 }
 
-function insertFtsRowSync(sql: SqlStorage, row: FtsRow): void {
+export function insertFtsRowSync(sql: SqlStorage, row: FtsRow): void {
   sql.exec(
     "INSERT INTO search_fts (entity_kind, entity_id, ref, title, body) VALUES (?, ?, ?, ?, ?)",
     row.entity_kind,
@@ -211,6 +212,47 @@ function insertFtsRowSync(sql: SqlStorage, row: FtsRow): void {
     row.title,
     row.body,
   );
+  const ftsRowId = sql
+    .exec<{ id: number }>("SELECT last_insert_rowid() AS id")
+    .toArray()[0]?.id;
+  if (ftsRowId !== undefined) {
+    sql.exec(
+      "INSERT OR REPLACE INTO search_fts_keys (entity_kind, ref, entity_id, fts_rowid) VALUES (?, ?, ?, ?)",
+      row.entity_kind,
+      row.ref,
+      row.entity_id,
+      ftsRowId,
+    );
+  }
+}
+
+/**
+ * O(1) indexed FTS5 row deletion using search_fts_keys -> DELETE FROM search_fts WHERE rowid = ?.
+ * Eliminates the O(M) full FTS5 table scan on file/ticket/stage updates and GC.
+ */
+export function deleteFtsRowSync(
+  sql: SqlStorage,
+  entityKind: SearchEntityKind,
+  ref: string,
+  entityId: string,
+): void {
+  const keyRow = sql
+    .exec<{ fts_rowid: number }>(
+      "SELECT fts_rowid FROM search_fts_keys WHERE entity_kind = ? AND ref = ? AND entity_id = ? LIMIT 1",
+      entityKind,
+      ref,
+      entityId,
+    )
+    .toArray()[0];
+  if (keyRow !== undefined) {
+    sql.exec("DELETE FROM search_fts WHERE rowid = ?", keyRow.fts_rowid);
+    sql.exec(
+      "DELETE FROM search_fts_keys WHERE entity_kind = ? AND ref = ? AND entity_id = ?",
+      entityKind,
+      ref,
+      entityId,
+    );
+  }
 }
 
 function resolveTreeDigestForRef(
@@ -296,6 +338,7 @@ export function rebuildDerivedProjectionsSync(
   sql.exec("DELETE FROM artifact_policies");
   sql.exec("DELETE FROM artifact_delegations");
   sql.exec("DELETE FROM search_fts");
+  sql.exec("DELETE FROM search_fts_keys");
 
   sql.exec(
     `INSERT INTO policy_state (
@@ -375,12 +418,30 @@ export function rebuildDerivedProjectionsSync(
     }
   }
 
+  const protectedCounts = new Map<string, number>();
+  for (const artEntry of state.artifacts) {
+    for (const refDigest of computeStageProtectedRefs(artEntry.artifact)) {
+      protectedCounts.set(refDigest, (protectedCounts.get(refDigest) ?? 0) + 1);
+    }
+  }
+
   for (const stage of Object.values(state.stages)) {
+    const ingestedAt = stageIngestedAt?.get(stage.digest) ?? stage.signedAt;
+    const expiresAt = computeStageExpiresAt(
+      stage.signedAt,
+      ingestedAt,
+      stage.ttlMs,
+    );
+    const primarySignerId = stage.authorIds[0] ?? null;
+    const issuerId = stage.delegation?.issuerId ?? null;
+    const multiSigner = stage.authorIds.length > 1 ? 1 : 0;
+    const protectedCount = protectedCounts.get(stage.digest) ?? 0;
     sql.exec(
       `INSERT INTO stages (
         digest, stage_id, base_commit, policy_ref, tree_json, tree_digest, summary,
-        author_ids_json, created_at, ingested_at, ttl_ms, target_ref, status, promoted_by_digest
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        author_ids_json, created_at, ingested_at, ttl_ms, expires_at, protected_count,
+        primary_signer_id, issuer_id, multi_signer, target_ref, status, promoted_by_digest
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       stage.digest,
       stage.stageId,
       stage.baseCommit,
@@ -390,8 +451,13 @@ export function rebuildDerivedProjectionsSync(
       stage.summary,
       JSON.stringify(stage.authorIds),
       stage.signedAt,
-      stageIngestedAt?.get(stage.digest) ?? stage.signedAt,
+      ingestedAt,
       stage.ttlMs ?? null,
+      expiresAt,
+      protectedCount,
+      primarySignerId,
+      issuerId,
+      multiSigner,
       stage.targetRef ?? null,
       stage.status,
       stage.promotedByDigest ?? null,
@@ -493,11 +559,7 @@ export function applyRefTreeDiffAndFtsSync(
   for (const change of diff.entries) {
     if (change.kind === "removed") {
       sql.exec("DELETE FROM files WHERE ref = ? AND path = ?", ref, change.path);
-      sql.exec(
-        "DELETE FROM search_fts WHERE entity_kind = 'file' AND ref = ? AND entity_id = ?",
-        ref,
-        change.path,
-      );
+      deleteFtsRowSync(sql, "file", ref, change.path);
       continue;
     }
 
@@ -520,11 +582,7 @@ export function applyRefTreeDiffAndFtsSync(
         ref,
         change.path,
       );
-      sql.exec(
-        "DELETE FROM search_fts WHERE entity_kind = 'file' AND ref = ? AND entity_id = ?",
-        ref,
-        change.path,
-      );
+      deleteFtsRowSync(sql, "file", ref, change.path);
     }
 
     const bytes =
@@ -654,18 +712,30 @@ export function applyVerifiedArtifactSync(
   sql: SqlStorage,
   input: ApplyVerifiedArtifactInput,
   blobs: ReadonlyMap<string, Uint8Array>,
-): void {
+): boolean {
   const { entry, artifactPolicy, artifactPolicyDigest, treeUpdate } = input;
   const { artifact, digest, verifiedSigners, delegation } = entry;
 
   if (delegation !== undefined && artifact.kind !== "inception") {
     recordArtifactDelegationSync(sql, digest, delegation);
   }
+  let protectedStagesChanged = false;
+  if (artifact.kind !== "inception") {
+    for (const refDigest of computeStageProtectedRefs(artifact)) {
+      const upd = sql.exec(
+        "UPDATE stages SET protected_count = protected_count + 1 WHERE digest = ?",
+        refDigest,
+      );
+      if (upd.rowsWritten > 0) {
+        protectedStagesChanged = true;
+      }
+    }
+  }
 
   switch (artifact.kind) {
     case "inception": {
       rebuildDerivedProjectionsSync(sql, input.inceptionState!, blobs);
-      return;
+      return false;
     }
 
     case "policy": {
@@ -709,7 +779,7 @@ export function applyVerifiedArtifactSync(
         policyDigest: digest,
         updateActive: artifact.ref === "main" || artifact.ref === "policy",
       });
-      return;
+      break;
     }
 
     case "commit": {
@@ -739,15 +809,25 @@ export function applyVerifiedArtifactSync(
         policyDigest: artifactPolicyDigest,
         updateActive: false,
       });
-      return;
+      break;
     }
 
     case "stage": {
+      const ingestedAt = input.ingestedAt ?? artifact.signed_at;
+      const expiresAt = computeStageExpiresAt(
+        artifact.signed_at,
+        ingestedAt,
+        artifact.ttl_ms,
+      );
+      const primarySignerId = verifiedSigners[0] ?? null;
+      const issuerId = delegation?.issuerId ?? null;
+      const multiSigner = verifiedSigners.length > 1 ? 1 : 0;
       sql.exec(
         `INSERT INTO stages (
           digest, stage_id, base_commit, policy_ref, tree_json, tree_digest, summary,
-          author_ids_json, created_at, ingested_at, ttl_ms, target_ref, status, promoted_by_digest
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL)`,
+          author_ids_json, created_at, ingested_at, ttl_ms, expires_at, protected_count,
+          primary_signer_id, issuer_id, multi_signer, target_ref, status, promoted_by_digest
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'open', NULL)`,
         digest,
         artifact.stage_id,
         artifact.base_commit,
@@ -757,8 +837,12 @@ export function applyVerifiedArtifactSync(
         artifact.summary,
         JSON.stringify(verifiedSigners),
         artifact.signed_at,
-        input.ingestedAt ?? artifact.signed_at,
+        ingestedAt,
         artifact.ttl_ms ?? null,
+        expiresAt,
+        primarySignerId,
+        issuerId,
+        multiSigner,
         artifact.target_ref ?? null,
       );
       recordArtifactPolicySync(sql, digest, artifact.policy_ref);
@@ -769,7 +853,7 @@ export function applyVerifiedArtifactSync(
         title: artifact.stage_id,
         body: stageFtsBody(artifact.summary),
       });
-      return;
+      break;
     }
 
     case "promote": {
@@ -816,7 +900,7 @@ export function applyVerifiedArtifactSync(
         policyDigest: artifactPolicyDigest,
         updateActive: false,
       });
-      return;
+      break;
     }
 
     case "ticket_delta": {
@@ -912,10 +996,7 @@ export function applyVerifiedArtifactSync(
         ticket.updatedAt,
       );
       recordArtifactPolicySync(sql, digest, artifact.policy_ref);
-      sql.exec(
-        "DELETE FROM search_fts WHERE entity_kind = 'ticket' AND entity_id = ?",
-        ticket.ticketId,
-      );
+      deleteFtsRowSync(sql, "ticket", "", ticket.ticketId);
       insertFtsRowSync(sql, {
         entity_kind: "ticket",
         entity_id: ticket.ticketId,
@@ -923,7 +1004,7 @@ export function applyVerifiedArtifactSync(
         title: ticket.title,
         body: ticketFtsBody(ticket),
       });
-      return;
+      break;
     }
 
     case "note": {
@@ -958,7 +1039,7 @@ export function applyVerifiedArtifactSync(
         title: note.title ?? "",
         body: noteFtsBody(note),
       });
-      return;
+      break;
     }
 
     case "alert": {
@@ -1011,7 +1092,7 @@ export function applyVerifiedArtifactSync(
         title: alert.code,
         body: alertFtsBody(alert),
       });
-      return;
+      break;
     }
 
     case "approval": {
@@ -1032,9 +1113,10 @@ export function applyVerifiedArtifactSync(
         artifact.signed_at,
       );
       recordArtifactPolicySync(sql, digest, artifact.policy_ref);
-      return;
+      break;
     }
   }
+  return protectedStagesChanged;
 }
 
 export interface SnapshotProjectionResult {
@@ -1442,6 +1524,7 @@ export function detectProjectionDivergenceSync(
   sql: SqlStorage,
   verified: VerifiedRepoState,
   blobs: ReadonlyMap<string, Uint8Array>,
+  stageIngestedAt?: ReadonlyMap<string, number>,
 ): readonly string[] {
   const snapshot = readDerivedProjectionSync(sql);
   const divergent = new Set<string>(snapshot.parseCorruptionFields);
@@ -1532,6 +1615,108 @@ export function detectProjectionDivergenceSync(
   const actJcs = canonicalizeJcs(sortedActualFts);
   if (!expJcs.ok || !actJcs.ok || expJcs.value !== actJcs.value) {
     divergent.add("search_fts");
+  }
+
+  // Verify search_fts_keys matches search_fts rowids
+  if (!divergent.has("search_fts")) {
+    try {
+      const ftsRowIds = sql
+        .exec<{
+          rowid: number;
+          entity_kind: string;
+          ref: string;
+          entity_id: string;
+        }>(
+          "SELECT rowid, entity_kind, ref, entity_id FROM search_fts ORDER BY entity_kind, ref, entity_id",
+        )
+        .toArray();
+      const keyRows = sql
+        .exec<{
+          fts_rowid: number;
+          entity_kind: string;
+          ref: string;
+          entity_id: string;
+        }>(
+          "SELECT fts_rowid, entity_kind, ref, entity_id FROM search_fts_keys ORDER BY entity_kind, ref, entity_id",
+        )
+        .toArray();
+      if (
+        ftsRowIds.length !== keyRows.length ||
+        ftsRowIds.some((r, idx) => {
+          const k = keyRows[idx]!;
+          return (
+            r.rowid !== k.fts_rowid ||
+            r.entity_kind !== k.entity_kind ||
+            r.ref !== k.ref ||
+            r.entity_id !== k.entity_id
+          );
+        })
+      ) {
+        divergent.add("search_fts");
+      }
+    } catch {
+      divergent.add("search_fts");
+    }
+  }
+
+  // Verify indexed stage expiry / protection / signer columns match authoritative artifacts
+  if (!divergent.has("stages")) {
+    try {
+      const expectedProtected = new Map<string, number>();
+      for (const artEntry of verified.artifacts) {
+        for (const refDigest of computeStageProtectedRefs(artEntry.artifact)) {
+          expectedProtected.set(
+            refDigest,
+            (expectedProtected.get(refDigest) ?? 0) + 1,
+          );
+        }
+      }
+      const actualStageMeta = sql
+        .exec<{
+          digest: string;
+          ingested_at: number | null;
+          expires_at: number | null;
+          protected_count: number;
+          primary_signer_id: string | null;
+          issuer_id: string | null;
+          multi_signer: number;
+        }>(
+          "SELECT digest, ingested_at, expires_at, protected_count, primary_signer_id, issuer_id, multi_signer FROM stages",
+        )
+        .toArray();
+      for (const row of actualStageMeta) {
+        const expStage = Object.hasOwn(verified.stages, row.digest)
+          ? verified.stages[row.digest]
+          : undefined;
+        if (!expStage) {
+          divergent.add("stages");
+          break;
+        }
+        const ingestedAt =
+          stageIngestedAt?.get(row.digest) ?? row.ingested_at ?? expStage.signedAt;
+        const expExpiresAt = computeStageExpiresAt(
+          expStage.signedAt,
+          ingestedAt,
+          expStage.ttlMs,
+        );
+        const expProt = expectedProtected.get(row.digest) ?? 0;
+        const expPrimary = expStage.authorIds[0] ?? null;
+        const expIssuer = expStage.delegation?.issuerId ?? null;
+        const expMulti = expStage.authorIds.length > 1 ? 1 : 0;
+        if (
+          row.expires_at !== expExpiresAt ||
+          row.protected_count !== expProt ||
+          row.primary_signer_id !== expPrimary ||
+          row.issuer_id !== expIssuer ||
+          row.multi_signer !== expMulti
+        ) {
+          divergent.add("stages");
+          break;
+        }
+      }
+    } catch {
+      divergent.add("stages");
+    }
   }
 
   return Array.from(divergent);

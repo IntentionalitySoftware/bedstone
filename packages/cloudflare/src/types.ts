@@ -15,6 +15,70 @@ import type {
   VerifiedDelegationAttribution,
   VerifiedRepoState,
 } from "@bedstone/core";
+import type {
+  BedstoneHostError,
+  BedstoneRateLimitBinding,
+  BedstoneResourceLimits,
+  CapacityWarning,
+} from "./resources.js";
+
+export {
+  CAPACITY_BANDS,
+  CF_DO_DEFAULT_CPU_MS,
+  CF_DO_SQLITE_FREE_MAX_BYTES,
+  CF_DO_SQLITE_MAX_ROW_BYTES,
+  CF_DO_SQLITE_PAID_MAX_BYTES,
+  CF_ISOLATE_MEMORY_BYTES,
+  CF_MAX_OUTGOING_CONNECTIONS,
+  DEFAULT_BACKGROUND_CLEANUP_BATCH_SIZE,
+  DEFAULT_BACKGROUND_CLEANUP_OUTBOX_BATCH_SIZE,
+  DEFAULT_CONSTRAINED_ENTER_RATIO,
+  DEFAULT_CONSTRAINED_EXIT_RATIO,
+  DEFAULT_CRITICAL_ENTER_RATIO,
+  DEFAULT_CRITICAL_EXIT_RATIO,
+  DEFAULT_DELIVERED_OUTBOX_RETENTION_MS,
+  DEFAULT_ELEVATED_ENTER_RATIO,
+  DEFAULT_ELEVATED_EXIT_RATIO,
+  DEFAULT_ISSUER_MAX_WRITES_PER_WINDOW,
+  DEFAULT_MAX_CONCURRENT_OPERATIONS,
+  DEFAULT_MAX_IN_FLIGHT_BYTES,
+  DEFAULT_MAX_MANIFEST_BYTES,
+  DEFAULT_MAX_OPEN_STAGES_PER_ISSUER,
+  DEFAULT_MAX_OPEN_STAGES_PER_REPO,
+  DEFAULT_MAX_OPEN_STAGES_PER_SIGNER,
+  DEFAULT_MAX_PATH_METADATA_BYTES,
+  DEFAULT_MAX_PENDING_OUTBOX_EVENTS,
+  DEFAULT_MAX_R2_ORPHAN_BYTES,
+  DEFAULT_MAX_R2_UPLOAD_BYTES_PER_WINDOW,
+  DEFAULT_MAX_SQLITE_ROW_BYTES,
+  DEFAULT_MAX_TREE_FILES,
+  DEFAULT_OPERATING_STORAGE_BUDGET_BYTES,
+  DEFAULT_RATE_WINDOW_MS,
+  DEFAULT_RECOVERY_RESERVE_BYTES,
+  DEFAULT_REPO_MAX_INGRESS_BYTES_PER_WINDOW,
+  DEFAULT_REPO_MAX_REQUESTS_PER_WINDOW,
+  DEFAULT_REPO_MAX_WRITES_PER_WINDOW,
+  DEFAULT_SIGNER_MAX_WRITES_PER_WINDOW,
+  FREE_TIER_OPERATING_STORAGE_BUDGET_BYTES,
+  HOST_CAPACITY_ERROR_CODES,
+  isHostCapacityError,
+  resolveResourceLimits,
+  type BedstoneHostError,
+  type BedstoneRateLimitBinding,
+  type BedstoneRateLimitOutcome,
+  type BedstoneResourceLimits,
+  type CapacityBand,
+  type CapacityExceededError,
+  type CapacityWarning,
+  type HostCapacityError,
+  type HostCapacityErrorCode,
+  type PayloadTooLargeError,
+  type RateLimitedError,
+  type ResolvedBedstoneResourceLimits,
+  type ResolvedStorageBandThresholds,
+  type ResourceStatusResponse,
+  type StorageBandThresholds,
+} from "./resources.js";
 
 /** Blobs <= 64 KiB store inline in DO SQLite; blobs > 64 KiB spill to R2. */
 export const INLINE_BLOB_MAX_BYTES = 65_536 as const;
@@ -107,6 +171,10 @@ export interface BedstoneEnv {
   readonly BEDSTONE_DO: DurableObjectNamespace;
   readonly BEDSTONE_BLOBS: R2Bucket;
   readonly BEDSTONE_EVENTS?: BedstoneQueueBinding;
+  /** Optional Cloudflare Workers Rate Limit binding enforced at Worker ingress when bound. */
+  readonly BEDSTONE_RATE_LIMITER?: BedstoneRateLimitBinding;
+  /** Optional host resource limits override (JSON string from wrangler vars or object). */
+  readonly BEDSTONE_RESOURCE_LIMITS?: string | BedstoneResourceLimits;
   readonly BEDSTONE_TOKEN_HMAC_SECRET?: string;
   readonly BEDSTONE_TOKEN_ED25519_PUBLIC_KEY?: string;
   readonly BEDSTONE_EXPECTED_ORIGIN?: string;
@@ -160,6 +228,7 @@ export interface SubmitArtifactResponse {
   readonly verifiedSigners: readonly string[];
   readonly delegation?: VerifiedDelegationAttribution;
   readonly event: ClaimCheckEvent;
+  readonly capacityWarning?: CapacityWarning;
 }
 
 export interface PutBlobRequest extends AuthContext {
@@ -174,6 +243,7 @@ export interface PutBlobResponse {
   readonly size: number;
   readonly storage: "inline" | "r2";
   readonly r2Key?: string;
+  readonly capacityWarning?: CapacityWarning;
 }
 
 export interface GetBlobRequest extends AuthContext {
@@ -370,12 +440,17 @@ export interface VerifyAndRebuildResult {
 export interface GcStagesRequest extends AuthContext {
   /** Grace period in milliseconds before unreferenced standalone PUT /blobs uploads are reclaimed (default: 1 hour). */
   readonly orphanBlobGraceMs?: number;
+  /** Optional upper bound on stages deleted in a single GC pass (for bounded cleanup). */
+  readonly maxStages?: number;
+  /** Optional upper bound on expired delivered outbox rows pruned in a single GC pass. */
+  readonly pruneDeliveredOutboxLimit?: number;
 }
 
 export interface GcStagesResult {
   readonly deletedStages: readonly string[];
   readonly deletedInlineBlobs: readonly string[];
   readonly deletedR2Blobs: readonly string[];
+  readonly prunedDeliveredOutboxCount?: number;
   readonly nextAlarmAt: number | null;
 }
 
@@ -426,7 +501,7 @@ export interface ArtifactRowRecord {
   readonly createdAt: number;
 }
 
-export function bedstoneErrorToHttpStatus(error: BedstoneError): number {
+export function bedstoneErrorToHttpStatus(error: BedstoneHostError): number {
   switch (error.code) {
     case "InvalidManifest":
       return 400;
@@ -442,8 +517,14 @@ export function bedstoneErrorToHttpStatus(error: BedstoneError): number {
       return 403;
     case "HeadMismatch":
       return 409;
+    case "PayloadTooLarge":
+      return 413;
     case "DigestMismatch":
       return 422;
+    case "RateLimited":
+      return 429;
+    case "CapacityExceeded":
+      return error.httpStatus ?? 507;
     case "CorruptProjection":
       return 500;
   }
