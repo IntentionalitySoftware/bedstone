@@ -20,6 +20,10 @@ export interface ScannedTree {
   readonly blobs: ReadonlyMap<string, Uint8Array>;
 }
 
+export interface ScanTreeOptions {
+  readonly maxFileBytes?: number;
+}
+
 function toPosixPath(relPath: string): string {
   return sep === "/" ? relPath : relPath.split(sep).join("/");
 }
@@ -30,6 +34,7 @@ function posixModeFromStat(mode: number): string {
 
 async function readRegularFileNoFollow(
   filePath: string,
+  maxFileBytes?: number,
 ): Promise<Result<{ readonly mode: number; readonly bytes: Uint8Array }, BedstoneError>> {
   let info;
   try {
@@ -50,6 +55,13 @@ async function readRegularFileNoFollow(
     return err({
       code: "InvalidManifest",
       message: `Path "${filePath}" is not a regular file`,
+    });
+  }
+  if (maxFileBytes !== undefined && info.size > maxFileBytes) {
+    return err({
+      code: "InvalidManifest",
+      message: `File "${filePath}" (${info.size} bytes) exceeds maximum allowed single-blob upload limit of ${maxFileBytes} bytes`,
+      path: filePath,
     });
   }
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
@@ -77,6 +89,13 @@ async function readRegularFileNoFollow(
         message: `Path "${filePath}" is not a regular file`,
       });
     }
+    if (maxFileBytes !== undefined && fstat.size > maxFileBytes) {
+      return err({
+        code: "InvalidManifest",
+        message: `File "${filePath}" (${fstat.size} bytes) exceeds maximum allowed single-blob upload limit of ${maxFileBytes} bytes`,
+        path: filePath,
+      });
+    }
     const buf = await handle.readFile();
     return ok({
       mode: fstat.mode,
@@ -89,6 +108,7 @@ async function readRegularFileNoFollow(
 
 export async function scanDirectoryTree(
   dirPath: string,
+  options?: ScanTreeOptions,
 ): Promise<Result<ScannedTree, BedstoneError>> {
   const root = resolve(dirPath);
   try {
@@ -113,10 +133,14 @@ export async function scanDirectoryTree(
   }
 
   const collected: Array<{ path: string; entry: FileEntry; bytes: Uint8Array }> = [];
+  const maxFileBytes = options?.maxFileBytes;
+  let limitError: BedstoneError | null = null;
 
   async function walk(current: string): Promise<void> {
+    if (limitError !== null) return;
     const entries = await readdir(current, { withFileTypes: true });
     for (const d of entries) {
+      if (limitError !== null) return;
       if (d.isSymbolicLink()) {
         continue;
       }
@@ -131,8 +155,16 @@ export async function scanDirectoryTree(
         }
         await walk(full);
       } else if (d.isFile()) {
-        const readRes = await readRegularFileNoFollow(full);
+        const readRes = await readRegularFileNoFollow(full, maxFileBytes);
         if (!readRes.ok) {
+          if (
+            maxFileBytes !== undefined &&
+            readRes.error.code === "InvalidManifest" &&
+            readRes.error.path === full
+          ) {
+            limitError = readRes.error;
+            return;
+          }
           continue;
         }
         const { mode, bytes } = readRes.value;
@@ -152,6 +184,9 @@ export async function scanDirectoryTree(
   }
 
   await walk(root);
+  if (limitError !== null) {
+    return err(limitError);
+  }
   collected.sort((a, b) => compareUtf16CodeUnits(a.path, b.path));
 
   const mutableTree: Record<string, FileEntry> = {};
@@ -175,6 +210,7 @@ export async function overlayFilesOntoTree(
   removals: readonly string[],
   baseDir: string,
   cwd: string,
+  options?: ScanTreeOptions,
 ): Promise<Result<ScannedTree, BedstoneError>> {
   const mutableTree: Record<string, FileEntry> = { ...baseTree };
   const blobs = new Map<string, Uint8Array>();
@@ -201,7 +237,7 @@ export async function overlayFilesOntoTree(
       }
     }
 
-    const readRes = await readRegularFileNoFollow(localPath);
+    const readRes = await readRegularFileNoFollow(localPath, options?.maxFileBytes);
     if (!readRes.ok) {
       return readRes;
     }

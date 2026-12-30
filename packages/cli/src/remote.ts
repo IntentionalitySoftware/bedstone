@@ -3,6 +3,7 @@ import {
   decodeBundle,
   err,
   ok,
+  utf8Encode,
   verifyRepository,
   type AlertProjection,
   type ApprovalProjection,
@@ -132,6 +133,13 @@ export type RemoteJsonOutcome<T> =
   | { readonly status: "ok"; readonly value: T; readonly etag?: string }
   | { readonly status: "route_unavailable" }
   | { readonly status: "error"; readonly error: BedstoneError };
+
+export const REMOTE_MAX_JSON_REQUEST_BYTES = 16 * 1024 * 1024;
+export const REMOTE_MAX_BLOB_REQUEST_BYTES = 32 * 1024 * 1024;
+export const REMOTE_MAX_INLINE_BLOB_ENTRIES = 4096;
+export const REMOTE_BLOB_UPLOAD_CONCURRENCY = 6;
+const REMOTE_BLOB_UPLOAD_MAX_ATTEMPTS = 3;
+const REMOTE_BLOB_UPLOAD_BASE_BACKOFF_MS = 50;
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
@@ -603,7 +611,197 @@ export async function fetchAndVerifyRemoteRepo(
     blobCount: decoded.blobs.size,
     storePaths: null,
     rawBundle,
+    ...(decoded.checkpoint !== undefined
+      ? {
+          checkpoint: decoded.checkpoint,
+          checkpointDigest: decoded.checkpointDigest,
+        }
+      : {}),
   });
+}
+
+type RemoteBlobUploadOutcome =
+  | { readonly status: "ok" }
+  | { readonly status: "route_unavailable" }
+  | { readonly status: "error"; readonly error: BedstoneError };
+
+function isTransientBlobUploadStatus(status: number): boolean {
+  return status === 408 || status === 429 || (status >= 500 && status <= 599);
+}
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function uploadRemoteBlob(
+  remote: RemoteConfig,
+  sha256: string,
+  bytes: Uint8Array,
+  io: CliIo,
+  maxAttempts = REMOTE_BLOB_UPLOAD_MAX_ATTEMPTS,
+): Promise<RemoteBlobUploadOutcome> {
+  const fetchFn = io.fetch;
+  if (!fetchFn) {
+    return {
+      status: "error",
+      error: {
+        code: "InvalidManifest",
+        message: "HTTP fetch is unavailable in this environment",
+      },
+    };
+  }
+  if (bytes.byteLength > REMOTE_MAX_BLOB_REQUEST_BYTES) {
+    return {
+      status: "error",
+      error: {
+        code: "InvalidManifest",
+        message: `Blob "${sha256}" (${bytes.byteLength} bytes) exceeds maximum single-blob upload limit of ${REMOTE_MAX_BLOB_REQUEST_BYTES} bytes`,
+        path: "blobs",
+      },
+    };
+  }
+  const endpointRes = resolveRemoteEndpoint(
+    remote.url,
+    `/blobs?sha256=${encodeURIComponent(sha256)}`,
+  );
+  if (!endpointRes.ok) {
+    return { status: "error", error: endpointRes.error };
+  }
+  const endpoint = endpointRes.value;
+  const attempts = Math.max(1, maxAttempts);
+
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    let response: Response;
+    try {
+      const payload = new Uint8Array(bytes.byteLength);
+      payload.set(bytes);
+      response = await fetchFn(endpoint, {
+        method: "PUT",
+        headers: buildHeaders(remote.token, {
+          "Content-Type": "application/octet-stream",
+          Accept: "application/json",
+        }),
+        body: payload,
+      });
+    } catch (e) {
+      if (attempt < attempts) {
+        await delayMs(REMOTE_BLOB_UPLOAD_BASE_BACKOFF_MS * attempt);
+        continue;
+      }
+      return {
+        status: "error",
+        error: {
+          code: "InvalidManifest",
+          message: `Failed to upload blob "${sha256}" to "${endpoint}" after ${attempts} attempts: ${e instanceof Error ? e.message : String(e)}`,
+        },
+      };
+    }
+
+    let parsed: unknown = null;
+    try {
+      parsed = await response.json();
+    } catch {
+      parsed = null;
+    }
+
+    if (response.status === 405 || response.status === 501) {
+      return { status: "route_unavailable" };
+    }
+    if (response.status === 404 && isUnknownRoute404(parsed)) {
+      return { status: "route_unavailable" };
+    }
+
+    if (!response.ok) {
+      if (isTransientBlobUploadStatus(response.status) && attempt < attempts) {
+        await delayMs(REMOTE_BLOB_UPLOAD_BASE_BACKOFF_MS * attempt);
+        continue;
+      }
+      return {
+        status: "error",
+        error: extractBedstoneError(
+          parsed,
+          `Remote PUT ${endpoint} failed with HTTP ${response.status}`,
+        ),
+      };
+    }
+
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      (parsed as Record<string, unknown>)["ok"] === false
+    ) {
+      return {
+        status: "error",
+        error: extractBedstoneError(
+          parsed,
+          `Remote rejected blob upload "${sha256}"`,
+        ),
+      };
+    }
+
+    return { status: "ok" };
+  }
+
+  return {
+    status: "error",
+    error: {
+      code: "InvalidManifest",
+      message: `Failed to upload blob "${sha256}" to "${endpoint}"`,
+    },
+  };
+}
+
+export async function uploadRemoteBlobs(
+  remote: RemoteConfig,
+  blobs: ReadonlyMap<string, Uint8Array>,
+  io: CliIo,
+  concurrency = REMOTE_BLOB_UPLOAD_CONCURRENCY,
+): Promise<RemoteBlobUploadOutcome> {
+  if (blobs.size === 0) {
+    return { status: "ok" };
+  }
+  const entries = Array.from(blobs.entries());
+  for (const [sha, bytes] of entries) {
+    if (bytes.byteLength > REMOTE_MAX_BLOB_REQUEST_BYTES) {
+      return {
+        status: "error",
+        error: {
+          code: "InvalidManifest",
+          message: `Blob "${sha}" (${bytes.byteLength} bytes) exceeds maximum single-blob upload limit of ${REMOTE_MAX_BLOB_REQUEST_BYTES} bytes`,
+          path: "blobs",
+        },
+      };
+    }
+  }
+
+  // Probe the first blob so legacy remotes without PUT /blobs fall back immediately.
+  const first = await uploadRemoteBlob(remote, entries[0]![0], entries[0]![1], io);
+  if (first.status !== "ok" || entries.length === 1) {
+    return first;
+  }
+
+  const workerCount = Math.max(
+    1,
+    Math.min(Math.floor(concurrency), entries.length - 1),
+  );
+  let nextIdx = 1;
+  let failure: RemoteBlobUploadOutcome | null = null;
+
+  const runWorker = async (): Promise<void> => {
+    while (failure === null) {
+      const idx = nextIdx++;
+      if (idx >= entries.length) return;
+      const [sha, bytes] = entries[idx]!;
+      const outcome = await uploadRemoteBlob(remote, sha, bytes, io);
+      if (outcome.status !== "ok") {
+        failure = outcome;
+        return;
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  return failure ?? { status: "ok" };
 }
 
 export async function submitRemoteArtifact(
@@ -618,13 +816,6 @@ export async function submitRemoteArtifact(
       code: "InvalidManifest",
       message: "HTTP fetch is unavailable in this environment",
     });
-  }
-
-  const encodedBlobs: Record<string, string> = {};
-  if (blobs) {
-    for (const [sha, bytes] of blobs.entries()) {
-      encodedBlobs[sha] = bytesToBase64Url(bytes);
-    }
   }
 
   if (remote.token !== undefined && /[\r\n]/.test(remote.token)) {
@@ -646,6 +837,42 @@ export async function submitRemoteArtifact(
       actual: artifact.bedstone_id,
     });
   }
+
+  let inlineBlobs: Record<string, string> | undefined;
+  if (blobs && blobs.size > 0) {
+    const uploadRes = await uploadRemoteBlobs(remote, blobs, io);
+    if (uploadRes.status === "error") {
+      return err(uploadRes.error);
+    }
+    if (uploadRes.status === "route_unavailable") {
+      if (blobs.size > REMOTE_MAX_INLINE_BLOB_ENTRIES) {
+        return err({
+          code: "InvalidManifest",
+          message: `Remote does not support PUT /blobs and ${blobs.size} inline blobs exceeds maximum map size of ${REMOTE_MAX_INLINE_BLOB_ENTRIES}`,
+          path: "blobs",
+        });
+      }
+      inlineBlobs = {};
+      for (const [sha, bytes] of blobs.entries()) {
+        inlineBlobs[sha] = bytesToBase64Url(bytes);
+      }
+    }
+  }
+
+  const postBody = JSON.stringify({
+    manifest: artifact,
+    ...(inlineBlobs !== undefined && Object.keys(inlineBlobs).length > 0
+      ? { blobs: inlineBlobs }
+      : {}),
+  });
+  const postBodyBytes = utf8Encode(postBody).byteLength;
+  if (postBodyBytes > REMOTE_MAX_JSON_REQUEST_BYTES) {
+    return err({
+      code: "InvalidManifest",
+      message: `Remote artifact JSON payload (${postBodyBytes} bytes) exceeds maximum allowed request size of ${REMOTE_MAX_JSON_REQUEST_BYTES} bytes`,
+    });
+  }
+
   const endpointRes = resolveRemoteEndpoint(remote.url, "/artifacts");
   if (!endpointRes.ok) {
     return endpointRes;
@@ -659,10 +886,7 @@ export async function submitRemoteArtifact(
         "Content-Type": "application/json",
         Accept: "application/json",
       }),
-      body: JSON.stringify({
-        manifest: artifact,
-        ...(Object.keys(encodedBlobs).length > 0 ? { blobs: encodedBlobs } : {}),
-      }),
+      body: postBody,
     });
   } catch (e) {
     return err({

@@ -14,7 +14,10 @@ import {
   resolveArtifactDigestPrefix,
   type CliIo,
 } from "../io.js";
-import { fetchRemoteStageGates } from "../remote.js";
+import {
+  fetchRemoteStageGates,
+  REMOTE_MAX_BLOB_REQUEST_BYTES,
+} from "../remote.js";
 import { overlayFilesOntoTree, scanDirectoryTree } from "../tree.js";
 import {
   loadRepoForRead,
@@ -179,6 +182,9 @@ export async function runStageCommand(
   const removals = parseStringList(values["remove"]);
   const fromDir = typeof values["from"] === "string" ? values["from"] : undefined;
 
+  const scanOpts = globals.remote
+    ? { maxFileBytes: REMOTE_MAX_BLOB_REQUEST_BYTES }
+    : undefined;
   let scannedRes;
   if (fileSpecs.length > 0 || removals.length > 0) {
     scannedRes = await overlayFilesOntoTree(
@@ -187,10 +193,11 @@ export async function runStageCommand(
       removals,
       fromDir ? resolve(io.cwd, fromDir) : globals.dir,
       io.cwd,
+      scanOpts,
     );
   } else {
     const targetDir = fromDir ? resolve(io.cwd, fromDir) : globals.dir;
-    scannedRes = await scanDirectoryTree(targetDir);
+    scannedRes = await scanDirectoryTree(targetDir, scanOpts);
   }
   if (!scannedRes.ok) return scannedRes;
 

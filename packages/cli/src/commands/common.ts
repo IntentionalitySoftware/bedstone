@@ -421,10 +421,19 @@ export async function signAndCommitArtifact(input: {
     if (!localVerify.ok) {
       return localVerify;
     }
+    let missingBlobs: Map<string, Uint8Array> | undefined;
+    if (input.newBlobs && input.newBlobs.size > 0) {
+      missingBlobs = new Map<string, Uint8Array>();
+      for (const [sha, bytes] of input.newBlobs.entries()) {
+        if (!(await input.repo.blobStore.has(sha))) {
+          missingBlobs.set(sha, bytes);
+        }
+      }
+    }
     const remoteRes = await submitRemoteArtifact(
       input.globals.remote,
       signed,
-      input.newBlobs,
+      missingBlobs,
       input.io,
     );
     if (!remoteRes.ok) {

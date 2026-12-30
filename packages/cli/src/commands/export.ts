@@ -1,7 +1,15 @@
 import { constants as fsConstants } from "node:fs";
 import { lstat, mkdir, open } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { encodeBundle, err, ok, sha256Hex, utf8Encode } from "@bedstone/core";
+import {
+  encodeBundle,
+  err,
+  ok,
+  sha256Hex,
+  utf8Encode,
+  verifyCheckpoint,
+  type VerifiedCheckpointResult,
+} from "@bedstone/core";
 import type { CliIo } from "../io.js";
 import { countReferencedBlobs } from "../store.js";
 import {
@@ -34,12 +42,23 @@ export async function runExportCommand(
   const loadedRes = await loadRepoForRead(globals, io);
   if (!loadedRes.ok) return loadedRes;
 
-  const { state, blobStore } = loadedRes.value;
+  const { state, blobStore, checkpoint } = loadedRes.value;
   const signedArtifacts = state.artifacts.map((a) => a.artifact);
+
+  let verifiedCheckpoint: VerifiedCheckpointResult | undefined;
+  if (checkpoint !== undefined) {
+    const cpVerifyRes = await verifyCheckpoint(
+      { state, checkpoint },
+      { mode: "offline" },
+    );
+    if (!cpVerifyRes.ok) return cpVerifyRes;
+    verifiedCheckpoint = cpVerifyRes.value;
+  }
 
   const encodedRes = await encodeBundle({
     artifacts: signedArtifacts,
     blobs: blobStore,
+    ...(checkpoint !== undefined ? { checkpoint } : {}),
   });
   if (!encodedRes.ok) return encodedRes;
 
@@ -106,6 +125,13 @@ export async function runExportCommand(
     } finally {
       await handle.close();
     }
+    const checkpointFields =
+      verifiedCheckpoint !== undefined
+        ? {
+            checkpointDigest: verifiedCheckpoint.checkpointDigest,
+            checkpointVersion: verifiedCheckpoint.checkpoint.checkpoint_version,
+          }
+        : {};
     const data = {
       bedstoneId: state.bedstoneId,
       out: absOut,
@@ -113,8 +139,13 @@ export async function runExportCommand(
       blobCount,
       bytes: bytes.byteLength,
       sha256: digest,
+      ...checkpointFields,
     };
-    const human = `Exported ${state.bedstoneId} -> ${absOut} (${signedArtifacts.length} artifacts, ${blobCount} blobs, ${bytes.byteLength} bytes, sha256=${digest})`;
+    const cpNote =
+      verifiedCheckpoint !== undefined
+        ? `, checkpoint=v${verifiedCheckpoint.checkpoint.checkpoint_version} (${verifiedCheckpoint.checkpointDigest.slice(0, 12)})`
+        : "";
+    const human = `Exported ${state.bedstoneId} -> ${absOut} (${signedArtifacts.length} artifacts, ${blobCount} blobs, ${bytes.byteLength} bytes, sha256=${digest}${cpNote})`;
     return ok({ data, human });
   }
 
@@ -126,6 +157,12 @@ export async function runExportCommand(
     blobCount,
     bytes: bytes.byteLength,
     sha256: digest,
+    ...(verifiedCheckpoint !== undefined
+      ? {
+          checkpointDigest: verifiedCheckpoint.checkpointDigest,
+          checkpointVersion: verifiedCheckpoint.checkpoint.checkpoint_version,
+        }
+      : {}),
     bundle: ndjson,
   };
   return ok({

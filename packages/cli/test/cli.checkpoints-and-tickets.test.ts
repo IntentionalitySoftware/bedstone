@@ -476,4 +476,326 @@ describe("@bedstone/cli Phase 4: checkpoint verification (--pin-file, --require-
     ).toBe("InvalidManifest");
     expect(await readFile(victimPath, "utf8")).toBe("DO NOT OVERWRITE\n");
   });
+
+  it("Finding #1 regression: preserves verified signed checkpoints across --bundle and --remote export (stdout and --out), never mints checkpoints, and rejects tampered checkpoints", async () => {
+    const root = await makeTempDir();
+    const repoDir = join(root, "repo");
+    const plainRepoDir = join(root, "plain-repo");
+    await mkdir(repoDir, { recursive: true });
+    await mkdir(plainRepoDir, { recursive: true });
+
+    let clock = 1_767_100_000_000;
+    const nextNow = () => {
+      clock += 1000;
+      return clock;
+    };
+    const offlineIo = makeOfflineIo(root, nextNow);
+
+    // 1. Plain repo WITHOUT checkpointPolicy
+    expect(
+      (
+        await runCli(
+          ["init", "--dir", plainRepoDir, "--rp-id", "bedstone.dev", "--key-id", "founder", "--json"],
+          offlineIo,
+        )
+      ).exitCode,
+    ).toBe(0);
+    const plainOut = join(root, "plain-src.ndjson");
+    const plainExp = await runCli(
+      ["export", "--dir", plainRepoDir, "--out", plainOut, "--json"],
+      offlineIo,
+    );
+    expect(plainExp.exitCode).toBe(0);
+    expect((plainExp.json as { checkpointDigest?: string }).checkpointDigest).toBeUndefined();
+
+    // Re-export plain bundle via --bundle to --out and stdout -> still no checkpoint, verifies cleanly
+    const plainReExpOut = join(root, "plain-reexport.ndjson");
+    const plainReExp = await runCli(
+      ["export", "--bundle", plainOut, "--out", plainReExpOut, "--json"],
+      offlineIo,
+    );
+    expect(plainReExp.exitCode).toBe(0);
+    expect((plainReExp.json as { checkpointDigest?: string }).checkpointDigest).toBeUndefined();
+    const plainReExpDecoded = await decodeBundle(await readFile(plainReExpOut, "utf8"));
+    expect(plainReExpDecoded.ok).toBe(true);
+    if (plainReExpDecoded.ok) {
+      expect(plainReExpDecoded.value.checkpoint).toBeUndefined();
+    }
+    const plainVerify = await runCli(["verify", plainReExpOut, "--json"], offlineIo);
+    expect(plainVerify.exitCode).toBe(0);
+
+    // 2. Repo WITH activePolicy.checkpointPolicy configured
+    expect(
+      (
+        await runCli(
+          ["init", "--dir", repoDir, "--rp-id", "bedstone.dev", "--key-id", "founder", "--json"],
+          offlineIo,
+        )
+      ).exitCode,
+    ).toBe(0);
+    expect(
+      (
+        await runCli(
+          [
+            "policy",
+            "admit",
+            "--dir",
+            repoDir,
+            "--key-id",
+            "cp-witness",
+            "--roles",
+            "observer",
+            "--generate",
+            "--key",
+            "founder",
+            "--json",
+          ],
+          offlineIo,
+        )
+      ).exitCode,
+    ).toBe(0);
+    expect(
+      (
+        await runCli(
+          [
+            "policy",
+            "checkpoint",
+            "--dir",
+            repoDir,
+            "--signers",
+            "cp-witness",
+            "--k",
+            "1",
+            "--key",
+            "founder",
+            "--json",
+          ],
+          offlineIo,
+        )
+      ).exitCode,
+    ).toBe(0);
+
+    // Exporting directly from local uncheckpointed repo MUST NOT mint a checkpoint
+    const uncpBundlePath = join(root, "policy-no-cp.ndjson");
+    const localExp = await runCli(
+      ["export", "--dir", repoDir, "--out", uncpBundlePath, "--json"],
+      offlineIo,
+    );
+    expect(localExp.exitCode).toBe(0);
+    expect((localExp.json as { checkpointDigest?: string }).checkpointDigest).toBeUndefined();
+    const uncpVerifyStrict = await runCli(["verify", uncpBundlePath, "--json"], offlineIo);
+    expect(uncpVerifyStrict.exitCode).toBe(1);
+    expect(
+      (uncpVerifyStrict.json as { error: { code: string } }).error.code,
+    ).toBe("BindingMismatch");
+    const uncpVerifyOverride = await runCli(
+      ["verify", uncpBundlePath, "--allow-missing-checkpoint", "--json"],
+      offlineIo,
+    );
+    expect(uncpVerifyOverride.exitCode).toBe(0);
+
+    // Now build an externally signed checkpointed bundle for this checkpointPolicy repo
+    const uncpDecoded = (
+      (await decodeBundle(await readFile(uncpBundlePath, "utf8"))) as {
+        ok: true;
+        value: import("@bedstone/core").DecodedBundle;
+      }
+    ).value;
+    const repoState = (
+      (await verifyRepository(
+        {
+          artifacts: uncpDecoded.records.map((r) => ({
+            rawJson: r.rawJson,
+            expectedDigest: r.digest,
+          })),
+        },
+        { verifyBlobs: true, ports: { blobs: uncpDecoded.blobStore } },
+      )) as { ok: true; value: import("@bedstone/core").VerifiedRepoState }
+    ).value;
+    const witnessKeyRes = await loadLocalEd25519Key(
+      "cp-witness",
+      join(repoDir, ".bedstone", "keys"),
+      root,
+    );
+    expect(witnessKeyRes.ok).toBe(true);
+    if (!witnessKeyRes.ok) return;
+    const cpUnsigned = (
+      (await buildUnsignedCheckpoint(repoState, {
+        checkpointVersion: 1,
+        signedAt: nextNow(),
+      })) as { ok: true; value: CheckpointUnsigned }
+    ).value;
+    const signedCp = (
+      (await signCheckpoint(cpUnsigned, "cp-witness", witnessKeyRes.value.privateKey)) as {
+        ok: true;
+        value: SignedCheckpoint;
+      }
+    ).value;
+    const sourceBundle = (
+      (await encodeBundle({
+        artifacts: uncpDecoded.artifacts,
+        blobs: uncpDecoded.blobStore,
+        checkpoint: signedCp,
+      })) as { ok: true; value: string }
+    ).value;
+    const sourceBundlePath = join(root, "checkpointed-source.ndjson");
+    await writeFile(sourceBundlePath, sourceBundle, "utf8");
+
+    // Establish pin from original source bundle
+    const pinPath = join(root, "source.pin.json");
+    const srcVer = await runCli(
+      [
+        "verify",
+        sourceBundlePath,
+        "--expected-id",
+        repoState.bedstoneId,
+        "--require-checkpoint",
+        "--pin-file",
+        pinPath,
+        "--json",
+      ],
+      offlineIo,
+    );
+    expect(srcVer.exitCode).toBe(0);
+    const expectedCpDigest = (srcVer.json as { checkpoint: { digest: string } }).checkpoint.digest;
+
+    const remoteUrl = "https://bedstone.example/repos/cp-export";
+    const remoteIo: Partial<CliIo> = {
+      ...offlineIo,
+      fetch: async (url, init) => {
+        if (String(url) === `${remoteUrl}/bundle` && init?.method === "GET") {
+          return new Response(sourceBundle, {
+            status: 200,
+            headers: { "content-type": "application/x-ndjson" },
+          });
+        }
+        throw new Error(`Unexpected fetch: ${String(url)}`);
+      },
+    };
+
+    // 3. Test --bundle and --remote export to --out, raw stdout, and --json stdout
+    for (const [label, srcFlags, ioForSrc] of [
+      ["bundle", ["--bundle", sourceBundlePath], offlineIo],
+      ["remote", ["--remote", remoteUrl], remoteIo],
+    ] as const) {
+      // 3a. --out file export
+      const outFile = join(root, `reexported-${label}.ndjson`);
+      const outRes = await runCli(
+        ["export", ...srcFlags, "--expected-id", repoState.bedstoneId, "--out", outFile, "--json"],
+        ioForSrc,
+      );
+      expect(outRes.exitCode, `${label} --out`).toBe(0);
+      expect((outRes.json as { checkpointDigest?: string }).checkpointDigest).toBe(expectedCpDigest);
+      expect((outRes.json as { checkpointVersion?: number }).checkpointVersion).toBe(1);
+      expect(await readFile(outFile, "utf8")).toBe(sourceBundle);
+
+      const verOut = await runCli(
+        [
+          "verify",
+          outFile,
+          "--expected-id",
+          repoState.bedstoneId,
+          "--require-checkpoint",
+          "--pin-file",
+          pinPath,
+          "--json",
+        ],
+        offlineIo,
+      );
+      expect(verOut.exitCode, `${label} verify --out`).toBe(0);
+      expect((verOut.json as { checkpoint: { digest: string } }).checkpoint.digest).toBe(
+        expectedCpDigest,
+      );
+
+      // 3b. Raw stdout export (non-JSON mode)
+      const rawStdoutRes = await runCli(
+        ["export", ...srcFlags, "--expected-id", repoState.bedstoneId],
+        ioForSrc,
+      );
+      expect(rawStdoutRes.exitCode, `${label} raw stdout`).toBe(0);
+      expect(rawStdoutRes.stdout).toBe(sourceBundle);
+      const verStdin = await runCli(
+        [
+          "verify",
+          "-",
+          "--expected-id",
+          repoState.bedstoneId,
+          "--require-checkpoint",
+          "--pin-file",
+          pinPath,
+          "--json",
+        ],
+        {
+          ...offlineIo,
+          readStdin: async () => new TextEncoder().encode(rawStdoutRes.stdout),
+        },
+      );
+      expect(verStdin.exitCode, `${label} verify raw stdout`).toBe(0);
+      expect((verStdin.json as { checkpoint: { digest: string } }).checkpoint.digest).toBe(
+        expectedCpDigest,
+      );
+
+      // 3c. --json stdout export
+      const jsonStdoutRes = await runCli(
+        ["export", ...srcFlags, "--expected-id", repoState.bedstoneId, "--json"],
+        ioForSrc,
+      );
+      expect(jsonStdoutRes.exitCode, `${label} --json stdout`).toBe(0);
+      const jsonPayload = jsonStdoutRes.json as {
+        checkpointDigest?: string;
+        checkpointVersion?: number;
+        bundle: string;
+      };
+      expect(jsonPayload.checkpointDigest).toBe(expectedCpDigest);
+      expect(jsonPayload.checkpointVersion).toBe(1);
+      expect(jsonPayload.bundle).toBe(sourceBundle);
+    }
+
+    // 4. Tampered checkpoint signature fails closed during export (both --bundle and --remote)
+    const tamperedCp: SignedCheckpoint = {
+      ...signedCp,
+      signatures: [
+        {
+          ...signedCp.signatures[0]!,
+          signature: "A".repeat(86),
+        },
+      ],
+    };
+    const tamperedBundle = (
+      (await encodeBundle({
+        artifacts: uncpDecoded.artifacts,
+        blobs: uncpDecoded.blobStore,
+        checkpoint: tamperedCp,
+      })) as { ok: true; value: string }
+    ).value;
+    const tamperedPath = join(root, "tampered-cp.ndjson");
+    await writeFile(tamperedPath, tamperedBundle, "utf8");
+
+    const badBundleExport = await runCli(
+      ["export", "--bundle", tamperedPath, "--out", join(root, "should-not-exist.ndjson"), "--json"],
+      offlineIo,
+    );
+    expect(badBundleExport.exitCode).toBe(1);
+    expect(
+      (badBundleExport.json as { error: { code: string; message: string } }).error.code,
+    ).toBe("BindingMismatch");
+    expect(
+      (badBundleExport.json as { error: { message: string } }).error.message,
+    ).toContain("signature verification failed");
+
+    const badRemoteExport = await runCli(
+      ["export", "--remote", remoteUrl, "--json"],
+      {
+        ...offlineIo,
+        fetch: async () => new Response(tamperedBundle, { status: 200 }),
+      },
+    );
+    expect(badRemoteExport.exitCode).toBe(1);
+    expect(
+      (badRemoteExport.json as { error: { code: string; message: string } }).error.code,
+    ).toBe("BindingMismatch");
+    expect(
+      (badRemoteExport.json as { error: { message: string } }).error.message,
+    ).toContain("signature verification failed");
+  });
 });
