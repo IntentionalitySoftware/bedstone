@@ -14,6 +14,7 @@ import {
   type RepositoryArtifactRecord,
   type Result,
   type SignedArtifact,
+  type SignedCheckpoint,
   type VerifyOptions,
   type VerifiedRepoState,
 } from "@bedstone/core";
@@ -219,6 +220,8 @@ export interface LoadedVerifiedRepo {
   readonly blobStore: BlobStorePort;
   readonly blobCount: number;
   readonly storePaths: LocalStorePaths | null;
+  readonly checkpoint?: SignedCheckpoint;
+  readonly checkpointDigest?: string;
 }
 
 export function countReferencedBlobs(artifacts: readonly SignedArtifact[]): number {
@@ -344,6 +347,12 @@ export async function loadAndVerifyBundle(
     blobStore: decoded.blobStore,
     blobCount: decoded.blobs.size,
     storePaths: null,
+    ...(decoded.checkpoint !== undefined
+      ? {
+          checkpoint: decoded.checkpoint,
+          checkpointDigest: decoded.checkpointDigest,
+        }
+      : {}),
   });
 }
 

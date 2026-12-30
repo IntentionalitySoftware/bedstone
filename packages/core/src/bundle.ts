@@ -14,16 +14,19 @@ import {
   type CryptoPort,
 } from "./ports.js";
 import { err, ok, type BedstoneError, type Result } from "./result.js";
+import { computeCheckpointDigest } from "./checkpoint.js";
 import {
   FORMAT_VERSION,
   formatBedstoneId,
   parseBedstoneId,
   type SignedArtifact,
+  type SignedCheckpoint,
 } from "./types.js";
 import {
   isValidSha256Hex,
   parseStrictCanonicalJson,
   validateSignedArtifact,
+  validateSignedCheckpoint,
 } from "./validators.js";
 
 export interface BundleHeaderRecord {
@@ -45,6 +48,12 @@ export interface BundleBlobRecord {
   readonly bytes_b64u: string;
 }
 
+export interface BundleCheckpointRecord {
+  readonly type: "checkpoint";
+  readonly digest: string;
+  readonly checkpoint: SignedCheckpoint;
+}
+
 export interface BundleEncodeInput {
   readonly artifacts: readonly SignedArtifact[];
   /** Optional blobs by sha256 map/record or BlobStorePort. Referenced tree blobs are automatically resolved when BlobStorePort is supplied. */
@@ -52,6 +61,8 @@ export interface BundleEncodeInput {
     | ReadonlyMap<string, Uint8Array>
     | Readonly<Record<string, Uint8Array>>
     | BlobStorePort;
+  /** Optional trailing signed checkpoint record appended after blobs. */
+  readonly checkpoint?: SignedCheckpoint;
   readonly crypto?: CryptoPort;
 }
 
@@ -227,29 +238,62 @@ export async function* encodeBundleStream(
       }
       yield lineRes;
     }
-    return;
-  }
-
-  const blobMap = new Map<string, Uint8Array>();
-  if (input.blobs instanceof Map) {
-    for (const [k, v] of input.blobs.entries()) {
-      blobMap.set(k, v);
+  } else {
+    const blobMap = new Map<string, Uint8Array>();
+    if (input.blobs instanceof Map) {
+      for (const [k, v] of input.blobs.entries()) {
+        blobMap.set(k, v);
+      }
+    } else if (input.blobs !== undefined) {
+      for (const [k, v] of Object.entries(input.blobs)) {
+        blobMap.set(k, v);
+      }
     }
-  } else if (input.blobs !== undefined) {
-    for (const [k, v] of Object.entries(input.blobs)) {
-      blobMap.set(k, v);
-    }
-  }
 
-  const sortedBlobHashes = Array.from(blobMap.keys()).sort(compareUtf16CodeUnits);
-  for (const hash of sortedBlobHashes) {
-    const bytes = blobMap.get(hash)!;
-    const lineRes = await encodeBlobLine(hash, bytes);
-    if (!lineRes.ok) {
+    const sortedBlobHashes = Array.from(blobMap.keys()).sort(compareUtf16CodeUnits);
+    for (const hash of sortedBlobHashes) {
+      const bytes = blobMap.get(hash)!;
+      const lineRes = await encodeBlobLine(hash, bytes);
+      if (!lineRes.ok) {
+        yield lineRes;
+        return;
+      }
       yield lineRes;
+    }
+  }
+
+  if (input.checkpoint !== undefined) {
+    const cpVal = validateSignedCheckpoint(input.checkpoint, "$.checkpoint");
+    if (!cpVal.ok) {
+      yield cpVal;
       return;
     }
-    yield lineRes;
+    if (cpVal.value.bedstone_id !== bedstoneId) {
+      yield err({
+        code: "BindingMismatch",
+        message: `Checkpoint bedstone_id "${cpVal.value.bedstone_id}" does not match bundle bedstone_id "${bedstoneId}"`,
+        field: "checkpoint.bedstone_id",
+        expected: bedstoneId,
+        actual: cpVal.value.bedstone_id,
+      });
+      return;
+    }
+    const cpDigestRes = await computeCheckpointDigest(cpVal.value, cryptoPort);
+    if (!cpDigestRes.ok) {
+      yield cpDigestRes;
+      return;
+    }
+    const cpRecord: BundleCheckpointRecord = {
+      type: "checkpoint",
+      digest: cpDigestRes.value,
+      checkpoint: cpVal.value,
+    };
+    const cpLineRes = canonicalizeJcs(cpRecord);
+    if (!cpLineRes.ok) {
+      yield cpLineRes;
+      return;
+    }
+    yield ok(cpLineRes.value + "\n");
   }
 }
 
@@ -292,6 +336,8 @@ export interface DecodedBundle {
   readonly records: readonly DecodedArtifactRecord[];
   readonly blobs: ReadonlyMap<string, Uint8Array>;
   readonly blobStore: BlobStorePort;
+  readonly checkpoint?: SignedCheckpoint;
+  readonly checkpointDigest?: string;
 }
 
 async function* iterateLines(
@@ -375,6 +421,8 @@ export async function decodeBundle(
   const records: DecodedArtifactRecord[] = [];
   const seenArtifactDigests = new Set<string>();
   const blobMap = new Map<string, Uint8Array>();
+  let checkpoint: SignedCheckpoint | undefined;
+  let checkpointDigest: string | undefined;
 
   let lineNo = 0;
   for await (const lineRes of iterateLines(source)) {
@@ -424,6 +472,16 @@ export async function decodeBundle(
         bedstone_id: rec["bedstone_id"],
       };
       continue;
+    }
+
+    if (checkpoint !== undefined) {
+      return err({
+        code: "InvalidManifest",
+        message:
+          rec["type"] === "checkpoint"
+            ? `Duplicate checkpoint record at bundle line ${lineNo}`
+            : `Unexpected "${String(rec["type"])}" record after trailing checkpoint at bundle line ${lineNo}`,
+      });
     }
 
     if (rec["type"] === "artifact") {
@@ -546,6 +604,60 @@ export async function decodeBundle(
       continue;
     }
 
+    if (rec["type"] === "checkpoint") {
+      if (artifacts.length === 0) {
+        return err({
+          code: "InvalidManifest",
+          message: `Checkpoint record at line ${lineNo} cannot appear before artifacts`,
+        });
+      }
+      if (Object.keys(rec).length !== 3) {
+        return err({
+          code: "InvalidManifest",
+          message: `Unexpected keys on checkpoint record at line ${lineNo}`,
+        });
+      }
+      if (!isValidSha256Hex(rec["digest"])) {
+        return err({
+          code: "InvalidManifest",
+          message: `Invalid checkpoint digest at line ${lineNo}`,
+        });
+      }
+      const cpVal = validateSignedCheckpoint(rec["checkpoint"], "$");
+      if (!cpVal.ok) {
+        return cpVal;
+      }
+      const computedCpDigestRes = await computeCheckpointDigest(
+        cpVal.value,
+        cryptoPort,
+      );
+      if (!computedCpDigestRes.ok) {
+        return computedCpDigestRes;
+      }
+      if (computedCpDigestRes.value !== rec["digest"]) {
+        return err({
+          code: "DigestMismatch",
+          message: `Checkpoint digest mismatch at line ${lineNo}`,
+          expected: rec["digest"],
+          actual: computedCpDigestRes.value,
+          target: `checkpoint:${lineNo}`,
+        });
+      }
+      if (cpVal.value.bedstone_id !== header!.bedstone_id) {
+        return err({
+          code: "BindingMismatch",
+          message: `Checkpoint bedstone_id "${cpVal.value.bedstone_id}" does not match bundle header "${header!.bedstone_id}"`,
+          artifactDigest: computedCpDigestRes.value,
+          field: "checkpoint.bedstone_id",
+          expected: header!.bedstone_id,
+          actual: cpVal.value.bedstone_id,
+        });
+      }
+      checkpoint = cpVal.value;
+      checkpointDigest = computedCpDigestRes.value;
+      continue;
+    }
+
     return err({
       code: "InvalidManifest",
       message: `Unknown bundle record type "${String(rec["type"])}" at line ${lineNo}`,
@@ -565,5 +677,6 @@ export async function decodeBundle(
     records,
     blobs: blobMap,
     blobStore: targetBlobStore,
+    ...(checkpoint !== undefined ? { checkpoint, checkpointDigest } : {}),
   });
 }

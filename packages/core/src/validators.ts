@@ -16,6 +16,9 @@ import {
   type ApprovalGate,
   type ArtifactKind,
   type ArtifactSignature,
+  type CheckpointPolicy,
+  type CheckpointTimestampProof,
+  type CheckpointUnsigned,
   type DelegatableArtifactKind,
   type DelegationAuthority,
   type DelegationCertificate,
@@ -28,11 +31,13 @@ import {
   type FileTree,
   type KeyAlgorithm,
   type PathRule,
+  type PinnedCheckpoint,
   type Policy,
   type PolicySource,
   type QuorumRule,
   type Role,
   type SignedArtifact,
+  type SignedCheckpoint,
   type SignerEntry,
   type SignerPublicKey,
   type TicketFieldValue,
@@ -82,6 +87,8 @@ export const MAX_APPROVAL_SCOPES_COUNT = 256;
 export const MAX_APPROVAL_GATES_COUNT = 128;
 /** Maximum number of explicit approval_digests on a promote manifest. */
 export const MAX_APPROVAL_DIGESTS_COUNT = 256;
+/** Maximum number of checkpoint signer IDs configured in checkpointPolicy. */
+export const MAX_CHECKPOINT_SIGNERS_COUNT = 256;
 
 const INTRINSIC_PROTECTED_REFS = new Set(["main", "policy"]);
 
@@ -1329,7 +1336,77 @@ const POLICY_KEYS = new Set([
   "approvalGates",
   "approvalGateExecutorRoles",
   "policySource",
+  "checkpointPolicy",
 ]);
+
+const CHECKPOINT_POLICY_KEYS = new Set(["signerIds", "k"]);
+
+export function validateCheckpointPolicy(
+  val: unknown,
+  path = "$.policy.checkpointPolicy",
+): Result<CheckpointPolicy, BedstoneError> {
+  if (!isPlainObject(val)) {
+    return invalid("checkpointPolicy must be a plain object", path);
+  }
+  const kc = checkAllowedKeys(val, CHECKPOINT_POLICY_KEYS, path);
+  if (!kc.ok) return kc;
+
+  const rawSignerIds = val["signerIds"];
+  if (!Array.isArray(rawSignerIds) || rawSignerIds.length === 0) {
+    return invalid(
+      "checkpointPolicy.signerIds must be a non-empty array of signer IDs",
+      `${path}.signerIds`,
+    );
+  }
+  if (rawSignerIds.length > MAX_CHECKPOINT_SIGNERS_COUNT) {
+    return invalid(
+      `checkpointPolicy.signerIds must contain at most ${MAX_CHECKPOINT_SIGNERS_COUNT} entries`,
+      `${path}.signerIds`,
+    );
+  }
+  const seen = new Set<string>();
+  const signerIds: string[] = [];
+  for (let i = 0; i < rawSignerIds.length; i++) {
+    const idRes = requireNonEmptyString(
+      rawSignerIds[i],
+      `${path}.signerIds[${i}]`,
+      MAX_IDENTIFIER_LENGTH,
+    );
+    if (!idRes.ok) return idRes;
+    if (RESERVED_PROTO_KEYS.has(idRes.value)) {
+      return invalid(
+        `Invalid signer ID "${idRes.value}"`,
+        `${path}.signerIds[${i}]`,
+      );
+    }
+    if (seen.has(idRes.value)) {
+      return invalid(
+        `Duplicate signer ID "${idRes.value}" in checkpointPolicy.signerIds`,
+        `${path}.signerIds[${i}]`,
+      );
+    }
+    seen.add(idRes.value);
+    signerIds.push(idRes.value);
+  }
+
+  let k: number | undefined;
+  if (val["k"] !== undefined) {
+    const kRes = requirePosInt(val["k"], `${path}.k`);
+    if (!kRes.ok) return kRes;
+    if (kRes.value > signerIds.length) {
+      return invalid(
+        `checkpointPolicy.k (${kRes.value}) cannot exceed checkpointPolicy.signerIds.length (${signerIds.length})`,
+        `${path}.k`,
+      );
+    }
+    k = kRes.value;
+  }
+
+  return ok({
+    signerIds,
+    ...(k !== undefined ? { k } : {}),
+  });
+}
 
 export function validatePolicy(
   val: unknown,
@@ -1517,6 +1594,16 @@ export function validatePolicy(
     policySource = psRes.value;
   }
 
+  let checkpointPolicy: CheckpointPolicy | undefined;
+  if (val["checkpointPolicy"] !== undefined) {
+    const cpRes = validateCheckpointPolicy(
+      val["checkpointPolicy"],
+      `${path}.checkpointPolicy`,
+    );
+    if (!cpRes.ok) return cpRes;
+    checkpointPolicy = cpRes.value;
+  }
+
   const candidatePolicy: Policy = {
     signers,
     promotionQuorum: promoQuorumRes.value,
@@ -1532,6 +1619,7 @@ export function validatePolicy(
       ? { approvalGateExecutorRoles }
       : {}),
     ...(policySource !== undefined ? { policySource } : {}),
+    ...(checkpointPolicy !== undefined ? { checkpointPolicy } : {}),
   };
 
   if (approvalGates !== undefined && approvalGates.length > 0) {
@@ -1576,6 +1664,32 @@ export function validatePolicy(
           `${path}.approvalGates[${i}]`,
         );
       }
+    }
+  }
+
+  if (checkpointPolicy !== undefined) {
+    const requiredK = checkpointPolicy.k ?? 1;
+    const activeCpFps = new Set<string>();
+    for (let i = 0; i < checkpointPolicy.signerIds.length; i++) {
+      const sid = checkpointPolicy.signerIds[i]!;
+      if (!Object.hasOwn(signers, sid)) {
+        return invalid(
+          `checkpointPolicy.signerIds[${i}] references unknown signer "${sid}"`,
+          `${path}.checkpointPolicy.signerIds[${i}]`,
+        );
+      }
+      const signer = signers[sid]!;
+      if (signer.revoked === true) continue;
+      const fpRes = canonicalPublicKeyFingerprint(signer.algorithm, signer.public_key);
+      if (fpRes.ok) {
+        activeCpFps.add(fpRes.value);
+      }
+    }
+    if (activeCpFps.size < requiredK) {
+      return invalid(
+        `checkpointPolicy requires k=${requiredK} distinct unrevoked signer(s), but policy only provides ${activeCpFps.size}`,
+        `${path}.checkpointPolicy`,
+      );
     }
   }
 
@@ -2054,6 +2168,7 @@ const TICKET_DELTA_KEYS = new Set([
   "parents",
   "signed_at",
   "ticket_id",
+  "prev_ticket_delta",
   "title",
   "status",
   "fields",
@@ -2449,6 +2564,13 @@ function validateManifestBody(
         return invalid(`Invalid ticket_id "${ticketIdRes.value}"`, "$.ticket_id");
       }
 
+      let prevTicketDelta: string | undefined;
+      if (val["prev_ticket_delta"] !== undefined) {
+        const ptdRes = requireSha256Hex(val["prev_ticket_delta"], "$.prev_ticket_delta");
+        if (!ptdRes.ok) return ptdRes;
+        prevTicketDelta = ptdRes.value;
+      }
+
       let title: string | undefined;
       if (val["title"] !== undefined) {
         const tRes = requireNonEmptyString(val["title"], "$.title", MAX_SHORT_TEXT_LENGTH);
@@ -2502,6 +2624,7 @@ function validateManifestBody(
           parents: parentsRes.value,
           signed_at: signedAtRes.value,
           ticket_id: ticketIdRes.value,
+          ...(prevTicketDelta !== undefined ? { prev_ticket_delta: prevTicketDelta } : {}),
           ...(title !== undefined ? { title } : {}),
           ...(status !== undefined ? { status } : {}),
           ...(fields !== undefined ? { fields } : {}),
@@ -2692,6 +2815,244 @@ export function validateSignedArtifact(
  * RFC 8785 Canonical JSON (no tampered key order or extra whitespace).
  * Returns DigestMismatch if the raw string is not byte-identical to canonical JCS.
  */
+const CHECKPOINT_TIMESTAMP_PROOF_KEYS = new Set(["authority", "token"]);
+const CHECKPOINT_UNSIGNED_KEYS = new Set([
+  "format",
+  "type",
+  "bedstone_id",
+  "checkpoint_version",
+  "prev_checkpoint_digest",
+  "signed_at",
+  "policy_ref",
+  "active_policy_digest",
+  "refs",
+  "permanent_non_branch_digest",
+  "permanent_non_branch_count",
+  "open_stages_digest",
+  "timestamp_proof",
+]);
+const CHECKPOINT_SIGNED_KEYS = new Set([
+  ...CHECKPOINT_UNSIGNED_KEYS,
+  "signatures",
+]);
+const PINNED_CHECKPOINT_KEYS = new Set([
+  "bedstoneId",
+  "checkpointVersion",
+  "checkpointDigest",
+]);
+
+function validateCheckpointFields(
+  val: Record<string, unknown>,
+  path: string,
+): Result<CheckpointUnsigned, BedstoneError> {
+  if (val["format"] !== FORMAT_VERSION) {
+    return invalid(`Checkpoint format must be ${FORMAT_VERSION}`, `${path}.format`);
+  }
+  if (val["type"] !== "checkpoint") {
+    return invalid('Checkpoint type must be "checkpoint"', `${path}.type`);
+  }
+  const bedstoneIdRes = requireBedstoneId(val["bedstone_id"], `${path}.bedstone_id`);
+  if (!bedstoneIdRes.ok) return bedstoneIdRes;
+
+  const versionRes = requirePosInt(
+    val["checkpoint_version"],
+    `${path}.checkpoint_version`,
+  );
+  if (!versionRes.ok) return versionRes;
+
+  let prevCheckpointDigest: string | undefined;
+  if (versionRes.value === 1) {
+    if (val["prev_checkpoint_digest"] !== undefined) {
+      return invalid(
+        "prev_checkpoint_digest must be omitted when checkpoint_version === 1",
+        `${path}.prev_checkpoint_digest`,
+      );
+    }
+  } else {
+    const prevRes = requireSha256Hex(
+      val["prev_checkpoint_digest"],
+      `${path}.prev_checkpoint_digest`,
+    );
+    if (!prevRes.ok) return prevRes;
+    prevCheckpointDigest = prevRes.value;
+  }
+
+  const signedAtRes = requireNonNegInt(val["signed_at"], `${path}.signed_at`);
+  if (!signedAtRes.ok) return signedAtRes;
+
+  const policyRefRes = requireSha256Hex(val["policy_ref"], `${path}.policy_ref`);
+  if (!policyRefRes.ok) return policyRefRes;
+
+  const activePolicyDigestRes = requireSha256Hex(
+    val["active_policy_digest"],
+    `${path}.active_policy_digest`,
+  );
+  if (!activePolicyDigestRes.ok) return activePolicyDigestRes;
+
+  const rawRefs = val["refs"];
+  if (!isPlainObject(rawRefs)) {
+    return invalid("Checkpoint refs must be a plain object", `${path}.refs`);
+  }
+  const refs: Record<string, string> = {};
+  for (const [refName, refDigest] of Object.entries(rawRefs)) {
+    if (RESERVED_PROTO_KEYS.has(refName)) {
+      return invalid(`Invalid ref name "${refName}"`, `${path}.refs`);
+    }
+    const rRes = requireRefName(refName, `${path}.refs["${refName}"]`);
+    if (!rRes.ok) return rRes;
+    const dRes = requireSha256Hex(refDigest, `${path}.refs["${refName}"]`);
+    if (!dRes.ok) return dRes;
+    setOwn(refs, rRes.value, dRes.value);
+  }
+
+  const permDigestRes = requireSha256Hex(
+    val["permanent_non_branch_digest"],
+    `${path}.permanent_non_branch_digest`,
+  );
+  if (!permDigestRes.ok) return permDigestRes;
+
+  const permCountRes = requireNonNegInt(
+    val["permanent_non_branch_count"],
+    `${path}.permanent_non_branch_count`,
+  );
+  if (!permCountRes.ok) return permCountRes;
+
+  let openStagesDigest: string | undefined;
+  if (val["open_stages_digest"] !== undefined) {
+    const osdRes = requireSha256Hex(
+      val["open_stages_digest"],
+      `${path}.open_stages_digest`,
+    );
+    if (!osdRes.ok) return osdRes;
+    openStagesDigest = osdRes.value;
+  }
+
+  let timestampProof: CheckpointTimestampProof | undefined;
+  if (val["timestamp_proof"] !== undefined) {
+    const rawTp = val["timestamp_proof"];
+    if (!isPlainObject(rawTp)) {
+      return invalid(
+        "timestamp_proof must be a plain object",
+        `${path}.timestamp_proof`,
+      );
+    }
+    const tpKc = checkAllowedKeys(
+      rawTp,
+      CHECKPOINT_TIMESTAMP_PROOF_KEYS,
+      `${path}.timestamp_proof`,
+    );
+    if (!tpKc.ok) return tpKc;
+    const authRes = requireNonEmptyString(
+      rawTp["authority"],
+      `${path}.timestamp_proof.authority`,
+      MAX_IDENTIFIER_LENGTH,
+    );
+    if (!authRes.ok) return authRes;
+    const tokRes = requireNonEmptyString(
+      rawTp["token"],
+      `${path}.timestamp_proof.token`,
+      MAX_SHORT_TEXT_LENGTH,
+    );
+    if (!tokRes.ok) return tokRes;
+    timestampProof = {
+      authority: authRes.value,
+      token: tokRes.value,
+    };
+  }
+
+  return ok({
+    format: FORMAT_VERSION,
+    type: "checkpoint",
+    bedstone_id: bedstoneIdRes.value,
+    checkpoint_version: versionRes.value,
+    ...(prevCheckpointDigest !== undefined
+      ? { prev_checkpoint_digest: prevCheckpointDigest }
+      : {}),
+    signed_at: signedAtRes.value,
+    policy_ref: policyRefRes.value,
+    active_policy_digest: activePolicyDigestRes.value,
+    refs,
+    permanent_non_branch_digest: permDigestRes.value,
+    permanent_non_branch_count: permCountRes.value,
+    ...(openStagesDigest !== undefined
+      ? { open_stages_digest: openStagesDigest }
+      : {}),
+    ...(timestampProof !== undefined ? { timestamp_proof: timestampProof } : {}),
+  });
+}
+
+export function validateCheckpointUnsigned(
+  val: unknown,
+  path = "$",
+): Result<CheckpointUnsigned, BedstoneError> {
+  if (!isPlainObject(val)) {
+    return invalid("Checkpoint must be a plain object", path);
+  }
+  const kc = checkAllowedKeys(val, CHECKPOINT_UNSIGNED_KEYS, path);
+  if (!kc.ok) return kc;
+  return validateCheckpointFields(val, path);
+}
+
+export function validateSignedCheckpoint(
+  val: unknown,
+  path = "$",
+): Result<SignedCheckpoint, BedstoneError> {
+  if (!isPlainObject(val)) {
+    return invalid("Signed checkpoint must be a plain object", path);
+  }
+  const kc = checkAllowedKeys(val, CHECKPOINT_SIGNED_KEYS, path);
+  if (!kc.ok) return kc;
+  const fieldsRes = validateCheckpointFields(val, path);
+  if (!fieldsRes.ok) return fieldsRes;
+
+  const rawSigs = val["signatures"];
+  if (!Array.isArray(rawSigs) || rawSigs.length === 0) {
+    return invalid(
+      "Signed checkpoint must contain at least one direct signature",
+      `${path}.signatures`,
+    );
+  }
+  const signatures: DirectArtifactSignature[] = [];
+  for (let i = 0; i < rawSigs.length; i++) {
+    const sRes = validateDirectSignature(rawSigs[i], `${path}.signatures[${i}]`);
+    if (!sRes.ok) return sRes;
+    signatures.push(sRes.value);
+  }
+
+  return ok({
+    ...fieldsRes.value,
+    signatures,
+  });
+}
+
+export function validatePinnedCheckpoint(
+  val: unknown,
+  path = "$",
+): Result<PinnedCheckpoint, BedstoneError> {
+  if (!isPlainObject(val)) {
+    return invalid("Pinned checkpoint must be a plain object", path);
+  }
+  const kc = checkAllowedKeys(val, PINNED_CHECKPOINT_KEYS, path);
+  if (!kc.ok) return kc;
+  const idRes = requireBedstoneId(val["bedstoneId"], `${path}.bedstoneId`);
+  if (!idRes.ok) return idRes;
+  const verRes = requirePosInt(
+    val["checkpointVersion"],
+    `${path}.checkpointVersion`,
+  );
+  if (!verRes.ok) return verRes;
+  const digRes = requireSha256Hex(
+    val["checkpointDigest"],
+    `${path}.checkpointDigest`,
+  );
+  if (!digRes.ok) return digRes;
+  return ok({
+    bedstoneId: idRes.value,
+    checkpointVersion: verRes.value,
+    checkpointDigest: digRes.value,
+  });
+}
+
 export function parseStrictCanonicalJson(
   rawJson: string,
 ): Result<unknown, BedstoneError> {

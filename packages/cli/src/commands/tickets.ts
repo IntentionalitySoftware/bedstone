@@ -282,6 +282,14 @@ export async function runTicketsCommand(
     policyRef = resolvedPolicy.digest;
   }
 
+  const existingTicket = Object.hasOwn(state.tickets, ticketId)
+    ? state.tickets[ticketId]
+    : undefined;
+  const prevTicketDelta = existingTicket
+    ? (existingTicket.lastDeltaDigest ??
+      existingTicket.deltas[existingTicket.deltas.length - 1])
+    : undefined;
+
   const unsigned: TicketDeltaManifestUnsigned = {
     format: FORMAT_VERSION,
     kind: "ticket_delta",
@@ -290,6 +298,7 @@ export async function runTicketsCommand(
     parents: [parentDigest],
     signed_at: signedAtRes.value ?? io.now(),
     ticket_id: ticketId,
+    ...(prevTicketDelta !== undefined ? { prev_ticket_delta: prevTicketDelta } : {}),
     ...(title !== undefined ? { title } : {}),
     ...(status !== undefined ? { status } : {}),
     ...(fields !== undefined ? { fields } : {}),

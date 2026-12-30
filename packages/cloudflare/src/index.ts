@@ -58,6 +58,7 @@ export {
   rebuildDerivedProjectionsSync,
   type ApplyVerifiedArtifactInput,
   type FtsRow,
+  type PreservedCheckpointState,
   type SnapshotProjectionResult,
 } from "./projection-sql.js";
 
@@ -87,6 +88,7 @@ export {
   type CapabilityTokenAlgorithm,
   type CapabilityTokenPayload,
   type CapabilityTokenVerifierConfig,
+  type CheckpointSignerConfig,
   type ClaimCheckEvent,
   type DiffEndpointInfo,
   type DiffRequest,
@@ -98,6 +100,7 @@ export {
   type GcStagesResult,
   type GetBlobRequest,
   type GetBlobResponse,
+  type GetCheckpointResponse,
   type GetFileRequest,
   type GetFileResponse,
   type GetHistoryRequest,

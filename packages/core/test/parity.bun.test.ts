@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import {
+  buildUnsignedCheckpoint,
   buildWebAuthnChallenge,
   bytesToBase64Url,
   canonicalPublicKeyFingerprint,
@@ -21,9 +22,11 @@ import {
   sha256Hex,
   signArtifactEd25519,
   signArtifactWithDelegation,
+  signCheckpoint,
   signDelegationCertificate,
   utf8Encode,
   verifyArtifact,
+  verifyCheckpoint,
   verifyEd25519,
   verifyRepository,
   verifyWebAuthnAssertion,
@@ -32,6 +35,7 @@ import {
   type PromoteManifestUnsigned,
   type SignedArtifact,
   type StageManifestUnsigned,
+  type TicketDeltaManifestUnsigned,
 } from "../src/index.js";
 
 const T0 = 1_767_000_000_000;
@@ -724,5 +728,112 @@ describe("@bedstone/core Bun runtime parity & verification suite", () => {
     if (!okPromoSig.ok) throw new Error(okPromoSig.error.message);
     const okPromoRes = await verifyArtifact({ artifact: { ...okPromoU, signatures: [okPromoSig.value] }, state });
     expect(okPromoRes.ok).toBe(true);
+  });
+
+  it("Phase 4: verifies GC-safe TUF checkpoints, bundle trailing checkpoint line, client pins, and prev_ticket_delta chaining identically in Bun", async () => {
+    const founder = await generateEd25519KeyPair();
+    const witness = await generateEd25519KeyPair();
+    const T0 = 1_767_000_000_000;
+
+    const incU: InceptionManifestUnsigned = {
+      format: 1,
+      kind: "inception",
+      signed_at: T0,
+      rp_id: "bedstone.dev",
+      allowed_origins: ["https://bedstone.dev"],
+      policy: {
+        signers: {
+          founder: {
+            id: "founder",
+            algorithm: "ed25519",
+            public_key: founder.publicKeyBase64Url,
+            roles: ["promoter", "contributor"],
+          },
+          witness: {
+            id: "witness",
+            algorithm: "ed25519",
+            public_key: witness.publicKeyBase64Url,
+            roles: ["observer"],
+          },
+        },
+        promotionQuorum: { k: 1 },
+        checkpointPolicy: { signerIds: ["witness"], k: 1 },
+      },
+    };
+    const incSig = await signArtifactEd25519(founder.privateKey, "founder", incU);
+    if (!incSig.ok) throw new Error(incSig.error.message);
+    const incArt: SignedArtifact = { ...incU, signatures: [incSig.value] };
+    const r0 = await verifyRepository({ artifacts: [incArt] });
+    expect(r0.ok).toBe(true);
+    if (!r0.ok) return;
+    let state = r0.value;
+
+    const d1U: TicketDeltaManifestUnsigned = {
+      format: 1,
+      kind: "ticket_delta",
+      bedstone_id: state.bedstoneId,
+      policy_ref: state.activePolicyDigest,
+      parents: [state.inceptionDigest],
+      signed_at: T0 + 100,
+      ticket_id: "BUN-1",
+      title: "Bun ticket",
+      status: "open",
+    };
+    const d1Sig = await signArtifactEd25519(founder.privateKey, "founder", d1U);
+    if (!d1Sig.ok) throw new Error(d1Sig.error.message);
+    const d1Art: SignedArtifact = { ...d1U, signatures: [d1Sig.value] };
+    const r1 = await verifyArtifact({ artifact: d1Art, state });
+    expect(r1.ok).toBe(true);
+    if (!r1.ok) return;
+    state = r1.value.state;
+
+    const d2U: TicketDeltaManifestUnsigned = {
+      format: 1,
+      kind: "ticket_delta",
+      bedstone_id: state.bedstoneId,
+      policy_ref: state.activePolicyDigest,
+      parents: [state.inceptionDigest],
+      signed_at: T0 + 200,
+      ticket_id: "BUN-1",
+      prev_ticket_delta: r1.value.entry.digest,
+      status: "resolved",
+    };
+    const d2Sig = await signArtifactEd25519(founder.privateKey, "founder", d2U);
+    if (!d2Sig.ok) throw new Error(d2Sig.error.message);
+    const d2Art: SignedArtifact = { ...d2U, signatures: [d2Sig.value] };
+    const r2 = await verifyArtifact({ artifact: d2Art, state });
+    expect(r2.ok).toBe(true);
+    if (!r2.ok) return;
+    state = r2.value.state;
+    expect(state.tickets["BUN-1"]?.lastDeltaDigest).toBe(r2.value.entry.digest);
+
+    const cp1U = await buildUnsignedCheckpoint(state, {
+      checkpointVersion: 1,
+      signedAt: T0 + 300,
+    });
+    expect(cp1U.ok).toBe(true);
+    if (!cp1U.ok) return;
+    const cp1 = await signCheckpoint(cp1U.value, "witness", witness.privateKey);
+    expect(cp1.ok).toBe(true);
+    if (!cp1.ok) return;
+
+    const encoded = await encodeBundle({
+      artifacts: [incArt, d1Art, d2Art],
+      checkpoint: cp1.value,
+    });
+    expect(encoded.ok).toBe(true);
+    if (!encoded.ok) return;
+    const decoded = await decodeBundle(encoded.value);
+    expect(decoded.ok).toBe(true);
+    if (!decoded.ok) return;
+    expect(decoded.value.checkpoint).toEqual(cp1.value);
+
+    const verified = await verifyCheckpoint({
+      state,
+      checkpoint: decoded.value.checkpoint!,
+    });
+    expect(verified.ok).toBe(true);
+    if (!verified.ok) return;
+    expect(verified.value.nextPin.checkpointVersion).toBe(1);
   });
 });

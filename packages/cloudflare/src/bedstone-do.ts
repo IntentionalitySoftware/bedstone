@@ -1,8 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
 import {
   ARTIFACT_KINDS,
+  base64UrlToBytes,
   bytesToHex,
   canonicalizeJcs,
+  computeCheckpointDigest,
+  computePermanentNonBranchDigest,
   createFixedClock,
   createSystemClock,
   createWebCryptoPort,
@@ -11,24 +14,31 @@ import {
   encodeBundleStream,
   err,
   evaluateStageGatesWithContext,
+  FORMAT_VERSION,
   formatBedstoneId,
   isValidSha256Hex,
   ok,
   parseStrictCanonicalJson,
+  PERMANENT_NON_BRANCH_KINDS,
   sha256Hex,
+  signCheckpoint,
   validateSignedArtifact,
+  validateSignedCheckpoint,
   verifyArtifactIncremental,
+  verifyCheckpoint,
   verifyRepository,
   type ArtifactKind,
   type ArtifactVerificationContext,
   type BedstoneError,
   type BlobStorePort,
+  type CheckpointUnsigned,
   type ClockPort,
   type FileEntry,
   type FileTree,
   type Policy,
   type Result,
   type SignedArtifact,
+  type SignedCheckpoint,
   type StageGateEvaluation,
   type StageProjection,
   type VerifiedArtifactEntry,
@@ -58,6 +68,7 @@ import {
   readRefsSummarySync,
   readRepoStateResponseSync,
   rebuildDerivedProjectionsSync,
+  type PreservedCheckpointState,
 } from "./projection-sql.js";
 import { initializeSchema, sqlBlobToUint8Array } from "./schema.js";
 import {
@@ -83,6 +94,7 @@ import {
   type BedstoneOutboxEmitter,
   type CapabilityScope,
   type CapabilityTokenVerifierConfig,
+  type CheckpointSignerConfig,
   type ClaimCheckEvent,
   type DiffEndpointInfo,
   type DiffRequest,
@@ -94,6 +106,7 @@ import {
   type GcStagesResult,
   type GetBlobRequest,
   type GetBlobResponse,
+  type GetCheckpointResponse,
   DEFAULT_PENDING_OUTBOX_LIMIT,
   MAX_PENDING_OUTBOX_LIMIT,
   type GetFileRequest,
@@ -377,6 +390,91 @@ function resultToHttpResponse<T>(
 }
 
 const MAX_REBUILD_ATTEMPTS = 4;
+const MAX_CHECKPOINT_TX_ATTEMPTS = 4;
+const PERMANENT_NON_BRANCH_KIND_SET = new Set<string>(PERMANENT_NON_BRANCH_KINDS);
+const ED25519_PKCS8_SEED_PREFIX = new Uint8Array([
+  0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+  0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+]);
+
+function isCryptoKeyObject(val: unknown): val is CryptoKey {
+  return (
+    typeof val === "object" &&
+    val !== null &&
+    "type" in val &&
+    "algorithm" in val &&
+    "usages" in val
+  );
+}
+
+async function importCheckpointEd25519PrivateKey(
+  raw: CryptoKey | string,
+): Promise<Result<CryptoKey, BedstoneError>> {
+  if (isCryptoKeyObject(raw)) {
+    return ok(raw);
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return err({
+      code: "InvalidManifest",
+      message: "Checkpoint Ed25519 private key must be non-empty",
+    });
+  }
+  if (trimmed.startsWith("{")) {
+    try {
+      const jwk = JSON.parse(trimmed) as JsonWebKey;
+      const key = await crypto.subtle.importKey(
+        "jwk",
+        jwk,
+        "Ed25519",
+        false,
+        ["sign"],
+      );
+      return ok(key);
+    } catch {
+      return err({
+        code: "InvalidManifest",
+        message: "Invalid JWK for checkpoint Ed25519 private key",
+      });
+    }
+  }
+  const stripped = trimmed
+    .replace(/-----BEGIN [A-Z0-9 ]+-----/g, "")
+    .replace(/-----END [A-Z0-9 ]+-----/g, "")
+    .replace(/\s+/g, "");
+  const b64u = stripped.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  const bytesRes = base64UrlToBytes(b64u);
+  if (!bytesRes.ok) {
+    return err({
+      code: "InvalidManifest",
+      message: "Invalid base64/base64url encoding for checkpoint Ed25519 private key",
+    });
+  }
+  let pkcs8Bytes = bytesRes.value;
+  if (pkcs8Bytes.byteLength === 32) {
+    const wrapped = new Uint8Array(
+      ED25519_PKCS8_SEED_PREFIX.byteLength + 32,
+    );
+    wrapped.set(ED25519_PKCS8_SEED_PREFIX, 0);
+    wrapped.set(pkcs8Bytes, ED25519_PKCS8_SEED_PREFIX.byteLength);
+    pkcs8Bytes = wrapped;
+  }
+  try {
+    const key = await crypto.subtle.importKey(
+      "pkcs8",
+      pkcs8Bytes,
+      "Ed25519",
+      false,
+      ["sign"],
+    );
+    return ok(key);
+  } catch {
+    return err({
+      code: "InvalidManifest",
+      message: "Failed to import checkpoint Ed25519 private key",
+    });
+  }
+}
 
 function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
@@ -573,6 +671,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
   private clockPort: ClockPort = createSystemClock();
   private customOutboxEmitter: BedstoneOutboxEmitter | null = null;
   private customTokenVerifierConfig: CapabilityTokenVerifierConfig | null = null;
+  private customCheckpointSigner: CheckpointSignerConfig | null = null;
   private readonly inFlightBlobs = new Map<string, number>();
   private readonly activeR2DeletePromises = new Map<string, Promise<void>>();
   private activeGcCount = 0;
@@ -599,6 +698,59 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
   /** Injects a host clock used for live ingestion V4 [notBefore, notAfter] checks, token expiry, and GC. */
   setClock(clock: ClockPort): void {
     this.clockPort = clock;
+  }
+
+  /** Configures a host Ed25519 signer used to emit GC-safe TUF-style checkpoints atomically on permanent writes. */
+  setCheckpointSigner(config: CheckpointSignerConfig | null): void {
+    this.customCheckpointSigner = config;
+  }
+
+  private getCheckpointSignerConfig(): CheckpointSignerConfig | null {
+    if (this.customCheckpointSigner) {
+      return this.customCheckpointSigner;
+    }
+    const privateKey = this.env.BEDSTONE_CHECKPOINT_ED25519_PRIVATE_KEY;
+    const signerId = this.env.BEDSTONE_CHECKPOINT_SIGNER_ID;
+    if (privateKey && signerId) {
+      return { signerId, privateKey };
+    }
+    return null;
+  }
+
+  private readCheckpointMetaSync(): PreservedCheckpointState {
+    const row = this.sql
+      .exec<{
+        checkpoint_version: number;
+        latest_checkpoint_digest: string | null;
+        latest_checkpoint_json: string | null;
+      }>(
+        "SELECT checkpoint_version, latest_checkpoint_digest, latest_checkpoint_json FROM policy_state WHERE id = 1",
+      )
+      .toArray()[0];
+    if (!row) {
+      return {
+        checkpointVersion: 0,
+        latestCheckpointDigest: null,
+        latestCheckpointJson: null,
+      };
+    }
+    return {
+      checkpointVersion: row.checkpoint_version ?? 0,
+      latestCheckpointDigest: row.latest_checkpoint_digest ?? null,
+      latestCheckpointJson: row.latest_checkpoint_json ?? null,
+    };
+  }
+
+  private readPermanentNonBranchEntriesSync(): Array<{
+    readonly kind: ArtifactKind;
+    readonly digest: string;
+  }> {
+    return this.sql
+      .exec<{ kind: string; digest: string }>(
+        "SELECT kind, digest FROM artifacts WHERE kind IN ('ticket_delta', 'note', 'alert', 'approval')",
+      )
+      .toArray()
+      .map((r) => ({ kind: r.kind as ArtifactKind, digest: r.digest }));
   }
 
   private resolveNowMs(overrideNowMs?: number): number {
@@ -1096,6 +1248,21 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           )
           .toArray()
           .map((r) => r.digest),
+      getTicketLastDelta: (ticketId) => {
+        const row = this.sql
+          .exec<{ deltas_json: string }>(
+            "SELECT deltas_json FROM tickets WHERE ticket_id = ? LIMIT 1",
+            ticketId,
+          )
+          .toArray()[0];
+        if (!row) return undefined;
+        try {
+          const deltas = JSON.parse(row.deltas_json) as string[];
+          return deltas.length > 0 ? deltas[deltas.length - 1] : undefined;
+        } catch {
+          return undefined;
+        }
+      },
     };
 
     return ok(ctx);
@@ -1412,8 +1579,206 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         if (!putRes.ok) return putRes;
       }
 
-      const txResult = this.ctx.storage.transactionSync(
-        (): Result<SubmitArtifactResponse, BedstoneError> => {
+      const isPermanentWrite = artifact.kind !== "stage";
+      const cpSignerConfig = isPermanentWrite
+        ? this.getCheckpointSignerConfig()
+        : null;
+      let importedCpPrivateKey: CryptoKey | null = null;
+      if (cpSignerConfig !== null) {
+        const keyRes = await importCheckpointEd25519PrivateKey(
+          cpSignerConfig.privateKey,
+        );
+        if (!keyRes.ok) return keyRes;
+        importedCpPrivateKey = keyRes.value;
+      }
+
+      type PreparedCheckpointCommit = {
+        readonly expectedPrevVersion: number;
+        readonly expectedPrevDigest: string | null;
+        readonly expectedPrevRefsJcs: string;
+        readonly expectedPrevPermCount: number;
+        readonly nextVersion: number;
+        readonly nextDigest: string;
+        readonly nextJson: string;
+      };
+
+      const readCurrentRefsMapSync = (): Record<string, string> => {
+        const refs: Record<string, string> = {};
+        for (const r of this.sql
+          .exec<{ ref: string; head_digest: string }>(
+            "SELECT ref, head_digest FROM refs",
+          )
+          .toArray()) {
+          Object.defineProperty(refs, r.ref, {
+            value: r.head_digest,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        }
+        return refs;
+      };
+
+      let txResult: Result<SubmitArtifactResponse, BedstoneError> | null = null;
+
+      for (
+        let cpAttempt = 0;
+        cpAttempt < MAX_CHECKPOINT_TX_ATTEMPTS;
+        cpAttempt++
+      ) {
+        const ingestNowMs = clock.now();
+        let preparedCheckpoint: PreparedCheckpointCommit | null = null;
+
+        if (isPermanentWrite && cpSignerConfig !== null && importedCpPrivateKey !== null) {
+          let nextActivePolicy: Policy | undefined;
+          let nextActivePolicyDigest: string | undefined;
+
+          if (artifact.kind === "inception") {
+            nextActivePolicy = artifact.policy;
+            nextActivePolicyDigest = artifactDigest;
+          } else if (
+            artifact.kind === "policy" &&
+            (artifact.ref === "main" || artifact.ref === "policy")
+          ) {
+            nextActivePolicy = artifact.policy;
+            nextActivePolicyDigest = artifactDigest;
+          } else {
+            const psRow = this.sql
+              .exec<{ active_policy_json: string; active_policy_digest: string }>(
+                "SELECT active_policy_json, active_policy_digest FROM policy_state WHERE id = 1",
+              )
+              .toArray()[0];
+            if (psRow) {
+              try {
+                nextActivePolicy = JSON.parse(psRow.active_policy_json) as Policy;
+                nextActivePolicyDigest = psRow.active_policy_digest;
+              } catch {
+                nextActivePolicy = undefined;
+              }
+            }
+          }
+
+          const cpPolicy = nextActivePolicy?.checkpointPolicy;
+          const cpSignerEntry =
+            cpPolicy !== undefined &&
+            cpPolicy.signerIds.includes(cpSignerConfig.signerId) &&
+            nextActivePolicy !== undefined &&
+            Object.hasOwn(nextActivePolicy.signers, cpSignerConfig.signerId)
+              ? nextActivePolicy.signers[cpSignerConfig.signerId]
+              : undefined;
+
+          const cpSignerActive =
+            cpSignerEntry !== undefined &&
+            cpSignerEntry.algorithm === "ed25519" &&
+            cpSignerEntry.revoked !== true &&
+            (cpSignerEntry.revokedAt === undefined ||
+              ingestNowMs < cpSignerEntry.revokedAt) &&
+            (cpSignerEntry.notBefore === undefined ||
+              ingestNowMs >= cpSignerEntry.notBefore) &&
+            (cpSignerEntry.notAfter === undefined ||
+              ingestNowMs <= cpSignerEntry.notAfter);
+
+          if (
+            cpSignerActive &&
+            nextActivePolicyDigest !== undefined
+          ) {
+            const prevMeta =
+              artifact.kind === "inception"
+                ? {
+                    checkpointVersion: 0,
+                    latestCheckpointDigest: null,
+                    latestCheckpointJson: null,
+                  }
+                : this.readCheckpointMetaSync();
+            const prevRefs =
+              artifact.kind === "inception" ? {} : readCurrentRefsMapSync();
+            const prevRefsJcsRes = canonicalizeJcs(prevRefs);
+            if (!prevRefsJcsRes.ok) return prevRefsJcsRes;
+
+            const nextRefs: Record<string, string> = { ...prevRefs };
+            if (artifact.kind === "inception") {
+              Object.defineProperty(nextRefs, "main", {
+                value: artifactDigest,
+                writable: true,
+                enumerable: true,
+                configurable: true,
+              });
+            } else if (
+              artifact.kind === "policy" ||
+              artifact.kind === "commit" ||
+              artifact.kind === "promote"
+            ) {
+              Object.defineProperty(nextRefs, artifact.ref, {
+                value: artifactDigest,
+                writable: true,
+                enumerable: true,
+                configurable: true,
+              });
+            }
+
+            const prevPermEntries =
+              artifact.kind === "inception"
+                ? []
+                : this.readPermanentNonBranchEntriesSync();
+            const nextPermEntries = PERMANENT_NON_BRANCH_KIND_SET.has(
+              artifact.kind,
+            )
+              ? [...prevPermEntries, { kind: artifact.kind, digest: artifactDigest }]
+              : prevPermEntries;
+            const permRes = await computePermanentNonBranchDigest(
+              nextPermEntries,
+              this.cryptoPort,
+            );
+            if (!permRes.ok) return permRes;
+
+            const nextVersion =
+              prevMeta.latestCheckpointDigest === null
+                ? 1
+                : prevMeta.checkpointVersion + 1;
+            const unsignedCp: CheckpointUnsigned = {
+              format: FORMAT_VERSION,
+              type: "checkpoint",
+              bedstone_id: verifiedBedstoneId,
+              checkpoint_version: nextVersion,
+              ...(prevMeta.latestCheckpointDigest !== null
+                ? { prev_checkpoint_digest: prevMeta.latestCheckpointDigest }
+                : {}),
+              signed_at: ingestNowMs,
+              policy_ref: nextActivePolicyDigest,
+              active_policy_digest: nextActivePolicyDigest,
+              refs: nextRefs,
+              permanent_non_branch_digest: permRes.value.digest,
+              permanent_non_branch_count: permRes.value.count,
+            };
+            const signedCpRes = await signCheckpoint(
+              unsignedCp,
+              cpSignerConfig.signerId,
+              importedCpPrivateKey,
+              this.cryptoPort,
+            );
+            if (!signedCpRes.ok) return signedCpRes;
+            const cpDigestRes = await computeCheckpointDigest(
+              signedCpRes.value,
+              this.cryptoPort,
+            );
+            if (!cpDigestRes.ok) return cpDigestRes;
+            const cpJsonRes = canonicalizeJcs(signedCpRes.value);
+            if (!cpJsonRes.ok) return cpJsonRes;
+
+            preparedCheckpoint = {
+              expectedPrevVersion: prevMeta.checkpointVersion,
+              expectedPrevDigest: prevMeta.latestCheckpointDigest,
+              expectedPrevRefsJcs: prevRefsJcsRes.value,
+              expectedPrevPermCount: prevPermEntries.length,
+              nextVersion,
+              nextDigest: cpDigestRes.value,
+              nextJson: cpJsonRes.value,
+            };
+          }
+        }
+
+        const txOutcome = this.ctx.storage.transactionSync(
+          (): Result<SubmitArtifactResponse, BedstoneError> | "retry_checkpoint" => {
           if (artifact.kind === "inception") {
             const cnt =
               this.sql
@@ -1604,6 +1969,55 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             }
           }
 
+          if (
+            liveClockEnabled &&
+            artifact.kind === "ticket_delta" &&
+            artifact.prev_ticket_delta !== undefined
+          ) {
+            const ticketRow = this.sql
+              .exec<{ deltas_json: string }>(
+                "SELECT deltas_json FROM tickets WHERE ticket_id = ? LIMIT 1",
+                artifact.ticket_id,
+              )
+              .toArray()[0];
+            if (ticketRow) {
+              try {
+                const deltas = JSON.parse(ticketRow.deltas_json) as string[];
+                const currentHead =
+                  deltas.length > 0 ? deltas[deltas.length - 1] : undefined;
+                if (
+                  currentHead !== undefined &&
+                  currentHead !== artifact.prev_ticket_delta
+                ) {
+                  return err({
+                    code: "HeadMismatch",
+                    message: `Ticket "${artifact.ticket_id}" head moved concurrently to "${currentHead}", cannot chain from "${artifact.prev_ticket_delta}"`,
+                    artifactDigest,
+                    expectedHead: currentHead,
+                    actualParent: artifact.prev_ticket_delta,
+                  });
+                }
+              } catch {
+                // fall through
+              }
+            }
+          }
+
+          if (preparedCheckpoint !== null && artifact.kind !== "inception") {
+            const liveMeta = this.readCheckpointMetaSync();
+            const liveRefsJcs = canonicalizeJcs(readCurrentRefsMapSync());
+            const livePermCount = this.readPermanentNonBranchEntriesSync().length;
+            if (
+              liveMeta.checkpointVersion !== preparedCheckpoint.expectedPrevVersion ||
+              liveMeta.latestCheckpointDigest !== preparedCheckpoint.expectedPrevDigest ||
+              !liveRefsJcs.ok ||
+              liveRefsJcs.value !== preparedCheckpoint.expectedPrevRefsJcs ||
+              livePermCount !== preparedCheckpoint.expectedPrevPermCount
+            ) {
+              return "retry_checkpoint";
+            }
+          }
+
           // M-5: Re-verify every referenced inline blob (<= 64 KiB) is present inside commit transaction.
           if (resultingTree !== undefined) {
             for (const [path, fileEntry] of Object.entries(resultingTree)) {
@@ -1630,7 +2044,6 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             this.sql.exec("DELETE FROM uploaded_blobs WHERE sha256 = ?", sha);
           }
 
-          const ingestNowMs = clock.now();
           this.sql.exec(
             "INSERT INTO artifacts (digest, kind, parent_digests, raw_json, created_at) VALUES (?, ?, ?, ?, ?)",
             artifactDigest,
@@ -1725,6 +2138,22 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             );
           }
 
+          if (preparedCheckpoint !== null) {
+            this.sql.exec(
+              "UPDATE policy_state SET checkpoint_version = ?, latest_checkpoint_digest = ?, latest_checkpoint_json = ? WHERE id = 1",
+              preparedCheckpoint.nextVersion,
+              preparedCheckpoint.nextDigest,
+              preparedCheckpoint.nextJson,
+            );
+          } else if (isPermanentWrite && artifact.kind !== "inception") {
+            const liveMeta = this.readCheckpointMetaSync();
+            if (liveMeta.latestCheckpointDigest !== null) {
+              this.sql.exec(
+                "UPDATE policy_state SET checkpoint_version = checkpoint_version + 1, latest_checkpoint_json = NULL WHERE id = 1",
+              );
+            }
+          }
+
           const event = buildClaimCheckEvent({
             bedstoneId: verifiedBedstoneId,
             seq,
@@ -1756,8 +2185,22 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
               : {}),
             event,
           });
-        },
-      );
+        });
+
+        if (txOutcome === "retry_checkpoint") {
+          continue;
+        }
+        txResult = txOutcome;
+        break;
+      }
+
+      if (txResult === null) {
+        return err({
+          code: "HeadMismatch",
+          message: `Concurrent permanent writes prevented checkpoint commit after ${MAX_CHECKPOINT_TX_ATTEMPTS} attempts`,
+          artifactDigest,
+        });
+      }
 
       if (!txResult.ok) {
         return txResult;
@@ -3002,6 +3445,36 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       }
 
       const verifiedState = verifiedRes.value;
+      const existingCpMeta = this.readCheckpointMetaSync();
+      let checkpointDivergent = false;
+      let rebuiltCheckpointMeta: PreservedCheckpointState = existingCpMeta;
+      if (existingCpMeta.latestCheckpointJson !== null) {
+        const cpCheck = await verifyCheckpoint(
+          {
+            state: verifiedState,
+            checkpoint: undefined,
+            rawJson: existingCpMeta.latestCheckpointJson,
+          },
+          {
+            mode: "offline",
+            ports: { crypto: this.cryptoPort },
+          },
+        );
+        if (
+          !cpCheck.ok ||
+          (existingCpMeta.latestCheckpointDigest !== null &&
+            cpCheck.value.checkpointDigest !== existingCpMeta.latestCheckpointDigest) ||
+          cpCheck.value.checkpoint.checkpoint_version !== existingCpMeta.checkpointVersion
+        ) {
+          checkpointDivergent = true;
+          rebuiltCheckpointMeta = {
+            checkpointVersion: existingCpMeta.checkpointVersion,
+            latestCheckpointDigest: existingCpMeta.latestCheckpointDigest,
+            latestCheckpointJson: null,
+          };
+        }
+      }
+
       const emptyOverlay = new Map<string, Uint8Array>();
       const stageIngestedAt = new Map<string, number>();
       for (const r of rows) {
@@ -3043,16 +3516,20 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             },
           };
         }
-        const divergent = detectProjectionDivergenceSync(
-          this.sql,
-          verifiedState,
-          emptyOverlay,
-        );
+        const divergent = [
+          ...detectProjectionDivergenceSync(
+            this.sql,
+            verifiedState,
+            emptyOverlay,
+          ),
+          ...(checkpointDivergent ? ["checkpoint"] : []),
+        ];
         rebuildDerivedProjectionsSync(
           this.sql,
           verifiedState,
           emptyOverlay,
           stageIngestedAt,
+          rebuiltCheckpointMeta,
         );
         return { status: "ok" as const, divergentFields: divergent };
       });
@@ -3620,11 +4097,66 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     });
   }
 
+  /** Returns the latest host-signed checkpoint for this repository, if one has been emitted. */
+  async getCheckpoint(
+    req: ReadRequest = {},
+  ): Promise<Result<GetCheckpointResponse, BedstoneError>> {
+    const existingBedstoneId = this.getInitializedBedstoneIdSync();
+    const authRes = await this.authorize({
+      token: req.token,
+      requiredScope: "read",
+      expectedBedstoneId: existingBedstoneId ?? undefined,
+    });
+    if (!authRes.ok) return authRes;
+
+    if (!existingBedstoneId) {
+      return err({
+        code: "BindingMismatch",
+        message: "No checkpoint exists for an uninitialized repository",
+        field: "checkpoint",
+      });
+    }
+
+    const meta = this.readCheckpointMetaSync();
+    if (meta.latestCheckpointJson === null || meta.latestCheckpointDigest === null) {
+      return err({
+        code: "BindingMismatch",
+        message: "No signed checkpoint is currently available for this repository",
+        field: "checkpoint",
+      });
+    }
+
+    const parsedRes = parseStrictCanonicalJson(meta.latestCheckpointJson);
+    if (!parsedRes.ok) {
+      return err({
+        code: "CorruptProjection",
+        message: "Stored latest_checkpoint_json is corrupted; run verifyAndRebuild()",
+        field: "checkpoint",
+      });
+    }
+    const valRes = validateSignedCheckpoint(parsedRes.value, "$");
+    if (!valRes.ok) {
+      return err({
+        code: "CorruptProjection",
+        message: "Stored latest_checkpoint_json failed schema validation; run verifyAndRebuild()",
+        field: "checkpoint",
+      });
+    }
+
+    return ok({
+      bedstoneId: existingBedstoneId,
+      digest: meta.latestCheckpointDigest,
+      checkpoint: valRes.value,
+    });
+  }
+
   private prepareBundleExportSync(): Result<
     {
       readonly bedstoneId: string;
       readonly artifacts: readonly SignedArtifact[];
       readonly referencedBlobHashes: ReadonlySet<string>;
+      readonly checkpoint?: SignedCheckpoint;
+      readonly checkpointDigest?: string;
     },
     BedstoneError
   > {
@@ -3657,7 +4189,33 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       }
     }
 
-    return ok({ bedstoneId, artifacts, referencedBlobHashes });
+    let checkpoint: SignedCheckpoint | undefined;
+    let checkpointDigest: string | undefined;
+    const cpMeta = this.readCheckpointMetaSync();
+    if (
+      cpMeta.latestCheckpointJson !== null &&
+      cpMeta.latestCheckpointDigest !== null
+    ) {
+      const cpParsed = parseStrictCanonicalJson(cpMeta.latestCheckpointJson);
+      if (!cpParsed.ok) {
+        return err({
+          code: "CorruptProjection",
+          message: "Corrupted latest_checkpoint_json during bundle export",
+          field: "checkpoint",
+        });
+      }
+      const cpVal = validateSignedCheckpoint(cpParsed.value, "$");
+      if (!cpVal.ok) return cpVal;
+      checkpoint = cpVal.value;
+      checkpointDigest = cpMeta.latestCheckpointDigest;
+    }
+
+    return ok({
+      bedstoneId,
+      artifacts,
+      referencedBlobHashes,
+      ...(checkpoint !== undefined ? { checkpoint, checkpointDigest } : {}),
+    });
   }
 
   private createStrictStreamingBlobPort(
@@ -3696,7 +4254,13 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
 
     const prepRes = this.prepareBundleExportSync();
     if (!prepRes.ok) return prepRes;
-    const { bedstoneId, artifacts, referencedBlobHashes } = prepRes.value;
+    const {
+      bedstoneId,
+      artifacts,
+      referencedBlobHashes,
+      checkpoint,
+      checkpointDigest,
+    } = prepRes.value;
 
     const releasePins = this.pinInFlightBlobs(referencedBlobHashes);
     try {
@@ -3706,6 +4270,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       for await (const chunk of encodeBundleStream({
         artifacts,
         blobs: blobPort,
+        ...(checkpoint !== undefined ? { checkpoint } : {}),
         crypto: this.cryptoPort,
       })) {
         if (!chunk.ok) return chunk;
@@ -3735,6 +4300,12 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         artifactCount: artifacts.length,
         blobCount: referencedBlobHashes.size,
         sha256: bundleSha,
+        ...(checkpoint !== undefined && checkpointDigest !== undefined
+          ? {
+              checkpointDigest,
+              checkpointVersion: checkpoint.checkpoint_version,
+            }
+          : {}),
       });
     } finally {
       releasePins();
@@ -3759,7 +4330,8 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
 
     const prepRes = this.prepareBundleExportSync();
     if (!prepRes.ok) return resultToHttpResponse(prepRes);
-    const { bedstoneId, artifacts, referencedBlobHashes } = prepRes.value;
+    const { bedstoneId, artifacts, referencedBlobHashes, checkpoint } =
+      prepRes.value;
 
     const DigestStreamCtor = (
       crypto as unknown as {
@@ -3816,6 +4388,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       for await (const chunk of encodeBundleStream({
         artifacts,
         blobs: portPass1,
+        ...(checkpoint !== undefined ? { checkpoint } : {}),
         crypto: this.cryptoPort,
       })) {
         if (!chunk.ok) {
@@ -3868,6 +4441,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       const gen = encodeBundleStream({
         artifacts,
         blobs: portPass2,
+        ...(checkpoint !== undefined ? { checkpoint } : {}),
         crypto: this.cryptoPort,
       });
       let released = false;
@@ -4457,6 +5031,33 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           );
         }
         return jsonResponse(res, 200);
+      }
+
+      if (method === "GET" && pathname === "/checkpoint") {
+        const res = await this.getCheckpoint({ token });
+        if (!res.ok) {
+          const isNotFound =
+            res.error.code === "BindingMismatch" &&
+            res.error.field === "checkpoint";
+          return jsonResponse(
+            res,
+            isNotFound ? 404 : bedstoneErrorToHttpStatus(res.error),
+          );
+        }
+        const etag = `"${res.value.digest}"`;
+        if (ifNoneMatchMatches(request, etag)) {
+          return new Response(null, {
+            status: 304,
+            headers: {
+              etag,
+              "cache-control": "no-cache",
+            },
+          });
+        }
+        return jsonResponse(res, 200, {
+          etag,
+          "cache-control": "no-cache",
+        });
       }
 
       if (method === "GET" && pathname === "/bundle") {

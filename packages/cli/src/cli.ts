@@ -46,7 +46,7 @@ Commands:
   promote    Promote a verified stage_digest onto a target ref with CAS, gates & promoter quorum
   export     Export a deterministic canonical NDJSON + blob bundle (never exports private keys)
   keygen     Generate a local Ed25519 signing keypair (mode 0600)
-  policy     Inspect or update signer policy (show|admit|revoke|quorum|gates)
+  policy     Inspect or update signer policy (show|admit|revoke|quorum|gates|checkpoint)
   delegate   Issue 1-hop attenuated delegation certificates (issue)
 
 Global Options:

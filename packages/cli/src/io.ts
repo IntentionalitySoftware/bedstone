@@ -1,6 +1,7 @@
 import type {
   ApprovalGate,
   BedstoneError,
+  CheckpointPolicy,
   DelegationAuthority,
   EmergencyRevocationRule,
   Policy,
@@ -53,6 +54,7 @@ export interface PolicySummary {
   readonly approvalGates?: readonly ApprovalGate[];
   readonly approvalGateExecutorRoles?: readonly Role[];
   readonly policySource?: PolicySource;
+  readonly checkpointPolicy?: CheckpointPolicy;
   readonly signers: readonly PolicySignerSummary[];
 }
 
@@ -132,6 +134,9 @@ export function summarizePolicy(policy: Policy): PolicySummary {
       : {}),
     ...(policy.policySource !== undefined
       ? { policySource: policy.policySource }
+      : {}),
+    ...(policy.checkpointPolicy !== undefined
+      ? { checkpointPolicy: policy.checkpointPolicy }
       : {}),
     signers,
   };

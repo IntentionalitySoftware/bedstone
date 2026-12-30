@@ -9,8 +9,10 @@ import {
   ok,
   ROLES,
   validateApprovalGate,
+  validateCheckpointPolicy,
   validateDelegationAuthority,
   type ApprovalGate,
+  type CheckpointPolicy,
   type DelegatableArtifactKind,
   type DelegationAuthority,
   type EmergencyRevocationRule,
@@ -100,10 +102,15 @@ export async function runPolicyCommand(
     first === "admit" ||
     first === "revoke" ||
     first === "quorum" ||
-    first === "gates"
+    first === "gates" ||
+    first === "checkpoint"
   ) {
     sub = first;
     rest = args.slice(1);
+  }
+
+  if (sub === "checkpoint") {
+    return runPolicyCheckpointSubcommand(rest, baseGlobals, io);
   }
 
   if (sub === "show") {
@@ -171,6 +178,11 @@ export async function runPolicyCommand(
       ...(summary.policySource
         ? [
             `  policySource: ${summary.policySource.bedstoneId}@${summary.policySource.artifactDigest.slice(0, 12)}${summary.policySource.profile ? ` (${summary.policySource.profile})` : ""}`,
+          ]
+        : []),
+      ...(summary.checkpointPolicy
+        ? [
+            `  checkpointPolicy: k=${summary.checkpointPolicy.k ?? 1} signers=[${summary.checkpointPolicy.signerIds.join(", ")}]`,
           ]
         : []),
       `  deviceBoundOnly: ${summary.deviceBoundOnly}`,
@@ -869,5 +881,112 @@ export async function runPolicyCommand(
     policy: summarizePolicy(committed.value.state.activePolicy),
   };
   const human = `Updated policy quorum (k=${nextPolicy.promotionQuorum.k}) via ${committed.value.digest}`;
+  return ok({ data, human });
+}
+
+async function runPolicyCheckpointSubcommand(
+  rest: readonly string[],
+  baseGlobals: GlobalOptions,
+  io: CliIo,
+): Promise<CommandResult> {
+  const parsed = parseCommandArgs(rest, {
+    signers: { type: "string", multiple: true },
+    k: { type: "string" },
+    clear: { type: "boolean" },
+    reason: { type: "string" },
+    ref: { type: "string" },
+    key: { type: "string", multiple: true },
+    "signature-file": { type: "string", multiple: true },
+    "signed-at": { type: "string" },
+  });
+  if (!parsed.ok) return parsed;
+  const { values } = parsed.value;
+  const globals = mergeGlobalOptions(baseGlobals, values, io);
+
+  const clearFlag = values["clear"] === true;
+  const signerIds = parseCommaOrRepeatList(values["signers"]);
+  const kRes = parseIntFlag(values["k"], "k", 1);
+  if (!kRes.ok) return kRes;
+  const signedAtRes = parseIntFlag(values["signed-at"], "signed-at", 0);
+  if (!signedAtRes.ok) return signedAtRes;
+
+  if (clearFlag && (signerIds.length > 0 || kRes.value !== undefined)) {
+    return err({
+      code: "InvalidManifest",
+      message: "policy checkpoint --clear cannot be combined with --signers or --k",
+    });
+  }
+  if (!clearFlag && signerIds.length === 0) {
+    return err({
+      code: "InvalidManifest",
+      message: "policy checkpoint requires --signers <id1,id2> (or --clear)",
+    });
+  }
+
+  let nextCheckpointPolicy: CheckpointPolicy | undefined;
+  if (!clearFlag) {
+    const validated = validateCheckpointPolicy({
+      signerIds,
+      ...(kRes.value !== undefined ? { k: kRes.value } : {}),
+    });
+    if (!validated.ok) return validated;
+    nextCheckpointPolicy = validated.value;
+  }
+
+  const repoRes = await loadRepoForWrite(globals, io);
+  if (!repoRes.ok) return repoRes;
+  const repo = repoRes.value;
+  const state = repo.state;
+  const { ref, parentDigest, parentPolicy, parentPolicyDigest } =
+    resolvePolicyUpdateTarget(
+      state,
+      typeof values["ref"] === "string" ? values["ref"] : undefined,
+    );
+
+  const { checkpointPolicy: _prevCp, ...policyWithoutCp } = parentPolicy;
+  const nextPolicy: Policy = {
+    ...policyWithoutCp,
+    ...(nextCheckpointPolicy !== undefined
+      ? { checkpointPolicy: nextCheckpointPolicy }
+      : {}),
+  };
+
+  const unsigned: PolicyManifestUnsigned = {
+    format: FORMAT_VERSION,
+    kind: "policy",
+    bedstone_id: state.bedstoneId,
+    ref,
+    parents: [parentDigest],
+    policy_ref: parentPolicyDigest,
+    signed_at: signedAtRes.value ?? io.now(),
+    policy: nextPolicy,
+    reason:
+      typeof values["reason"] === "string"
+        ? values["reason"]
+        : clearFlag
+          ? "Clear checkpoint policy"
+          : `Configure checkpoint policy (signers=${nextCheckpointPolicy!.signerIds.join(",")}, k=${nextCheckpointPolicy!.k ?? 1})`,
+  };
+
+  const committed = await signAndCommitArtifact({
+    unsigned,
+    keySpecs: parseCommaOrRepeatList(values["key"]),
+    signatureFiles: parseStringList(values["signature-file"]),
+    repo,
+    globals,
+    io,
+  });
+  if (!committed.ok) return committed;
+
+  const data = {
+    bedstoneId: state.bedstoneId,
+    digest: committed.value.digest,
+    ref,
+    signers: committed.value.signers,
+    policy: summarizePolicy(committed.value.state.activePolicy),
+  };
+  const human = clearFlag
+    ? `Cleared checkpoint policy via ${committed.value.digest}`
+    : `Updated checkpoint policy (signers=[${nextCheckpointPolicy!.signerIds.join(", ")}], k=${nextCheckpointPolicy!.k ?? 1}) via ${committed.value.digest}`;
   return ok({ data, human });
 }

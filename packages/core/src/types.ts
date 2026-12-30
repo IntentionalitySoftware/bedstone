@@ -150,6 +150,11 @@ export interface EmergencyRevocationRule {
   readonly roles: readonly Role[];
 }
 
+export interface CheckpointPolicy {
+  readonly signerIds: readonly string[];
+  readonly k?: number;
+}
+
 export interface PathRule {
   readonly prefix: string;
   readonly allowedRoles: readonly Role[];
@@ -168,6 +173,7 @@ export interface Policy {
   readonly approvalGates?: readonly ApprovalGate[];
   readonly approvalGateExecutorRoles?: readonly Role[];
   readonly policySource?: PolicySource;
+  readonly checkpointPolicy?: CheckpointPolicy;
 }
 
 export interface Ed25519Signature {
@@ -311,6 +317,7 @@ export interface TicketDeltaManifestUnsigned {
   readonly parents: readonly string[];
   readonly signed_at: number;
   readonly ticket_id: string;
+  readonly prev_ticket_delta?: string;
   readonly title?: string;
   readonly status?: TicketStatus;
   readonly fields?: Readonly<Record<string, TicketFieldValue>>;
@@ -436,6 +443,7 @@ export interface TicketProjection {
   readonly linkedDigests: readonly string[];
   readonly comments: readonly TicketComment[];
   readonly deltas: readonly string[];
+  readonly lastDeltaDigest?: string;
   readonly createdAt: number;
   readonly updatedAt: number;
   readonly delegation?: VerifiedDelegationAttribution;
@@ -534,6 +542,66 @@ export interface VerifiedRepoState extends RepoProjection {
   readonly inceptionDigest: string;
   readonly artifacts: readonly VerifiedArtifactEntry[];
   readonly artifactByDigest: Readonly<Record<string, VerifiedArtifactEntry>>;
+}
+
+export const PERMANENT_NON_BRANCH_KINDS = [
+  "ticket_delta",
+  "note",
+  "alert",
+  "approval",
+] as const;
+
+export type PermanentNonBranchKind =
+  (typeof PERMANENT_NON_BRANCH_KINDS)[number];
+
+export interface CheckpointTimestampProof {
+  readonly authority: string;
+  readonly token: string;
+}
+
+export interface CheckpointUnsigned {
+  readonly format: typeof FORMAT_VERSION;
+  readonly type: "checkpoint";
+  readonly bedstone_id: string;
+  /** Independent, strictly monotonically increasing version (1, 2, 3, ...). NEVER decremented by gcStages(). */
+  readonly checkpoint_version: number;
+  /** Digest of the immediately preceding checkpoint (omitted iff checkpoint_version === 1). */
+  readonly prev_checkpoint_digest?: string;
+  readonly signed_at: number;
+  /** Policy digest authorizing checkpoint signers (must equal active_policy_digest). */
+  readonly policy_ref: string;
+  readonly active_policy_digest: string;
+  /** Complete map of committed ref heads (ref -> digest). */
+  readonly refs: Readonly<Record<string, string>>;
+  /** SHA-256 of canonical JCS sorted array of digests of all permanent non-branch artifacts (ticket_delta, note, alert, approval). Deliberately excludes GC-able unpromoted stages! */
+  readonly permanent_non_branch_digest: string;
+  readonly permanent_non_branch_count: number;
+  /** Optional informational digest of currently open stages (not required to be monotonic across GC). */
+  readonly open_stages_digest?: string;
+  /** Optional trusted timestamp anchor (always optional; never required by default). */
+  readonly timestamp_proof?: CheckpointTimestampProof;
+}
+
+export interface SignedCheckpoint extends CheckpointUnsigned {
+  readonly signatures: readonly DirectArtifactSignature[];
+}
+
+export interface PinnedCheckpoint {
+  readonly bedstoneId: string;
+  readonly checkpointVersion: number;
+  readonly checkpointDigest: string;
+}
+
+export interface PermanentNonBranchDigest {
+  readonly digest: string;
+  readonly count: number;
+}
+
+export interface VerifiedCheckpointResult {
+  readonly checkpointDigest: string;
+  readonly checkpoint: SignedCheckpoint;
+  readonly nextPin: PinnedCheckpoint;
+  readonly verifiedSigners: readonly string[];
 }
 
 export const BEDSTONE_ID_PREFIX = "bedstone:" as const;

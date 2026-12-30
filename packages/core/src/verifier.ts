@@ -129,6 +129,7 @@ export interface ArtifactVerificationContext {
   getStage(digest: string): StageProjection | undefined;
   getTreeAtArtifact?(digest: string): FileTree | undefined;
   getApprovalDigestsForTarget?(targetDigest: string): readonly string[];
+  getTicketLastDelta?(ticketId: string): string | undefined;
 }
 
 function createContextFromVerifiedState(
@@ -152,6 +153,11 @@ function createContextFromVerifiedState(
       state.approvals
         .filter((a) => a.targetDigest === targetDigest)
         .map((a) => a.digest),
+    getTicketLastDelta: (ticketId) => {
+      const t = getOwn(state.tickets, ticketId);
+      if (!t) return undefined;
+      return t.lastDeltaDigest ?? t.deltas[t.deltas.length - 1];
+    },
   };
 }
 
@@ -190,6 +196,11 @@ function createContextFromMutableAccumulator(
       projection.approvals
         .filter((a) => a.targetDigest === targetDigest)
         .map((a) => a.digest),
+    getTicketLastDelta: (ticketId) => {
+      const t = getOwn(projection.tickets, ticketId);
+      if (!t) return undefined;
+      return t.lastDeltaDigest ?? t.deltas[t.deltas.length - 1];
+    },
   };
 }
 
@@ -338,6 +349,8 @@ function checkPolicySelfAuthorization(
   const nextEmergencyRoles = artifact.policy.emergencyRevocation?.roles;
   const parentExecutorRoles = parentPolicy.approvalGateExecutorRoles;
   const nextExecutorRoles = artifact.policy.approvalGateExecutorRoles;
+  const parentCheckpointSignerIds = parentPolicy.checkpointPolicy?.signerIds;
+  const nextCheckpointSignerIds = artifact.policy.checkpointPolicy?.signerIds;
 
   const isActive = (signer: SignerEntry | undefined): boolean => {
     if (!signer) return false;
@@ -412,6 +425,25 @@ function checkPolicySelfAuthorization(
         return err({
           code: "SelfAuthorization",
           message: `Signer "${sig.signer_id}" cannot authorize a policy artifact that grants or restores its own approvalGateExecutorRoles authority`,
+          artifactDigest,
+          signerId: sig.signer_id,
+        });
+      }
+    }
+
+    if (nextCheckpointSignerIds !== undefined) {
+      const prevInCheckpoint =
+        prev !== undefined &&
+        parentCheckpointSignerIds !== undefined &&
+        parentCheckpointSignerIds.includes(sig.signer_id);
+      const prevAuthorizedForCheckpoint =
+        prevAuthorizedForPolicy || (prevInCheckpoint && prevActive);
+      const nextInCheckpoint =
+        next !== undefined && nextCheckpointSignerIds.includes(sig.signer_id);
+      if (!prevAuthorizedForCheckpoint && nextInCheckpoint && nextActive) {
+        return err({
+          code: "SelfAuthorization",
+          message: `Signer "${sig.signer_id}" cannot authorize a policy artifact that grants or restores its own checkpointPolicy authority`,
           artifactDigest,
           signerId: sig.signer_id,
         });
@@ -579,6 +611,24 @@ function isMonotonicEmergencyRevocation(
       if (activeEligibleFps.size < gate.k) {
         return false;
       }
+    }
+  }
+
+  if (prevPolicy.checkpointPolicy !== undefined) {
+    const requiredCheckpointK = prevPolicy.checkpointPolicy.k ?? 1;
+    const activeCheckpointFps = new Set<string>();
+    for (const sid of prevPolicy.checkpointPolicy.signerIds) {
+      const s = getOwn(nextPolicy.signers, sid);
+      if (!s) continue;
+      if (isRevokedInPolicy(s, signedAt)) continue;
+      if (!isWithinValidityWindow(s, signedAt)) continue;
+      const fpRes = canonicalPublicKeyFingerprint(s.algorithm, s.public_key);
+      if (fpRes.ok) {
+        activeCheckpointFps.add(fpRes.value);
+      }
+    }
+    if (activeCheckpointFps.size < requiredCheckpointK) {
+      return false;
     }
   }
 
@@ -2027,7 +2077,69 @@ async function verifyArtifactCore(
         break;
       }
 
-      case "ticket_delta":
+      case "ticket_delta": {
+        if (artifact.prev_ticket_delta !== undefined) {
+          const prevEntry = ctx.getArtifact(artifact.prev_ticket_delta);
+          if (!prevEntry) {
+            return err({
+              code: "BindingMismatch",
+              message: `Referenced prev_ticket_delta "${artifact.prev_ticket_delta}" does not exist in repository`,
+              artifactDigest,
+              field: "prev_ticket_delta",
+              actual: artifact.prev_ticket_delta,
+            });
+          }
+          if (prevEntry.artifact.kind !== "ticket_delta") {
+            return err({
+              code: "BindingMismatch",
+              message: `Referenced prev_ticket_delta "${artifact.prev_ticket_delta}" has kind "${prevEntry.artifact.kind}", expected "ticket_delta"`,
+              artifactDigest,
+              field: "prev_ticket_delta",
+              expected: "ticket_delta",
+              actual: prevEntry.artifact.kind,
+            });
+          }
+          if (prevEntry.artifact.ticket_id !== artifact.ticket_id) {
+            return err({
+              code: "BindingMismatch",
+              message: `Referenced prev_ticket_delta "${artifact.prev_ticket_delta}" belongs to ticket "${prevEntry.artifact.ticket_id}", expected "${artifact.ticket_id}"`,
+              artifactDigest,
+              field: "prev_ticket_delta",
+              expected: artifact.ticket_id,
+              actual: prevEntry.artifact.ticket_id,
+            });
+          }
+          if (artifact.signed_at < prevEntry.artifact.signed_at) {
+            return err({
+              code: "BindingMismatch",
+              message: `ticket_delta signed_at (${artifact.signed_at}) precedes prev_ticket_delta signed_at (${prevEntry.artifact.signed_at})`,
+              artifactDigest,
+              field: "prev_ticket_delta",
+              expected: `>= ${prevEntry.artifact.signed_at}`,
+              actual: String(artifact.signed_at),
+            });
+          }
+          if (isLiveMode) {
+            const currentTicketHead = ctx.getTicketLastDelta?.(artifact.ticket_id);
+            if (
+              currentTicketHead !== undefined &&
+              currentTicketHead !== artifact.prev_ticket_delta
+            ) {
+              return err({
+                code: "HeadMismatch",
+                message: `Ticket "${artifact.ticket_id}" head is "${currentTicketHead}", cannot chain from "${artifact.prev_ticket_delta}"`,
+                artifactDigest,
+                expectedHead: currentTicketHead,
+                actualParent: artifact.prev_ticket_delta,
+              });
+            }
+          }
+        }
+        requiredRoles = defaultRolesForKind(artifact.kind, effectivePolicy);
+        requiredQuorumK = 1;
+        break;
+      }
+
       case "note":
       case "alert":
       case "approval": {

@@ -462,6 +462,206 @@
         },
         "policySource": {
           "$ref": "#/$defs/PolicySource"
+        },
+        "checkpointPolicy": {
+          "$ref": "#/$defs/CheckpointPolicy"
+        }
+      }
+    },
+    "CheckpointPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "signerIds"
+      ],
+      "properties": {
+        "signerIds": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 256,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        },
+        "k": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "CheckpointTimestampProof": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "authority",
+        "token"
+      ],
+      "properties": {
+        "authority": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "token": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16384
+        }
+      }
+    },
+    "CheckpointUnsigned": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "type",
+        "bedstone_id",
+        "checkpoint_version",
+        "signed_at",
+        "policy_ref",
+        "active_policy_digest",
+        "refs",
+        "permanent_non_branch_digest",
+        "permanent_non_branch_count"
+      ],
+      "properties": {
+        "format": {
+          "const": 1
+        },
+        "type": {
+          "const": "checkpoint"
+        },
+        "bedstone_id": {
+          "$ref": "#/$defs/BedstoneId"
+        },
+        "checkpoint_version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev_checkpoint_digest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "signed_at": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "policy_ref": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "active_policy_digest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "refs": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/Sha256Hex"
+          }
+        },
+        "permanent_non_branch_digest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "permanent_non_branch_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "open_stages_digest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "timestamp_proof": {
+          "$ref": "#/$defs/CheckpointTimestampProof"
+        }
+      }
+    },
+    "SignedCheckpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "type",
+        "bedstone_id",
+        "checkpoint_version",
+        "signed_at",
+        "policy_ref",
+        "active_policy_digest",
+        "refs",
+        "permanent_non_branch_digest",
+        "permanent_non_branch_count",
+        "signatures"
+      ],
+      "properties": {
+        "format": {
+          "const": 1
+        },
+        "type": {
+          "const": "checkpoint"
+        },
+        "bedstone_id": {
+          "$ref": "#/$defs/BedstoneId"
+        },
+        "checkpoint_version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev_checkpoint_digest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "signed_at": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "policy_ref": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "active_policy_digest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "refs": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/Sha256Hex"
+          }
+        },
+        "permanent_non_branch_digest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "permanent_non_branch_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "open_stages_digest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "timestamp_proof": {
+          "$ref": "#/$defs/CheckpointTimestampProof"
+        },
+        "signatures": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/DirectArtifactSignature"
+          }
+        }
+      }
+    },
+    "PinnedCheckpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bedstoneId",
+        "checkpointVersion",
+        "checkpointDigest"
+      ],
+      "properties": {
+        "bedstoneId": {
+          "$ref": "#/$defs/BedstoneId"
+        },
+        "checkpointVersion": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "checkpointDigest": {
+          "$ref": "#/$defs/Sha256Hex"
         }
       }
     },
@@ -1162,6 +1362,9 @@
         "ticket_id": {
           "type": "string",
           "minLength": 1
+        },
+        "prev_ticket_delta": {
+          "$ref": "#/$defs/Sha256Hex"
         },
         "title": {
           "type": "string",
@@ -2097,6 +2300,9 @@
             "type": "string",
             "minLength": 1
           },
+          "prev_ticket_delta": {
+            "$ref": "#/$defs/Sha256Hex"
+          },
           "title": {
             "type": "string",
             "minLength": 1
@@ -2332,6 +2538,41 @@
             "items": {
               "$ref": "#/$defs/SignedArtifact"
             }
+          },
+          "checkpoint": {
+            "$ref": "#/$defs/SignedCheckpoint"
+          }
+        }
+      }
+    },
+    {
+      "name": "bedstone_verify_checkpoint",
+      "description": "Verify a GC-safe TUF-style signed checkpoint against a verified repository state and optional client pin.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "checkpoint"
+        ],
+        "properties": {
+          "checkpoint": {
+            "$ref": "#/$defs/SignedCheckpoint"
+          },
+          "pinnedCheckpoint": {
+            "$ref": "#/$defs/PinnedCheckpoint"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "offline",
+              "live"
+            ]
+          },
+          "clockNow": {
+            "$ref": "#/$defs/TimestampMs"
+          },
+          "expectedOrigin": {
+            "$ref": "#/$defs/Origin"
           }
         }
       }

@@ -134,7 +134,10 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     active_policy_digest TEXT NOT NULL,
     policy_by_ref_json TEXT NOT NULL,
     policy_digest_by_ref_json TEXT NOT NULL,
-    expected_artifact_count INTEGER NOT NULL DEFAULT 0
+    expected_artifact_count INTEGER NOT NULL DEFAULT 0,
+    checkpoint_version INTEGER NOT NULL DEFAULT 0,
+    latest_checkpoint_digest TEXT,
+    latest_checkpoint_json TEXT
   )`,
 
   // Derived projection: deduplicated policy snapshots keyed by inception/policy artifact digest
@@ -218,6 +221,21 @@ export function initializeSchema(sql: SqlStorage): void {
     );
     sql.exec(
       "UPDATE policy_state SET expected_artifact_count = (SELECT COUNT(*) FROM artifacts) WHERE id = 1",
+    );
+  }
+  if (!psCols.includes("checkpoint_version")) {
+    sql.exec(
+      "ALTER TABLE policy_state ADD COLUMN checkpoint_version INTEGER NOT NULL DEFAULT 0",
+    );
+  }
+  if (!psCols.includes("latest_checkpoint_digest")) {
+    sql.exec(
+      "ALTER TABLE policy_state ADD COLUMN latest_checkpoint_digest TEXT",
+    );
+  }
+  if (!psCols.includes("latest_checkpoint_json")) {
+    sql.exec(
+      "ALTER TABLE policy_state ADD COLUMN latest_checkpoint_json TEXT",
     );
   }
   const outboxCols = sql

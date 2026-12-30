@@ -8,6 +8,7 @@ import type {
   NoteProjection,
   Policy,
   SignedArtifact,
+  SignedCheckpoint,
   StageProjection,
   TicketProjection,
   TreeDiff,
@@ -105,6 +106,19 @@ export interface BedstoneEnv {
   readonly BEDSTONE_TOKEN_ED25519_PUBLIC_KEY?: string;
   readonly BEDSTONE_EXPECTED_ORIGIN?: string;
   readonly BEDSTONE_REQUIRE_TOKENS?: string;
+  readonly BEDSTONE_CHECKPOINT_ED25519_PRIVATE_KEY?: string;
+  readonly BEDSTONE_CHECKPOINT_SIGNER_ID?: string;
+}
+
+export interface CheckpointSignerConfig {
+  readonly signerId: string;
+  readonly privateKey: CryptoKey | string;
+}
+
+export interface GetCheckpointResponse {
+  readonly bedstoneId: string;
+  readonly digest: string;
+  readonly checkpoint: SignedCheckpoint;
 }
 
 export interface AuthContext {
@@ -393,6 +407,8 @@ export interface ExportBundleResponse {
   readonly artifactCount: number;
   readonly blobCount: number;
   readonly sha256: string;
+  readonly checkpointDigest?: string;
+  readonly checkpointVersion?: number;
 }
 
 export interface ArtifactRowRecord {

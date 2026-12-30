@@ -243,12 +243,47 @@ function resolveTreeDigestForRef(
  * Drops and deterministically rebuilds all derived projection tables + search_fts
  * from a verified repository state. Must be called inside ctx.storage.transactionSync(...).
  */
+export interface PreservedCheckpointState {
+  readonly checkpointVersion: number;
+  readonly latestCheckpointDigest: string | null;
+  readonly latestCheckpointJson: string | null;
+}
+
 export function rebuildDerivedProjectionsSync(
   sql: SqlStorage,
   state: VerifiedRepoState,
   blobs: ReadonlyMap<string, Uint8Array>,
   stageIngestedAt?: ReadonlyMap<string, number>,
+  checkpointOverride?: PreservedCheckpointState,
 ): void {
+  let preservedCheckpoint: PreservedCheckpointState = checkpointOverride ?? {
+    checkpointVersion: 0,
+    latestCheckpointDigest: null,
+    latestCheckpointJson: null,
+  };
+  if (checkpointOverride === undefined) {
+    try {
+      const existingCp = sql
+        .exec<{
+          checkpoint_version: number;
+          latest_checkpoint_digest: string | null;
+          latest_checkpoint_json: string | null;
+        }>(
+          "SELECT checkpoint_version, latest_checkpoint_digest, latest_checkpoint_json FROM policy_state WHERE id = 1",
+        )
+        .toArray()[0];
+      if (existingCp) {
+        preservedCheckpoint = {
+          checkpointVersion: existingCp.checkpoint_version ?? 0,
+          latestCheckpointDigest: existingCp.latest_checkpoint_digest ?? null,
+          latestCheckpointJson: existingCp.latest_checkpoint_json ?? null,
+        };
+      }
+    } catch {
+      // ignore if policy_state had no rows
+    }
+  }
+
   sql.exec("DELETE FROM refs");
   sql.exec("DELETE FROM files");
   sql.exec("DELETE FROM stages");
@@ -267,8 +302,9 @@ export function rebuildDerivedProjectionsSync(
       id, bedstone_id, rp_id, allowed_origins_json, inception_digest,
       active_policy_json, active_policy_digest,
       policy_by_ref_json, policy_digest_by_ref_json,
-      expected_artifact_count
-    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      expected_artifact_count,
+      checkpoint_version, latest_checkpoint_digest, latest_checkpoint_json
+    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     state.bedstoneId,
     state.rpId,
     JSON.stringify(state.allowedOrigins),
@@ -278,6 +314,9 @@ export function rebuildDerivedProjectionsSync(
     JSON.stringify(state.policyByRef),
     JSON.stringify(state.policyDigestByRef),
     state.artifacts.length,
+    preservedCheckpoint.checkpointVersion,
+    preservedCheckpoint.latestCheckpointDigest,
+    preservedCheckpoint.latestCheckpointJson,
   );
 
   const insertedPolicies = new Set<string>();
@@ -1241,6 +1280,7 @@ export function readDerivedProjectionSync(
         linkedDigests: JSON.parse(t.linked_digests_json) as string[],
         comments: JSON.parse(t.comments_json) as TicketComment[],
         deltas,
+        ...(lastDelta !== undefined ? { lastDeltaDigest: lastDelta } : {}),
         createdAt: t.created_at,
         updatedAt: t.updated_at,
         ...(lastDel !== undefined ? { delegation: lastDel } : {}),
