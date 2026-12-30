@@ -21,9 +21,10 @@ const toc = [
   <section class="guide-section" id="protects-against">
     <h2>What Bedstone protects against</h2>
     <p>
-      Bedstone's design centers on one invariant: <strong>validity lives in the signed artifact DAG,
-      not the host</strong>. Every artifact is canonicalized with RFC 8785 (JCS), content-addressed
-      by SHA-256, and verified against its governing policy starting from <code>inception</code>.
+      Bedstone verifies repository state directly from its signed artifact DAG rather than relying
+      on server-side database permissions. Every artifact is canonicalized with RFC 8785 (JCS),
+      content-addressed by SHA-256, and checked against its governing policy starting from
+      <code>inception</code>.
     </p>
     <ol>
       <li>
@@ -148,7 +149,7 @@ const toc = [
     <ul>
       <li>
         <strong>Auth-agnostic by design:</strong> Bedstone verifies cryptographic keys and WebAuthn
-        assertions—not user accounts, OAuth sessions, or IdP directories.
+        assertions rather than managing user accounts, OAuth sessions, or IdP directories.
       </li>
       <li>
         <strong>Compromised promoter key or unlocked device:</strong> Cryptographic signatures

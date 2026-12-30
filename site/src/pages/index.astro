@@ -3,23 +3,23 @@ import BaseLayout from "../layouts/BaseLayout.astro";
 import CodeBlock from "../components/CodeBlock.astro";
 import { GITHUB_URL } from "../lib/nav";
 
-const localDemoCommands = `# 1. Create a repository (generates a local Ed25519 founder key in .bedstone/keys/)
+const localDemoCommands = `# 1. Initialize a local repository and founder key
 mkdir config-repo && cd config-repo
 bedstone init --rp-id example.com --key-id founder
 
-# 2. Give an automated agent its own staging-only key
+# 2. Create a staging-only key for an automated agent
 bedstone policy admit --key-id agent-ci --roles stage --generate
 
-# 3. The agent proposes a file change — main is still untouched
+# 3. Propose a file change as a stage (main stays untouched)
 mkdir -p config
 printf '{\n  "maxConcurrency": 16,\n  "region": "us-east"\n}\n' > config/limits.json
 bedstone stage --file config/limits.json --key agent-ci --summary "Set concurrency cap"
 
-# 4. Review the diff and promote the staged snapshot onto main
+# 4. Inspect the diff and promote the stage onto main
 bedstone diff main <stage_digest>
 bedstone promote <stage_digest> --ref main --key founder --message "Approve initial limits"
 
-# 5. Export one portable file and verify every signature offline (zero network)
+# 5. Export one portable bundle and verify every signature offline
 bedstone export --out release.ndjson
 bedstone verify release.ndjson`;
 
@@ -47,95 +47,75 @@ VERIFIED bedstone:8f3c91a0...
 <BaseLayout
   title="Bedstone — Versioned Repositories for Agents and Human Review"
   description="Self-hosted file repositories where agents propose changes in isolated stages, humans or policies approve and promote them, and anyone can verify the exported history offline—locally or on Cloudflare Workers."
-  ogDescription="Agents propose changes in isolated stages; authorized keys promote to main; exported bundles verify offline without trusting the server."
+  ogDescription="Agents propose changes in isolated stages; authorized keys promote to main; exported bundles verify offline."
   currentPath="/"
   pageType="website"
 >
   <main class="landing-main" id="main-content">
     <header class="landing-hero">
-      <div class="status-line">
-        <span class="status-badge">v0.2</span>
-        <span>MIT licensed · Local CLI or self-hosted on Cloudflare Workers</span>
-      </div>
       <h1>Versioned repositories where agents propose and humans promote.</h1>
       <p class="lede">
-        Bedstone is a lightweight repository for configs, specs, prompts, and structured files
-        shared between automated agents and human reviewers. Agents propose changes in isolated
-        stages; authorized keys or passkeys approve and promote them to <code>main</code>; and any
-        exported bundle verifies offline without trusting the server.
+        Bedstone stores versioned configs, specs, prompts, and files shared between automated
+        agents and human reviewers. Agents propose changes in isolated stages, authorized keys or
+        passkeys approve and promote them to <code>main</code>, and exported bundles verify
+        offline.
       </p>
       <div class="hero-actions">
-        <a class="btn-primary" href="/quickstart/">Run locally in 2 minutes</a>
-        <a class="btn-secondary" href="/examples/">See concrete examples</a>
-        <a class="text-link" href="/deploy/">Self-host on Cloudflare →</a>
+        <a class="btn-primary" href="/quickstart/">Start local quickstart</a>
+        <a class="btn-secondary" href="/examples/">View examples</a>
+        <a class="text-link" href="/deploy/">Deploy on Cloudflare →</a>
       </div>
     </header>
 
     <section class="landing-section" id="how-it-works">
       <div class="section-header">
-        <span class="section-kicker">How it works</span>
-        <h2>Separate untrusted proposals from published state</h2>
+        <h2>Separate agent proposals from live branches</h2>
         <p>
-          Giving an agent or CI job write access to a bucket or Git branch usually means giving it
-          the power to overwrite live files. Bedstone splits proposing a change from publishing it,
-          and enforces that split with signatures inside the repository itself.
+          Giving an agent write access to a bucket or Git branch usually lets it overwrite live
+          files. Bedstone separates proposing a snapshot from publishing it, and verifies that rule
+          with signatures inside the repository.
         </p>
       </div>
 
       <div class="flow-grid" role="list">
         <div class="flow-card" role="listitem">
-          <div class="flow-step-top">
-            <span class="flow-num">1</span>
-            <span class="flow-actor">Agent / CI key</span>
-          </div>
-          <h3>Propose a stage</h3>
+          <span class="flow-actor">Agent or CI</span>
+          <h3>1. Propose a stage</h3>
           <code class="flow-cmd">bedstone stage</code>
           <p>
-            An agent uploads a proposed file snapshot using a staging key or a short-lived
-            delegated certificate. <code>main</code> does not move, and abandoned stages expire
-            automatically.
+            Upload a proposed file tree with a staging key or short-lived delegated certificate.
+            <code>main</code> stays unchanged and unused stages expire automatically.
           </p>
         </div>
 
         <div class="flow-card" role="listitem">
-          <div class="flow-step-top">
-            <span class="flow-num">2</span>
-            <span class="flow-actor">Reviewer / Passkey</span>
-          </div>
-          <h3>Inspect &amp; approve</h3>
+          <span class="flow-actor">Reviewer</span>
+          <h3>2. Inspect and approve</h3>
           <code class="flow-cmd">bedstone approve</code>
           <p>
-            Reviewers inspect deterministic diffs, attach review tickets or notes, and sign scoped
-            approvals (such as <code>security</code> or <code>release</code>) using Ed25519 keys or
-            WebAuthn passkeys.
+            Check deterministic diffs, attach tickets or notes, and sign scoped approvals such as
+            <code>security</code> or <code>release</code> with Ed25519 keys or WebAuthn passkeys.
           </p>
         </div>
 
         <div class="flow-card flow-card-accent" role="listitem">
-          <div class="flow-step-top">
-            <span class="flow-num">3</span>
-            <span class="flow-actor">Promoter quorum</span>
-          </div>
-          <h3>Promote to main</h3>
+          <span class="flow-actor">Promoter</span>
+          <h3>3. Promote to main</h3>
           <code class="flow-cmd">bedstone promote</code>
           <p>
-            Once required approval gates pass, an authorized promoter advances <code>main</code>
-            atomically. Signer permissions live on a separate <code>policy</code> ref that file
-            stages can never edit.
+            Once required gates pass, an authorized promoter advances <code>main</code> atomically.
+            Signer permissions live on a separate <code>policy</code> ref that file stages cannot
+            alter.
           </p>
         </div>
 
         <div class="flow-card" role="listitem">
-          <div class="flow-step-top">
-            <span class="flow-num">4</span>
-            <span class="flow-actor">App / Verifier</span>
-          </div>
-          <h3>Read or verify offline</h3>
-          <code class="flow-cmd">GET /files · verify</code>
+          <span class="flow-actor">Service or verifier</span>
+          <h3>4. Read or verify</h3>
+          <code class="flow-cmd">bedstone verify</code>
           <p>
-            Apps fetch just the file prefix they need over HTTP with <code>ETag</code> caching, or
-            export a single <code>.ndjson</code> bundle and verify the entire approval chain
-            offline.
+            Fetch a single path prefix over HTTP with <code>ETag</code> caching, or export one
+            <code>.ndjson</code> bundle and verify every signature and approval offline.
           </p>
         </div>
       </div>
@@ -143,114 +123,97 @@ VERIFIED bedstone:8f3c91a0...
 
     <section class="landing-section" id="examples">
       <div class="section-header">
-        <span class="section-kicker">What you use it for</span>
-        <h2>Built for multi-agent and human-in-the-loop workflows</h2>
-        <p>
-          Use Bedstone when multiple automated workers and people read and update versioned files,
-          and you need cryptographic proof of who proposed and who approved every change.
-        </p>
+        <h2>Common workflows</h2>
       </div>
 
       <div class="scenario-grid">
         <a class="scenario-card" href="/examples/#agent-proposals">
-          <span class="scenario-tag">Example 01</span>
           <h3>Sandboxed agent proposals</h3>
           <p>
-            Mint a 30-minute key restricted to <code>prompts/</code> or <code>services/api/</code>.
-            Fifty parallel agents can stage competing updates and review notes without ever holding
-            a key that can alter <code>main</code>.
+            Mint a 30-minute certificate restricted to <code>prompts/</code>. Parallel agents stage
+            competing updates and evaluation notes without holding a key that can change
+            <code>main</code>.
           </p>
-          <span class="scenario-link">Walk through delegated staging →</span>
+          <span class="scenario-link">Delegated staging walkthrough →</span>
         </a>
 
         <a class="scenario-card" href="/examples/#partial-hydration">
-          <span class="scenario-tag">Example 02</span>
-          <h3>Fast prefix reads without git clone</h3>
+          <h3>Selective HTTP prefix reads</h3>
           <p>
-            A Worker checks whether <code>main</code> changed in 567 bytes (<code>GET /refs</code>),
-            then fetches only <code>config/billing/</code> inline in one HTTP call—or searches
-            across files and tickets with SQLite FTS5.
+            Poll <code>GET /refs</code> in 567 bytes, fetch only <code>services/billing/</code>
+            inline in a single request, or search across files and tickets with SQLite FTS5.
           </p>
-          <span class="scenario-link">See HTTP hydration queries →</span>
+          <span class="scenario-link">HTTP hydration queries →</span>
         </a>
 
         <a class="scenario-card" href="/examples/#offline-bundles">
-          <span class="scenario-tag">Example 03</span>
-          <h3>Tamper-evident release bundles</h3>
+          <h3>Offline release bundles</h3>
           <p>
-            Package a release tree together with its review tickets, security approvals, and signer
-            policy into one <code>.ndjson</code> file. Deployers verify the bundle offline before
-            applying changes.
+            Package a file tree together with its review tickets, security approvals, and signer
+            policy into one <code>.ndjson</code> file that deployers verify with zero network
+            access.
           </p>
-          <span class="scenario-link">See offline bundle verification →</span>
+          <span class="scenario-link">Bundle verification guide →</span>
         </a>
       </div>
     </section>
 
     <section class="landing-section" id="try-locally">
       <div class="section-header">
-        <span class="section-kicker">Try it locally</span>
-        <h2>From empty folder to verified bundle in five commands</h2>
+        <h2>Run locally in five commands</h2>
         <p>
-          You do not need a Cloudflare account to start. The <code>bedstone</code> CLI runs
-          locally in any directory using Node 24+ built-in WebCrypto, and uses the exact same
-          signed format when you later point <code>--remote</code> at a Cloudflare Worker.
+          The <code>bedstone</code> CLI runs in any local directory on Node 24+ or Bun with zero
+          external npm dependencies. Use the exact same commands with <code>--remote</code> when
+          you connect a Cloudflare Worker.
         </p>
       </div>
 
       <div class="demo-grid">
-        <CodeBlock label="Terminal — local workflow" code={localDemoCommands} />
-        <CodeBlock label="Output (abbreviated digests)" code={localDemoOutput} />
+        <CodeBlock label="Local terminal commands" code={localDemoCommands} />
+        <CodeBlock label="CLI output" code={localDemoOutput} />
       </div>
 
       <div class="link-row">
-        <a class="text-link" href="/quickstart/">Full installation &amp; setup guide →</a>
+        <a class="text-link" href="/quickstart/">Install and run the full quickstart →</a>
         <a class="text-link" href="/cli/">Browse all CLI commands →</a>
       </div>
     </section>
 
     <section class="landing-section" id="setup-modes">
       <div class="section-header">
-        <span class="section-kicker">How to set it up</span>
-        <h2>Start in a local folder, self-host on Cloudflare when ready</h2>
-        <p>
-          Bedstone ships as three small TypeScript packages that share one repository format. Pick
-          the setup that matches where you are running.
-        </p>
+        <h2>Local files or self-hosted on Cloudflare</h2>
       </div>
 
       <div class="mode-grid">
         <div class="mode-card">
-          <span class="pkg-badge">@bedstone/cli + @bedstone/core</span>
-          <h3>Local directories, CI &amp; offline verifiers</h3>
+          <h3>Local directories and CI</h3>
           <p>
-            Store repositories on disk under <code>.bedstone/</code> or pass single-file
-            <code>.ndjson</code> bundles between build steps and air-gapped environments.
+            <code>@bedstone/cli</code> and <code>@bedstone/core</code> store repositories under
+            <code>.bedstone/</code> on disk and export portable bundles for build pipelines and
+            air-gapped verifiers.
           </p>
           <ul>
-            <li>Zero external npm runtime dependencies; runs on Node 24+ and Bun</li>
-            <li>Local Ed25519 keys saved in <code>.bedstone/keys/</code> (mode <code>0600</code>, never exported)</li>
-            <li>Every command supports <code>--json</code> for scripts and agent tool calls</li>
+            <li>Ed25519 keys saved in <code>.bedstone/keys/</code> (mode <code>0600</code>, excluded from exports)</li>
+            <li>Structured <code>--json</code> output on every command for scripts and agent tools</li>
           </ul>
           <div class="mode-cta">
-            <a class="inline-link" href="/quickstart/">Start with the local quickstart →</a>
+            <a class="inline-link" href="/quickstart/">Open local quickstart →</a>
           </div>
         </div>
 
         <div class="mode-card">
-          <span class="pkg-badge">@bedstone/cloudflare</span>
-          <h3>Shared repositories on Cloudflare Workers</h3>
+          <h3>Cloudflare Workers and R2</h3>
           <p>
-            Deploy a tiny Worker in your own Cloudflare account that routes each repository to its
-            own SQLite Durable Object with R2 spillover for large files.
+            <code>@bedstone/cloudflare</code> runs one SQLite Durable Object
+            (<code>BedstoneDO</code>) per repository inside your own Cloudflare account.
           </p>
           <ul>
-            <li>Files <code>&lt;= 64 KiB</code> stored inline in SQLite with full-text FTS5 search</li>
-            <li>Files <code>&gt; 64 KiB</code> stored in R2 and SHA-256 verified on every read</li>
-            <li>Short-lived <code>bst1</code> bearer tokens for network access + full signature checks on write</li>
+            <li>Files up to 64 KiB stored inline in SQLite with FTS5 full-text search</li>
+            <li>Larger files stored in R2 and SHA-256 verified on every read</li>
+            <li>Scoped <code>bst1</code> bearer tokens at the HTTP boundary plus signature checks on write</li>
           </ul>
           <div class="mode-cta">
-            <a class="inline-link" href="/deploy/">Follow the Cloudflare deploy guide →</a>
+            <a class="inline-link" href="/deploy/">Open Cloudflare deploy guide →</a>
           </div>
         </div>
       </div>
@@ -258,49 +221,47 @@ VERIFIED bedstone:8f3c91a0...
 
     <section class="landing-section" id="when-to-use">
       <div class="section-header">
-        <span class="section-kicker">Choosing the right tool</span>
-        <h2>Where Bedstone fits alongside Git and object storage</h2>
+        <h2>Choosing between Bedstone, Git, and object storage</h2>
       </div>
 
       <div class="fit-grid">
         <div class="fit-card fit-card-primary">
-          <h3>Use Bedstone when…</h3>
+          <h3>Bedstone</h3>
           <p>
-            Automated agents, services, and reviewers propose and approve versioned files, and you
-            want portable proof of <em>who authorized each change</em>—not just file hashes—hosted
-            in a single Cloudflare Worker.
+            Best when automated agents, services, and reviewers propose and approve versioned files
+            and you need portable cryptographic proof of who authorized each change alongside file
+            hashes.
           </p>
         </div>
         <div class="fit-card">
-          <h3>Use Git / Cloudflare Artifacts when…</h3>
+          <h3>Git or Cloudflare Artifacts</h3>
           <p>
-            You need standard <code>git clone</code> / <code>git push</code> wire compatibility,
-            developer IDE integrations, or multi-branch source-code merges across large software
-            monorepos.
+            Best when you need standard <code>git clone</code> and <code>git push</code>
+            compatibility, IDE integrations, or multi-branch source-code merges across large
+            software repositories.
           </p>
         </div>
         <div class="fit-card">
-          <h3>Use plain R2 or S3 when…</h3>
+          <h3>Plain R2 or S3</h3>
           <p>
-            You are storing static media, backups, or independent blobs where bucket IAM is enough
-            and you do not need atomic multi-file promotions, diffs, or signed review gates.
+            Best when you store independent blobs, media assets, or backups where bucket IAM is
+            sufficient and you do not need atomic multi-file promotions or review gates.
           </p>
         </div>
       </div>
 
       <div class="link-row">
-        <a class="text-link" href="/compare/">Read the full side-by-side comparison →</a>
+        <a class="text-link" href="/compare/">Compare features side by side →</a>
       </div>
     </section>
 
-    <section class="landing-section" id="under-the-hood">
+    <section class="landing-section" id="reference">
       <div class="try-panel">
         <div>
-          <h2>Want the cryptographic spec and benchmarks?</h2>
+          <h2>Protocol and API specifications</h2>
           <p>
-            All protocol documentation is still here: RFC 8785 canonical JSON manifests, V0–V7
-            parent-policy verification rules, WebAuthn hardware-key gates, TUF anti-rollback
-            checkpoints (3–5 ms p50 non-checkpointed promote on <code>workerd</code>), 17 JSON Schema tool
+            Dive into RFC 8785 canonical JSON manifests, V0–V7 parent-policy verification rules,
+            WebAuthn hardware-key gates, TUF anti-rollback checkpoints, all 17 JSON Schema tool
             contracts, and the adversarial threat model.
           </p>
         </div>

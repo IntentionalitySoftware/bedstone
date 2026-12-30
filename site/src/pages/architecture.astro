@@ -168,7 +168,7 @@ curl -H "Authorization: Bearer $TOKEN" \
     </p>
     <CodeBlock label="@bedstone/cloudflare/tokens" code={tokenSnippet} />
     <div class="guide-callout">
-      <strong>Defense in depth, not the root of trust</strong>
+      <strong>Network admission vs. artifact signatures</strong>
       <p>
         Capability tokens govern network admission and rate-limit isolation at the Worker boundary.
         Even if a <code>promote</code>-scoped bearer token leaks, the attacker still cannot forge
@@ -291,12 +291,12 @@ curl -H "Authorization: Bearer $TOKEN" \
           </tr>
           <tr>
             <td><code>POST /artifacts</code></td>
-            <td><code>stage</code> | <code>append</code> | <code>promote</code></td>
+            <td><code>stage</code>, <code>append</code>, <code>promote</code></td>
             <td>Submits any signed artifact; enforces live host clock window &amp; active policy head.</td>
           </tr>
           <tr>
             <td><code>PUT /blobs</code></td>
-            <td><code>stage</code> | <code>append</code> | <code>promote</code></td>
+            <td><code>stage</code>, <code>append</code>, <code>promote</code></td>
             <td>Pre-uploads raw binary blobs (inline &lt;= 64 KiB, R2 &gt; 64 KiB) with optional <code>?sha256=</code> check.</td>
           </tr>
           <tr>
@@ -365,8 +365,8 @@ curl -H "Authorization: Bearer $TOKEN" \
             <td>Triggers immediate stage garbage collection using the DO's authoritative clock.</td>
           </tr>
           <tr>
-            <td><code>GET /outbox</code> / <code>POST /drain-outbox</code></td>
-            <td><code>read</code> / <code>promote</code></td>
+            <td><code>GET /outbox</code>, <code>POST /drain-outbox</code></td>
+            <td><code>read</code>, <code>promote</code></td>
             <td>Inspect cursor-paginated pending Claim-Check events or trigger manual queue drain.</td>
           </tr>
           <tr>
