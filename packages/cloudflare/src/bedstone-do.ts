@@ -2442,23 +2442,6 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     if (!boundsRes.ok) return boundsRes;
     const { manifestBytes } = boundsRes.value;
 
-    const digestRes = await digestManifest(
-      artifact as unknown as Record<string, unknown>,
-      this.cryptoPort,
-    );
-    if (!digestRes.ok) return digestRes;
-    const artifactDigest = digestRes.value;
-    trace.artifact = artifact;
-    trace.artifactDigest = artifactDigest;
-    trace.canonicalJson = canonicalJson;
-    trace.ingressBytes = manifestBytes + reqBlobsTotalBytes;
-
-    const existingBedstoneId = this.getInitializedBedstoneIdSync();
-    const targetBedstoneId =
-      artifact.kind === "inception"
-        ? formatBedstoneId(artifactDigest)
-        : existingBedstoneId ?? artifact.bedstone_id;
-
     const pinnedBlobHashes = collectArtifactTreeBlobHashes(artifact);
     if (artifact.kind === "promote" && artifact.tree === undefined) {
       const stageTreeRow = this.sql
@@ -2482,6 +2465,23 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     let ownedReservation: InFlightReservation | null = null;
 
     try {
+      const digestRes = await digestManifest(
+        artifact as unknown as Record<string, unknown>,
+        this.cryptoPort,
+      );
+      if (!digestRes.ok) return digestRes;
+      const artifactDigest = digestRes.value;
+      trace.artifact = artifact;
+      trace.artifactDigest = artifactDigest;
+      trace.canonicalJson = canonicalJson;
+      trace.ingressBytes = manifestBytes + reqBlobsTotalBytes;
+
+      const existingBedstoneId = this.getInitializedBedstoneIdSync();
+      const targetBedstoneId =
+        artifact.kind === "inception"
+          ? formatBedstoneId(artifactDigest)
+          : existingBedstoneId ?? artifact.bedstone_id;
+
       const authRes = await this.authorize({
         token: req.token,
         requiredScope: requiredScopeForArtifactKind(artifact.kind),

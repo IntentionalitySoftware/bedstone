@@ -1388,7 +1388,10 @@ describe("Security Review #2 Regressions (@bedstone/cloudflare, BEDS-11)", () =>
       ttl_ms: 100,
     };
     const s1 = { ...s1U, signatures: [await mustSignEd25519(repo.agent, "agent", s1U)] };
-    expect((await repo.stub.submitArtifact({ artifact: s1, blobs: shared.blobs, token: repo.agentToken, nowMs: t0 + 10 })).ok).toBe(true);
+    const s1Res = await repo.stub.submitArtifact({ artifact: s1, blobs: shared.blobs, token: repo.agentToken, nowMs: t0 + 10 });
+    expect(s1Res.ok).toBe(true);
+    if (!s1Res.ok) return;
+    const s1Digest = s1Res.value.digest;
 
     // Pre-upload 4 R2 blobs so verifying s2 performs real async R2 I/O
     const files: Record<string, Uint8Array | string> = { "a-shared.md": "shared inline blob protected across concurrent GC" };
@@ -1413,14 +1416,33 @@ describe("Security Review #2 Regressions (@bedstone/cloudflare, BEDS-11)", () =>
     };
     const s2 = { ...s2U, signatures: [await mustSignEd25519(repo.agent, "agent", s2U)] };
 
-    // Inject 20ms latency into R2 get to force interleaving between POST /artifacts and POST /gc-stages
+    // (a) Deterministic overlap: trigger HTTP POST /gc-stages while POST /artifacts is mid-verification holding inFlightBlobs
     await runInDurableObject(repo.stub, async (instance: any) => {
       const realBucket = instance.env.BEDSTONE_BLOBS;
+      const overlap = {
+        triggered: false,
+        pinCountDuringOverlap: 0,
+        gcStatus: 0,
+        gcJson: null as any,
+      };
+      instance.__m5RealBucket = realBucket;
+      instance.__m5Overlap = overlap;
       const wrapped = new Proxy(realBucket, {
         get(target: any, prop: any) {
           if (prop === "get") {
             return async (k: string, ...rest: any[]) => {
-              await scheduler.wait(20);
+              if (!overlap.triggered) {
+                overlap.triggered = true;
+                overlap.pinCountDuringOverlap = instance.inFlightBlobs.get(sharedSha) ?? 0;
+                const gcHttpRes = await instance.fetch(
+                  new Request("https://bedstone.test/gc-stages", {
+                    method: "POST",
+                    headers: { authorization: `Bearer ${repo.token}` },
+                  }),
+                );
+                overlap.gcStatus = gcHttpRes.status;
+                overlap.gcJson = await gcHttpRes.json();
+              }
               return target.get(k, ...rest);
             };
           }
@@ -1431,23 +1453,208 @@ describe("Security Review #2 Regressions (@bedstone/cloudflare, BEDS-11)", () =>
       instance.env = { ...instance.env, BEDSTONE_BLOBS: wrapped };
     });
 
-    const [subRes, gcRes] = await Promise.all([
-      httpJson("POST", repoKey, "/artifacts", repo.agentToken, { artifact: s2 }),
-      httpJson("POST", repoKey, "/gc-stages", repo.token),
-    ]);
+    const subRes = await httpJson("POST", repoKey, "/artifacts", repo.agentToken, { artifact: s2 });
+    const overlap = await runInDurableObject(repo.stub, (instance: any) => {
+      instance.env = { ...instance.env, BEDSTONE_BLOBS: instance.__m5RealBucket };
+      const out = {
+        ...instance.__m5Overlap,
+        remainingInFlightPins: instance.inFlightBlobs.size as number,
+      };
+      delete instance.__m5RealBucket;
+      delete instance.__m5Overlap;
+      return out;
+    });
+
     expect(subRes.status).toBe(201);
-    expect(gcRes.status).toBe(200);
-    // Shared inline blob must NOT have been deleted by concurrent GC
-    expect(gcRes.json.value.deletedInlineBlobs).not.toContain(sharedSha);
+    expect(overlap.triggered).toBe(true);
+    expect(overlap.pinCountDuringOverlap).toBe(1);
+    expect(overlap.gcStatus).toBe(200);
+    expect(overlap.gcJson.value.deletedStages).toContain(s1Digest);
+    expect(overlap.gcJson.value.deletedInlineBlobs).not.toContain(sharedSha);
+    expect(overlap.remainingInFlightPins).toBe(0);
 
     const blob = await repo.stub.getBlob({ sha256: sharedSha, token: repo.token });
     expect(blob.ok && blob.value !== null).toBe(true);
 
     const rebuild = await repo.stub.verifyAndRebuild({ token: repo.token });
     expect(rebuild.ok).toBe(true);
+    if (rebuild.ok) expect(rebuild.value.divergenceDetected).toBe(false);
     const bundle = await httpJson("GET", repoKey, "/bundle", repo.token);
     expect(bundle.status).toBe(200);
     expect((await offlineVerifyBundle(bundle.text)).ok).toBe(true);
+
+    // (b) submitArtifact pins inFlightBlobs synchronously before its first await (digestManifest)
+    const earlyShared = await makeTreeWithBlobs({ "a-early.md": "pinned synchronously before digestManifest" });
+    const earlySha = earlyShared.tree["a-early.md"]!.sha256;
+    const sEarly1U: StageManifestUnsigned = {
+      format: 1,
+      kind: "stage",
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.incDigest,
+      stage_id: "expiring-early-pin",
+      base_commit: repo.incDigest,
+      parents: [repo.incDigest],
+      signed_at: t0 + 20,
+      tree: earlyShared.tree,
+      tree_digest: earlyShared.treeDigest,
+      summary: "expiring-early-pin",
+      ttl_ms: 100,
+    };
+    const sEarly1 = { ...sEarly1U, signatures: [await mustSignEd25519(repo.agent, "agent", sEarly1U)] };
+    const sEarly1Res = await repo.stub.submitArtifact({ artifact: sEarly1, blobs: earlyShared.blobs, token: repo.agentToken, nowMs: t0 + 20 });
+    expect(sEarly1Res.ok).toBe(true);
+    if (!sEarly1Res.ok) return;
+    const sEarly1Digest = sEarly1Res.value.digest;
+
+    const sEarly2U: StageManifestUnsigned = {
+      format: 1,
+      kind: "stage",
+      bedstone_id: repo.bedstoneId,
+      policy_ref: repo.incDigest,
+      stage_id: "permanent-early-pin",
+      base_commit: repo.incDigest,
+      parents: [repo.incDigest],
+      signed_at: t0 + 600,
+      tree: earlyShared.tree,
+      tree_digest: earlyShared.treeDigest,
+      summary: "permanent-early-pin",
+    };
+    const sEarly2 = { ...sEarly2U, signatures: [await mustSignEd25519(repo.agent, "agent", sEarly2U)] };
+
+    const earlyOutcome = await runInDurableObject(repo.stub, async (instance: any) => {
+      const submitPromise = instance.submitArtifact({ artifact: sEarly2, token: repo.agentToken });
+      const pinBeforeFirstAwait = instance.inFlightBlobs.get(earlySha) ?? 0;
+      const gcPromise = instance.gcStages({ token: repo.token });
+      const [sRes, gRes] = await Promise.all([submitPromise, gcPromise]);
+      return {
+        pinBeforeFirstAwait,
+        submitOk: sRes.ok,
+        gcOk: gRes.ok,
+        deletedStages: gRes.ok ? gRes.value.deletedStages : [],
+        deletedInlineBlobs: gRes.ok ? gRes.value.deletedInlineBlobs : [],
+        remainingInFlightPins: instance.inFlightBlobs.size as number,
+      };
+    });
+    expect(earlyOutcome.pinBeforeFirstAwait).toBe(1);
+    expect(earlyOutcome.submitOk).toBe(true);
+    expect(earlyOutcome.gcOk).toBe(true);
+    expect(earlyOutcome.deletedStages).toContain(sEarly1Digest);
+    expect(earlyOutcome.deletedInlineBlobs).not.toContain(earlySha);
+    expect(earlyOutcome.remainingInFlightPins).toBe(0);
+
+    // (c) Re-check inside transactionSync: if an inline blob vanishes after verification before commit, fail closed with 422
+    const repoKey2 = "reg2-m5-fail-closed";
+    const repo2 = await setupRepo(repoKey2, t0, ["read", "stage", "append", "promote"], 600_000);
+    const vanishBytes = new TextEncoder().encode("inline blob deleted between verify and transactionSync");
+    const putVanish = await repo2.stub.putBlob({ bytes: vanishBytes, token: repo2.agentToken });
+    expect(putVanish.ok).toBe(true);
+    const r2Big = new Uint8Array(80_000).fill(0x55);
+    expect((await repo2.stub.putBlob({ bytes: r2Big, token: repo2.agentToken })).ok).toBe(true);
+    const vanishTree = await makeTreeWithBlobs({ "a-vanish.md": vanishBytes, "r0.bin": r2Big });
+    const vanishSha = vanishTree.tree["a-vanish.md"]!.sha256;
+    const sVanishU: StageManifestUnsigned = {
+      format: 1,
+      kind: "stage",
+      bedstone_id: repo2.bedstoneId,
+      policy_ref: repo2.incDigest,
+      stage_id: "vanish-before-tx",
+      base_commit: repo2.incDigest,
+      parents: [repo2.incDigest],
+      signed_at: t0 + 700,
+      tree: vanishTree.tree,
+      tree_digest: vanishTree.treeDigest,
+      summary: "vanish-before-tx",
+    };
+    const sVanish = { ...sVanishU, signatures: [await mustSignEd25519(repo2.agent, "agent", sVanishU)] };
+
+    await runInDurableObject(repo2.stub, (instance: any, state: any) => {
+      const realBucket = instance.env.BEDSTONE_BLOBS;
+      let deleted = false;
+      instance.__m5RealBucket = realBucket;
+      const wrapped = new Proxy(realBucket, {
+        get(target: any, prop: any) {
+          if (prop === "get") {
+            return async (k: string, ...rest: any[]) => {
+              if (!deleted) {
+                deleted = true;
+                state.storage.sql.exec("DELETE FROM inline_blobs WHERE sha256 = ?", vanishSha);
+              }
+              return target.get(k, ...rest);
+            };
+          }
+          const v = target[prop];
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+      instance.env = { ...instance.env, BEDSTONE_BLOBS: wrapped };
+    });
+
+    const vanishRes = await httpJson("POST", repoKey2, "/artifacts", repo2.agentToken, { artifact: sVanish });
+    const vanishPinsAfter = await runInDurableObject(repo2.stub, (instance: any) => {
+      instance.env = { ...instance.env, BEDSTONE_BLOBS: instance.__m5RealBucket };
+      delete instance.__m5RealBucket;
+      return instance.inFlightBlobs.size as number;
+    });
+    expect(vanishRes.status).toBe(422);
+    expect(vanishRes.json.ok).toBe(false);
+    expect(vanishRes.json.error.code).toBe("DigestMismatch");
+    expect(vanishRes.json.error.message).toContain("at commit time");
+    expect(vanishPinsAfter).toBe(0);
+
+    // (d) When POST /gc-stages finishes before POST /artifacts enters, submitArtifact fails closed with 422 and commits zero dangling refs
+    const goneTree = await makeTreeWithBlobs({ "a-gone.md": "deleted by earlier gc-stages" });
+    const goneSha = goneTree.tree["a-gone.md"]!.sha256;
+    const sGoneExpU: StageManifestUnsigned = {
+      format: 1,
+      kind: "stage",
+      bedstone_id: repo2.bedstoneId,
+      policy_ref: repo2.incDigest,
+      stage_id: "expiring-before-submit",
+      base_commit: repo2.incDigest,
+      parents: [repo2.incDigest],
+      signed_at: t0 + 10,
+      tree: goneTree.tree,
+      tree_digest: goneTree.treeDigest,
+      summary: "expiring-before-submit",
+      ttl_ms: 100,
+    };
+    const sGoneExp = { ...sGoneExpU, signatures: [await mustSignEd25519(repo2.agent, "agent", sGoneExpU)] };
+    const sGoneExpRes = await repo2.stub.submitArtifact({ artifact: sGoneExp, blobs: goneTree.blobs, token: repo2.agentToken, nowMs: t0 + 10 });
+    expect(sGoneExpRes.ok).toBe(true);
+    if (!sGoneExpRes.ok) return;
+
+    const gcFirstRes = await httpJson("POST", repoKey2, "/gc-stages", repo2.token);
+    expect(gcFirstRes.status).toBe(200);
+    expect(gcFirstRes.json.value.deletedStages).toContain(sGoneExpRes.value.digest);
+    expect(gcFirstRes.json.value.deletedInlineBlobs).toContain(goneSha);
+
+    const sAfterGcU: StageManifestUnsigned = {
+      format: 1,
+      kind: "stage",
+      bedstone_id: repo2.bedstoneId,
+      policy_ref: repo2.incDigest,
+      stage_id: "after-gc-dangling",
+      base_commit: repo2.incDigest,
+      parents: [repo2.incDigest],
+      signed_at: t0 + 800,
+      tree: goneTree.tree,
+      tree_digest: goneTree.treeDigest,
+      summary: "after-gc-dangling",
+    };
+    const sAfterGc = { ...sAfterGcU, signatures: [await mustSignEd25519(repo2.agent, "agent", sAfterGcU)] };
+    const afterGcRes = await httpJson("POST", repoKey2, "/artifacts", repo2.agentToken, { artifact: sAfterGc });
+    expect(afterGcRes.status).toBe(422);
+    expect(afterGcRes.json.ok).toBe(false);
+    expect(afterGcRes.json.error.code).toBe("DigestMismatch");
+
+    const st2 = await httpJson("GET", repoKey2, "/state", repo2.token);
+    expect(Object.keys(st2.json.value.stages)).toHaveLength(0);
+    const rebuild2 = await repo2.stub.verifyAndRebuild({ token: repo2.token });
+    expect(rebuild2.ok).toBe(true);
+    if (rebuild2.ok) expect(rebuild2.value.divergenceDetected).toBe(false);
+    const bundle2 = await httpJson("GET", repoKey2, "/bundle", repo2.token);
+    expect(bundle2.status).toBe(200);
+    expect((await offlineVerifyBundle(bundle2.text)).ok).toBe(true);
   });
 
   it("L-2 (POC-W7): streaming GET /bundle pins inline blobs across both passes so concurrent GC cannot corrupt the stream", async () => {
