@@ -1274,17 +1274,44 @@ describe("Phase 3: Per-repo scoped approval gates, approval-backed promote & gat
       policy: lockoutPolicy,
       reason: "Attempt lockout",
     };
+    // V02-05: Temporal satisfiability at policy.signed_at rejects policies whose gate has 0 active signers
     const stewardLockoutRes = await verifyArtifact({
       artifact: { ...lockoutU, signatures: [await mustSignEd25519(steward, "steward", lockoutU)] },
       state: stateA,
     });
     expect(stewardLockoutRes.ok).toBe(false);
     if (!stewardLockoutRes.ok) {
-      expect(stewardLockoutRes.error.code).toBe("InsufficientRole");
+      expect(stewardLockoutRes.error.code).toBe("InvalidManifest");
+    }
+
+    const founderUnsatRes = await verifyArtifact({
+      artifact: { ...lockoutU, signatures: [await mustSignEd25519(founder, "founder", lockoutU)] },
+      state: stateA,
+    });
+    expect(founderUnsatRes.ok).toBe(false);
+    if (!founderUnsatRes.ok) {
+      expect(founderUnsatRes.error.code).toBe("InvalidManifest");
+    }
+
+    // Revoking fin-active while removing the gate (non-monotonic policy change) is blocked for steward (InsufficientRole) but allowed for founder
+    const founderRepairU: PolicyManifestUnsigned = {
+      ...lockoutU,
+      policy: {
+        ...lockoutPolicy,
+        approvalGates: [],
+      },
+    };
+    const stewardNonMonotonicRes = await verifyArtifact({
+      artifact: { ...founderRepairU, signatures: [await mustSignEd25519(steward, "steward", founderRepairU)] },
+      state: stateA,
+    });
+    expect(stewardNonMonotonicRes.ok).toBe(false);
+    if (!stewardNonMonotonicRes.ok) {
+      expect(stewardNonMonotonicRes.error.code).toBe("InsufficientRole");
     }
 
     const founderPolicyRes = await verifyArtifact({
-      artifact: { ...lockoutU, signatures: [await mustSignEd25519(founder, "founder", lockoutU)] },
+      artifact: { ...founderRepairU, signatures: [await mustSignEd25519(founder, "founder", founderRepairU)] },
       state: stateA,
     });
     expect(founderPolicyRes.ok).toBe(true);

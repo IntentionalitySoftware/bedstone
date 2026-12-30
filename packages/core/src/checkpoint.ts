@@ -73,9 +73,11 @@ export type PermanentNonBranchInput =
   | readonly { readonly kind: ArtifactKind; readonly digest: string }[];
 
 /**
- * Computes SHA-256 of canonical RFC 8785 JCS sorted array of digests of all
+ * Computes SHA-256 of canonical RFC 8785 JCS log-ordered array of digests of all
  * permanent non-branch artifacts (ticket_delta, note, alert, approval).
- * Deliberately excludes GC-able unpromoted stage artifacts.
+ * Preserves append-only log sequence order (never sorted alphabetically) and
+ * deliberately excludes GC-able unpromoted stage artifacts so gcStages() never
+ * alters the ordered permanent prefix.
  */
 export async function computePermanentNonBranchDigest(
   stateOrEntries: PermanentNonBranchInput,
@@ -94,7 +96,6 @@ export async function computePermanentNonBranchDigest(
       digests.push(item.digest);
     }
   }
-  digests.sort(compareUtf16CodeUnits);
   const jcsRes = canonicalizeJcs(digests);
   if (!jcsRes.ok) {
     return jcsRes;
@@ -104,6 +105,137 @@ export async function computePermanentNonBranchDigest(
     digest,
     count: digests.length,
   });
+}
+
+function isAncestorOrEqual(
+  artifactByDigest: Readonly<Record<string, VerifiedArtifactEntry>>,
+  headDigest: string,
+  targetDigest: string,
+): boolean {
+  if (getOwn(artifactByDigest, headDigest) === undefined) {
+    return false;
+  }
+  if (headDigest === targetDigest) {
+    return true;
+  }
+  const visited = new Set<string>([headDigest]);
+  const stack: string[] = [headDigest];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    const entry = getOwn(artifactByDigest, current);
+    if (!entry || entry.artifact.kind === "inception") {
+      continue;
+    }
+    for (const parent of entry.artifact.parents) {
+      if (parent === targetDigest) {
+        return getOwn(artifactByDigest, targetDigest) !== undefined;
+      }
+      if (!visited.has(parent)) {
+        visited.add(parent);
+        stack.push(parent);
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Pure extension-proof TUF pin verification: proves that `state` strictly extends
+ * `pin` without rolling back active policy, rolling back or deleting any pinned ref,
+ * or truncating/omitting/substituting/reordering any pinned permanent non-branch artifact.
+ */
+export async function verifyStateExtendsPin(
+  state: VerifiedRepoState,
+  pin: PinnedCheckpoint,
+  cryptoPort?: CryptoPort,
+): Promise<Result<void, BedstoneError>> {
+  const pinVal = validatePinnedCheckpoint(pin, "$.pinnedCheckpoint");
+  if (!pinVal.ok) return pinVal;
+  const validatedPin = pinVal.value;
+
+  if (validatedPin.bedstoneId !== state.bedstoneId) {
+    return err({
+      code: "BindingMismatch",
+      message: `Pinned checkpoint belongs to repository "${validatedPin.bedstoneId}", expected "${state.bedstoneId}"`,
+      field: "pinnedCheckpoint.bedstoneId",
+      expected: validatedPin.bedstoneId,
+      actual: state.bedstoneId,
+    });
+  }
+
+  if (
+    !isAncestorOrEqual(
+      state.artifactByDigest,
+      state.activePolicyDigest,
+      validatedPin.activePolicyDigest,
+    )
+  ) {
+    return err({
+      code: "HeadMismatch",
+      message: `Active policy rollback detected: pinned activePolicyDigest "${validatedPin.activePolicyDigest}" is not an ancestor of "${state.activePolicyDigest}"`,
+      expectedHead: validatedPin.activePolicyDigest,
+      actualParent: state.activePolicyDigest,
+    });
+  }
+
+  for (const [refName, pinnedHead] of Object.entries(validatedPin.refs)) {
+    const currentHead = getOwn(state.refs, refName);
+    if (currentHead === undefined) {
+      return err({
+        code: "HeadMismatch",
+        message: `Pinned ref "${refName}" (head "${pinnedHead}") is missing from verified repository state`,
+        ref: refName,
+        expectedHead: pinnedHead,
+      });
+    }
+    if (!isAncestorOrEqual(state.artifactByDigest, currentHead, pinnedHead)) {
+      return err({
+        code: "HeadMismatch",
+        message: `Ref "${refName}" rollback detected: pinned head "${pinnedHead}" is not an ancestor of current head "${currentHead}"`,
+        ref: refName,
+        expectedHead: pinnedHead,
+        actualParent: currentHead,
+      });
+    }
+  }
+
+  const orderedPermanentDigests: string[] = [];
+  for (const entry of state.artifacts) {
+    if (PERMANENT_NON_BRANCH_KIND_SET.has(entry.artifact.kind)) {
+      orderedPermanentDigests.push(entry.digest);
+    }
+  }
+  if (orderedPermanentDigests.length < validatedPin.permanentNonBranchCount) {
+    return err({
+      code: "HeadMismatch",
+      message: `Permanent non-branch artifact log truncated: verified state has ${orderedPermanentDigests.length} permanent artifact(s), fewer than pinned count ${validatedPin.permanentNonBranchCount}`,
+      expectedHead: String(validatedPin.permanentNonBranchCount),
+      actualParent: String(orderedPermanentDigests.length),
+    });
+  }
+
+  const prefix = orderedPermanentDigests.slice(
+    0,
+    validatedPin.permanentNonBranchCount,
+  );
+  const prefixJcs = canonicalizeJcs(prefix);
+  if (!prefixJcs.ok) return prefixJcs;
+  const prefixDigest = await sha256Hex(
+    prefixJcs.value,
+    cryptoPort ?? createWebCryptoPort(),
+  );
+  if (prefixDigest !== validatedPin.permanentNonBranchDigest) {
+    return err({
+      code: "DigestMismatch",
+      message:
+        "Verified permanent non-branch artifact prefix does not extend pinned permanentNonBranchDigest (omission, substitution, or reordering detected)",
+      expected: validatedPin.permanentNonBranchDigest,
+      actual: prefixDigest,
+      target: "permanent_non_branch_digest",
+    });
+  }
+
+  return ok(undefined);
 }
 
 /**
@@ -296,6 +428,7 @@ export interface VerifyCheckpointOptions {
   readonly clockNow?: number;
   readonly expectedOrigin?: string;
   readonly ports?: Partial<BedstonePorts>;
+  readonly requireTimestampProof?: boolean;
   readonly verifyTimestampProof?: (
     proof: CheckpointTimestampProof,
     checkpointDigest: string,
@@ -634,9 +767,23 @@ export async function verifyCheckpoint(
         actual: checkpoint.prev_checkpoint_digest,
       });
     }
+    const extRes = await verifyStateExtendsPin(state, pin, cryptoPort);
+    if (!extRes.ok) return extRes;
   }
 
   // 6. Optional injected timestamp proof verification hook (zero network calls in @bedstone/core)
+  if (
+    options?.requireTimestampProof === true &&
+    checkpoint.timestamp_proof === undefined
+  ) {
+    return err({
+      code: "BindingMismatch",
+      message:
+        "Checkpoint omits timestamp_proof, which is required by requireTimestampProof",
+      artifactDigest: checkpointDigest,
+      field: "timestamp_proof",
+    });
+  }
   if (
     checkpoint.timestamp_proof !== undefined &&
     options?.verifyTimestampProof !== undefined
@@ -648,6 +795,16 @@ export async function verifyCheckpoint(
     if (!tsRes.ok) return tsRes;
   }
 
+  const nextPinRefs: Record<string, string> = {};
+  for (const [r, d] of Object.entries(state.refs)) {
+    Object.defineProperty(nextPinRefs, r, {
+      value: d,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+
   return ok({
     checkpointDigest,
     checkpoint,
@@ -655,6 +812,10 @@ export async function verifyCheckpoint(
       bedstoneId: state.bedstoneId,
       checkpointVersion: checkpoint.checkpoint_version,
       checkpointDigest,
+      activePolicyDigest: state.activePolicyDigest,
+      refs: nextPinRefs,
+      permanentNonBranchCount: permRes.value.count,
+      permanentNonBranchDigest: permRes.value.digest,
     },
     verifiedSigners: Array.from(verifiedSignerIds),
   });

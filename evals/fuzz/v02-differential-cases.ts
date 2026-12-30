@@ -2185,7 +2185,15 @@ export async function generateV02DifferentialCases(
   }) as { ok: true; value: CheckpointUnsigned }).value;
   const cpV1 = (await signCheckpoint(cpV1Unsigned, "host-cp-1", hostCp1.privateKey) as { ok: true; value: SignedCheckpoint }).value;
   const cpV1Digest = (await computeCheckpointDigest(cpV1) as { ok: true; value: string }).value;
-  const pinV1: PinnedCheckpoint = { bedstoneId, checkpointVersion: 1, checkpointDigest: cpV1Digest };
+  const pinV1: PinnedCheckpoint = {
+    bedstoneId,
+    checkpointVersion: 1,
+    checkpointDigest: cpV1Digest,
+    activePolicyDigest: cpV1Unsigned.active_policy_digest,
+    refs: cpV1Unsigned.refs,
+    permanentNonBranchCount: cpV1Unsigned.permanent_non_branch_count,
+    permanentNonBranchDigest: cpV1Unsigned.permanent_non_branch_digest,
+  };
 
   const cpV2Unsigned = (await buildUnsignedCheckpoint(stateV2, {
     checkpointVersion: 2,
@@ -2195,7 +2203,15 @@ export async function generateV02DifferentialCases(
   }) as { ok: true; value: CheckpointUnsigned }).value;
   const cpV2 = (await signCheckpoint(cpV2Unsigned, "host-cp-1", hostCp1.privateKey) as { ok: true; value: SignedCheckpoint }).value;
   const cpV2Digest = (await computeCheckpointDigest(cpV2) as { ok: true; value: string }).value;
-  const pinV2: PinnedCheckpoint = { bedstoneId, checkpointVersion: 2, checkpointDigest: cpV2Digest };
+  const pinV2: PinnedCheckpoint = {
+    bedstoneId,
+    checkpointVersion: 2,
+    checkpointDigest: cpV2Digest,
+    activePolicyDigest: cpV2Unsigned.active_policy_digest,
+    refs: cpV2Unsigned.refs,
+    permanentNonBranchCount: cpV2Unsigned.permanent_non_branch_count,
+    permanentNonBranchDigest: cpV2Unsigned.permanent_non_branch_digest,
+  };
 
   pushCp("checkpoint-v1-valid", {
     op: "verify_checkpoint",

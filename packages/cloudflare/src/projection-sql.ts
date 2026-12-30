@@ -1380,7 +1380,7 @@ export function readDerivedProjectionSync(
         algorithm: string | null;
         device_bound: number;
         created_at: number;
-      }>("SELECT * FROM approvals ORDER BY rowid ASC")
+      }>("SELECT ap.digest, ap.policy_ref, ap.target_digest, ap.decision, ap.scope, ap.comment, ap.approver_ids_json, ap.algorithm, ap.device_bound, ap.created_at FROM approvals ap JOIN artifacts a ON a.digest = ap.digest ORDER BY a.seq ASC")
       .toArray()) {
       if (ap.algorithm !== "ed25519" && ap.algorithm !== "webauthn-es256") {
         approvalsCorrupt = true;

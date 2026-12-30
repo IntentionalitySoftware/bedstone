@@ -46,6 +46,11 @@ export function buildClaimCheckEvent(params: {
   readonly digest: string;
   readonly artifact: SignedArtifact;
   readonly actorKeyId: string;
+  readonly delegation?: {
+    readonly issuerId: string;
+    readonly delegateId: string;
+    readonly certDigest: string;
+  };
 }): ClaimCheckEvent {
   const ref = extractArtifactRef(params.artifact);
   return {
@@ -55,6 +60,7 @@ export function buildClaimCheckEvent(params: {
     kind: params.artifact.kind,
     ...(ref !== undefined ? { ref } : {}),
     actorKeyId: params.actorKeyId,
+    ...(params.delegation !== undefined ? { delegation: params.delegation } : {}),
     summary: buildArtifactSummary(params.artifact),
     occurredAt: params.artifact.signed_at,
   };
@@ -88,6 +94,7 @@ export type OutboxRow = {
   readonly kind: string;
   readonly ref: string | null;
   readonly actor_key_id: string;
+  readonly delegation_json?: string | null;
   readonly summary: string;
   readonly occurred_at: number;
   readonly delivered_at: number | null;
@@ -97,6 +104,35 @@ export type OutboxRow = {
 };
 
 export function outboxRowToClaimCheck(row: OutboxRow): ClaimCheckEvent {
+  let delegation:
+    | {
+        readonly issuerId: string;
+        readonly delegateId: string;
+        readonly certDigest: string;
+      }
+    | undefined;
+  if (typeof row.delegation_json === "string" && row.delegation_json.length > 0) {
+    try {
+      const parsed = JSON.parse(row.delegation_json) as {
+        issuerId?: unknown;
+        delegateId?: unknown;
+        certDigest?: unknown;
+      };
+      if (
+        typeof parsed.issuerId === "string" &&
+        typeof parsed.delegateId === "string" &&
+        typeof parsed.certDigest === "string"
+      ) {
+        delegation = {
+          issuerId: parsed.issuerId,
+          delegateId: parsed.delegateId,
+          certDigest: parsed.certDigest,
+        };
+      }
+    } catch {
+      // Ignore malformed legacy delegation_json
+    }
+  }
   return {
     bedstoneId: row.bedstone_id,
     seq: row.seq,
@@ -104,6 +140,7 @@ export function outboxRowToClaimCheck(row: OutboxRow): ClaimCheckEvent {
     kind: row.kind as ArtifactKind,
     ...(row.ref !== null ? { ref: row.ref } : {}),
     actorKeyId: row.actor_key_id,
+    ...(delegation !== undefined ? { delegation } : {}),
     summary: row.summary,
     occurredAt: row.occurred_at,
   };

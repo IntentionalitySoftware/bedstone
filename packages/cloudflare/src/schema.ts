@@ -171,6 +171,13 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     tokenize = 'unicode61'
   )`,
 
+  // Explicit tombstones for garbage-collected stage digests (prevents replay of deleted stages)
+  `CREATE TABLE IF NOT EXISTS gc_stage_tombstones (
+    digest TEXT PRIMARY KEY,
+    deleted_at INTEGER NOT NULL,
+    reason TEXT NOT NULL
+  )`,
+
   // Transactional Claim-Check outbox
   `CREATE TABLE IF NOT EXISTS event_outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -180,6 +187,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     kind TEXT NOT NULL,
     ref TEXT,
     actor_key_id TEXT NOT NULL,
+    delegation_json TEXT,
     summary TEXT NOT NULL,
     occurred_at INTEGER NOT NULL,
     delivered_at INTEGER,
@@ -252,6 +260,9 @@ export function initializeSchema(sql: SqlStorage): void {
   }
   if (!outboxCols.includes("dead_lettered_at")) {
     sql.exec("ALTER TABLE event_outbox ADD COLUMN dead_lettered_at INTEGER");
+  }
+  if (!outboxCols.includes("delegation_json")) {
+    sql.exec("ALTER TABLE event_outbox ADD COLUMN delegation_json TEXT");
   }
   const approvalCols = sql
     .exec<{ name: string }>("PRAGMA table_info(approvals)")

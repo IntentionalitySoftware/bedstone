@@ -211,6 +211,8 @@ export async function runPolicyCommand(
       "delegate-max-ttl-ms": { type: "string" },
       "delegate-paths": { type: "string", multiple: true },
       "delegate-refs": { type: "string", multiple: true },
+      "delegate-base-commits": { type: "string", multiple: true },
+      "delegate-max-stage-ttl-ms": { type: "string" },
       "approval-scopes": { type: "string", multiple: true },
       reason: { type: "string" },
       ref: { type: "string" },
@@ -248,15 +250,26 @@ export async function runPolicyCommand(
       1,
     );
     if (!delegateMaxTtlRes.ok) return delegateMaxTtlRes;
+    const delegateMaxStageTtlRes = parseIntFlag(
+      values["delegate-max-stage-ttl-ms"],
+      "delegate-max-stage-ttl-ms",
+      1,
+    );
+    if (!delegateMaxStageTtlRes.ok) return delegateMaxStageTtlRes;
 
     const delegateKindsRaw = parseCommaOrRepeatList(values["delegate-kinds"]);
     const delegatePathsRaw = parseCommaOrRepeatList(values["delegate-paths"]);
     const delegateRefsRaw = parseCommaOrRepeatList(values["delegate-refs"]);
+    const delegateBaseCommitsRaw = parseCommaOrRepeatList(
+      values["delegate-base-commits"],
+    );
     const hasAnyDelegateFlag =
       delegateKindsRaw.length > 0 ||
       delegateMaxTtlRes.value !== undefined ||
       delegatePathsRaw.length > 0 ||
-      delegateRefsRaw.length > 0;
+      delegateRefsRaw.length > 0 ||
+      delegateBaseCommitsRaw.length > 0 ||
+      delegateMaxStageTtlRes.value !== undefined;
 
     let delegationAuthority: DelegationAuthority | undefined;
     if (hasAnyDelegateFlag) {
@@ -289,6 +302,12 @@ export async function runPolicyCommand(
           : {}),
         ...(delegateRefsRaw.length > 0
           ? { allowedTargetRefs: delegateRefsRaw }
+          : {}),
+        ...(delegateBaseCommitsRaw.length > 0
+          ? { allowedBaseCommits: delegateBaseCommitsRaw }
+          : {}),
+        ...(delegateMaxStageTtlRes.value !== undefined
+          ? { maxStageTtlMs: delegateMaxStageTtlRes.value }
           : {}),
       };
       const delVal = validateDelegationAuthority(candidate, "delegation");

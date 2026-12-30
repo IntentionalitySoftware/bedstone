@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import { parseArgs, type ParseArgsConfig } from "node:util";
 import {
+  createFixedClock,
   digestManifest,
   err,
   ok,
@@ -406,7 +407,16 @@ export async function signAndCommitArtifact(input: {
     };
     const localVerify = await verifyArtifact(
       { artifact: signed, state: input.repo.state },
-      { verifyBlobs: true, ports: { blobs: overlayBlobs } },
+      {
+        mode: "live",
+        enforceClockWindow: true,
+        requireActivePolicyHead: true,
+        verifyBlobs: true,
+        ports: {
+          blobs: overlayBlobs,
+          clock: createFixedClock(input.io.now()),
+        },
+      },
     );
     if (!localVerify.ok) {
       return localVerify;

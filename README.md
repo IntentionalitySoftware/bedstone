@@ -35,8 +35,19 @@ Bedstone enforces a strict separation between two kinds of policy:
 pnpm install
 pnpm typecheck
 pnpm build
-pnpm test
-pnpm test:bun
+
+# Test & cross-runtime parity suites
+pnpm test              # Node 24 Vitest (core + CLI)
+pnpm test:cli          # CLI tests only
+pnpm test:cloudflare   # Cloudflare Workers (workerd) Durable Object suite
+pnpm test:bun          # Bun runtime tests + Node/Bun core & CLI byte-parity checks
+
+# Fuzzing, evaluations & benchmarks
+pnpm evals:typecheck   # Typecheck all fuzzers, benchmarks, and workload evals
+pnpm fuzz:smoke        # Quick smoke run across stateful, v0.2, mutation & 3-runtime differential fuzzers
+pnpm fuzz              # Full fuzzing suite (fuzz:stateful, fuzz:v02, fuzz:mutation, fuzz:diff)
+pnpm eval:workloads    # End-to-end Workloads A-D (catalog validation + 11-attack HTTP containment)
+pnpm bench:all         # Core + Workers microbenchmarks (bench, bench:workers)
 ```
 
 ## Security

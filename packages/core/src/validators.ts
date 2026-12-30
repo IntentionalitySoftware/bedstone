@@ -931,7 +931,36 @@ const DELEGATION_AUTHORITY_KEYS = new Set([
   "maxTtlMs",
   "allowedPathPrefixes",
   "allowedTargetRefs",
+  "allowedBaseCommits",
+  "maxStageTtlMs",
 ]);
+
+function requireBaseCommitArray(
+  val: unknown,
+  path: string,
+): Result<readonly string[], BedstoneError> {
+  if (!Array.isArray(val) || val.length === 0) {
+    return invalid("Must be a non-empty array of SHA-256 base commit digests", path);
+  }
+  if (val.length > MAX_DELEGATION_REFS_COUNT) {
+    return invalid(
+      `Must contain at most ${MAX_DELEGATION_REFS_COUNT} base commit digests`,
+      path,
+    );
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (let i = 0; i < val.length; i++) {
+    const dRes = requireSha256Hex(val[i], `${path}[${i}]`);
+    if (!dRes.ok) return dRes;
+    if (seen.has(dRes.value)) {
+      return invalid(`Duplicate base commit digest "${dRes.value}"`, `${path}[${i}]`);
+    }
+    seen.add(dRes.value);
+    out.push(dRes.value);
+  }
+  return ok(out);
+}
 
 export function validateDelegationAuthority(
   val: unknown,
@@ -978,11 +1007,36 @@ export function validateDelegationAuthority(
     allowedTargetRefs = rRes.value;
   }
 
+  let allowedBaseCommits: readonly string[] | undefined;
+  if (val["allowedBaseCommits"] !== undefined) {
+    const bRes = requireBaseCommitArray(
+      val["allowedBaseCommits"],
+      `${path}.allowedBaseCommits`,
+    );
+    if (!bRes.ok) return bRes;
+    allowedBaseCommits = bRes.value;
+  }
+
+  let maxStageTtlMs: number | undefined;
+  if (val["maxStageTtlMs"] !== undefined) {
+    const stRes = requirePosInt(val["maxStageTtlMs"], `${path}.maxStageTtlMs`);
+    if (!stRes.ok) return stRes;
+    if (stRes.value > MAX_STAGE_TTL_MS) {
+      return invalid(
+        `maxStageTtlMs must be <= ${MAX_STAGE_TTL_MS} (1 year)`,
+        `${path}.maxStageTtlMs`,
+      );
+    }
+    maxStageTtlMs = stRes.value;
+  }
+
   return ok({
     allowedKinds: kindsRes.value,
     maxTtlMs: maxTtlRes.value,
     ...(allowedPathPrefixes !== undefined ? { allowedPathPrefixes } : {}),
     ...(allowedTargetRefs !== undefined ? { allowedTargetRefs } : {}),
+    ...(allowedBaseCommits !== undefined ? { allowedBaseCommits } : {}),
+    ...(maxStageTtlMs !== undefined ? { maxStageTtlMs } : {}),
   });
 }
 
@@ -1408,9 +1462,91 @@ export function validateCheckpointPolicy(
   });
 }
 
+/**
+ * Shared canonical helper returning distinct canonical public-key fingerprints of
+ * runtime-capable signers for an ApprovalGate under a policy (and optional timestamp).
+ * Used across validatePolicy, verifyArtifactCore, isMonotonicEmergencyRevocation,
+ * and evaluateSingleApprovalGate so validation, revocation, and runtime cannot drift.
+ */
+export function getEligibleGateSignerFingerprints(
+  policy: Policy,
+  gate: ApprovalGate,
+  atTimestamp?: number,
+): Set<string> {
+  const gateRoles = gate.roles ?? ["approver", "promoter"];
+  const approvalKindRoles = policy.kindRoles?.approval ?? ["approver", "promoter"];
+  const needWebAuthn =
+    gate.requireWebAuthn === true ||
+    gate.deviceBoundOnly === true ||
+    policy.deviceBoundOnly === true;
+  const eligibleFps = new Set<string>();
+  for (const s of Object.values(policy.signers)) {
+    if (s.revoked === true) continue;
+    if (atTimestamp !== undefined) {
+      if (s.revokedAt !== undefined && atTimestamp >= s.revokedAt) continue;
+      if (s.notBefore !== undefined && atTimestamp < s.notBefore) continue;
+      if (s.notAfter !== undefined && atTimestamp > s.notAfter) continue;
+    } else if (
+      s.revokedAt === 0 ||
+      (s.revokedAt !== undefined &&
+        s.notBefore !== undefined &&
+        s.revokedAt <= s.notBefore)
+    ) {
+      continue;
+    }
+    if (!s.roles.some((r) => gateRoles.includes(r))) continue;
+    if (!s.roles.some((r) => approvalKindRoles.includes(r))) continue;
+    if (!s.approvalScopes || !s.approvalScopes.includes(gate.scope)) {
+      continue;
+    }
+    if (needWebAuthn && s.algorithm !== "webauthn-es256") continue;
+    const fpRes = canonicalPublicKeyFingerprint(s.algorithm, s.public_key);
+    if (fpRes.ok) {
+      eligibleFps.add(fpRes.value);
+    }
+  }
+  return eligibleFps;
+}
+
+/**
+ * Shared canonical helper returning distinct canonical public-key fingerprints of
+ * active checkpointPolicy signers under a policy (and optional timestamp).
+ */
+export function getEligibleCheckpointSignerFingerprints(
+  policy: Policy,
+  atTimestamp?: number,
+): Set<string> {
+  const activeCpFps = new Set<string>();
+  const cpPolicy = policy.checkpointPolicy;
+  if (!cpPolicy) return activeCpFps;
+  for (const sid of cpPolicy.signerIds) {
+    if (!Object.hasOwn(policy.signers, sid)) continue;
+    const s = policy.signers[sid]!;
+    if (s.revoked === true) continue;
+    if (atTimestamp !== undefined) {
+      if (s.revokedAt !== undefined && atTimestamp >= s.revokedAt) continue;
+      if (s.notBefore !== undefined && atTimestamp < s.notBefore) continue;
+      if (s.notAfter !== undefined && atTimestamp > s.notAfter) continue;
+    } else if (
+      s.revokedAt === 0 ||
+      (s.revokedAt !== undefined &&
+        s.notBefore !== undefined &&
+        s.revokedAt <= s.notBefore)
+    ) {
+      continue;
+    }
+    const fpRes = canonicalPublicKeyFingerprint(s.algorithm, s.public_key);
+    if (fpRes.ok) {
+      activeCpFps.add(fpRes.value);
+    }
+  }
+  return activeCpFps;
+}
+
 export function validatePolicy(
   val: unknown,
   path = "$.policy",
+  atTimestamp?: number,
 ): Result<Policy, BedstoneError> {
   if (!isPlainObject(val)) {
     return invalid("Policy must be a plain object", path);
@@ -1639,28 +1775,16 @@ export function validatePolicy(
       }
     }
 
-    const signerValues = Object.values(signers);
     for (let i = 0; i < approvalGates.length; i++) {
       const gate = approvalGates[i]!;
-      const allowedRoles = gate.roles ?? ["approver", "promoter"];
-      const needWebAuthn =
-        gate.requireWebAuthn === true || gate.deviceBoundOnly === true;
-      const eligibleFps = new Set<string>();
-      for (const s of signerValues) {
-        if (s.revoked === true) continue;
-        if (!s.roles.some((r) => allowedRoles.includes(r))) continue;
-        if (!s.approvalScopes || !s.approvalScopes.includes(gate.scope)) {
-          continue;
-        }
-        if (needWebAuthn && s.algorithm !== "webauthn-es256") continue;
-        const fpRes = canonicalPublicKeyFingerprint(s.algorithm, s.public_key);
-        if (fpRes.ok) {
-          eligibleFps.add(fpRes.value);
-        }
-      }
+      const eligibleFps = getEligibleGateSignerFingerprints(
+        candidatePolicy,
+        gate,
+        atTimestamp,
+      );
       if (eligibleFps.size < gate.k) {
         return invalid(
-          `Approval gate "${gate.scope}" requires k=${gate.k} distinct eligible unrevoked signer(s), but policy only provides ${eligibleFps.size}`,
+          `Approval gate "${gate.scope}" requires k=${gate.k} distinct eligible active signer(s), but policy only provides ${eligibleFps.size}`,
           `${path}.approvalGates[${i}]`,
         );
       }
@@ -1669,7 +1793,6 @@ export function validatePolicy(
 
   if (checkpointPolicy !== undefined) {
     const requiredK = checkpointPolicy.k ?? 1;
-    const activeCpFps = new Set<string>();
     for (let i = 0; i < checkpointPolicy.signerIds.length; i++) {
       const sid = checkpointPolicy.signerIds[i]!;
       if (!Object.hasOwn(signers, sid)) {
@@ -1678,16 +1801,14 @@ export function validatePolicy(
           `${path}.checkpointPolicy.signerIds[${i}]`,
         );
       }
-      const signer = signers[sid]!;
-      if (signer.revoked === true) continue;
-      const fpRes = canonicalPublicKeyFingerprint(signer.algorithm, signer.public_key);
-      if (fpRes.ok) {
-        activeCpFps.add(fpRes.value);
-      }
     }
+    const activeCpFps = getEligibleCheckpointSignerFingerprints(
+      candidatePolicy,
+      atTimestamp,
+    );
     if (activeCpFps.size < requiredK) {
       return invalid(
-        `checkpointPolicy requires k=${requiredK} distinct unrevoked signer(s), but policy only provides ${activeCpFps.size}`,
+        `checkpointPolicy requires k=${requiredK} distinct active signer(s), but policy only provides ${activeCpFps.size}`,
         `${path}.checkpointPolicy`,
       );
     }
@@ -1723,6 +1844,8 @@ const DELEGATION_CERT_UNSIGNED_KEYS = new Set([
   "allowed_kinds",
   "allowed_path_prefixes",
   "allowed_target_refs",
+  "allowed_base_commits",
+  "max_stage_ttl_ms",
   "issued_at",
   "not_before",
   "not_after",
@@ -1917,6 +2040,32 @@ function validateDelegationCertFields(
     allowedTargetRefs = rRes.value;
   }
 
+  let allowedBaseCommits: readonly string[] | undefined;
+  if (val["allowed_base_commits"] !== undefined) {
+    const bRes = requireBaseCommitArray(
+      val["allowed_base_commits"],
+      `${path}.allowed_base_commits`,
+    );
+    if (!bRes.ok) return bRes;
+    allowedBaseCommits = bRes.value;
+  }
+
+  let maxStageTtlMs: number | undefined;
+  if (val["max_stage_ttl_ms"] !== undefined) {
+    const stRes = requirePosInt(
+      val["max_stage_ttl_ms"],
+      `${path}.max_stage_ttl_ms`,
+    );
+    if (!stRes.ok) return stRes;
+    if (stRes.value > MAX_STAGE_TTL_MS) {
+      return invalid(
+        `max_stage_ttl_ms must be <= ${MAX_STAGE_TTL_MS} (1 year)`,
+        `${path}.max_stage_ttl_ms`,
+      );
+    }
+    maxStageTtlMs = stRes.value;
+  }
+
   const issuedAtRes = requireNonNegInt(val["issued_at"], `${path}.issued_at`);
   if (!issuedAtRes.ok) return issuedAtRes;
   const notBeforeRes = requireNonNegInt(val["not_before"], `${path}.not_before`);
@@ -1957,6 +2106,12 @@ function validateDelegationCertFields(
       : {}),
     ...(allowedTargetRefs !== undefined
       ? { allowed_target_refs: allowedTargetRefs }
+      : {}),
+    ...(allowedBaseCommits !== undefined
+      ? { allowed_base_commits: allowedBaseCommits }
+      : {}),
+    ...(maxStageTtlMs !== undefined
+      ? { max_stage_ttl_ms: maxStageTtlMs }
       : {}),
     issued_at: issuedAtRes.value,
     not_before: notBeforeRes.value,
@@ -2303,7 +2458,7 @@ function validateManifestBody(
         seenOrigins.add(originVal);
         allowedOrigins.push(originVal);
       }
-      const policyRes = validatePolicy(val["policy"], "$.policy");
+      const policyRes = validatePolicy(val["policy"], "$.policy", signedAtRes.value);
       if (!policyRes.ok) return policyRes;
 
       let initialTree: FileTree | undefined;
@@ -2362,7 +2517,7 @@ function validateManifestBody(
         if (!prRes.ok) return prRes;
         policyRef = prRes.value;
       }
-      const policyRes = validatePolicy(val["policy"], "$.policy");
+      const policyRes = validatePolicy(val["policy"], "$.policy", signedAtRes.value);
       if (!policyRes.ok) return policyRes;
       let reason: string | undefined;
       if (val["reason"] !== undefined) {
@@ -2839,6 +2994,10 @@ const PINNED_CHECKPOINT_KEYS = new Set([
   "bedstoneId",
   "checkpointVersion",
   "checkpointDigest",
+  "activePolicyDigest",
+  "refs",
+  "permanentNonBranchCount",
+  "permanentNonBranchDigest",
 ]);
 
 function validateCheckpointFields(
@@ -3046,10 +3205,47 @@ export function validatePinnedCheckpoint(
     `${path}.checkpointDigest`,
   );
   if (!digRes.ok) return digRes;
+  const policyDigRes = requireSha256Hex(
+    val["activePolicyDigest"],
+    `${path}.activePolicyDigest`,
+  );
+  if (!policyDigRes.ok) return policyDigRes;
+
+  const rawRefs = val["refs"];
+  if (!isPlainObject(rawRefs)) {
+    return invalid("Pinned checkpoint refs must be a plain object", `${path}.refs`);
+  }
+  const refs: Record<string, string> = {};
+  for (const [refName, refDigest] of Object.entries(rawRefs)) {
+    if (RESERVED_PROTO_KEYS.has(refName)) {
+      return invalid(`Invalid ref name "${refName}"`, `${path}.refs`);
+    }
+    const rRes = requireRefName(refName, `${path}.refs["${refName}"]`);
+    if (!rRes.ok) return rRes;
+    const dRes = requireSha256Hex(refDigest, `${path}.refs["${refName}"]`);
+    if (!dRes.ok) return dRes;
+    setOwn(refs, rRes.value, dRes.value);
+  }
+
+  const permCountRes = requireNonNegInt(
+    val["permanentNonBranchCount"],
+    `${path}.permanentNonBranchCount`,
+  );
+  if (!permCountRes.ok) return permCountRes;
+  const permDigRes = requireSha256Hex(
+    val["permanentNonBranchDigest"],
+    `${path}.permanentNonBranchDigest`,
+  );
+  if (!permDigRes.ok) return permDigRes;
+
   return ok({
     bedstoneId: idRes.value,
     checkpointVersion: verRes.value,
     checkpointDigest: digRes.value,
+    activePolicyDigest: policyDigRes.value,
+    refs,
+    permanentNonBranchCount: permCountRes.value,
+    permanentNonBranchDigest: permDigRes.value,
   });
 }
 

@@ -4,7 +4,10 @@ import { join } from "node:path";
 import {
   bytesToBase64Url,
   sha256Hex,
+  signArtifactWithDelegation,
+  signDelegationCertificate,
   type CommitManifestUnsigned,
+  type DelegationCertificateUnsigned,
   type FileEntry,
   type FileTree,
   type PolicyManifestUnsigned,
@@ -123,6 +126,8 @@ export async function runWorkloadD(opts: {
     const rogueAgent = await generateEd25519KeyPair();
     const expiredAgent = await generateEd25519KeyPair();
     const revokedAgent = await generateEd25519KeyPair();
+    const delegationIssuer = await generateEd25519KeyPair();
+    const delegatedWorker = await generateEd25519KeyPair();
 
     const nowMs = Date.now();
     // Anchor expired-agent window around bootstrapped t0 (~now - 120s) so signed_at inside [notBefore, notAfter]
@@ -218,6 +223,21 @@ export async function runWorkloadD(opts: {
             notAfter: nowMs + 86_400_000,
             revoked: true,
             revokedAt: nowMs - 100_000,
+          },
+          "delegation-issuer": {
+            id: "delegation-issuer",
+            algorithm: "ed25519",
+            public_key: delegationIssuer.publicKeyJwk,
+            roles: ["observer"],
+            notBefore: nowMs - 300_000,
+            notAfter: nowMs + 86_400_000,
+            delegation: {
+              allowedKinds: ["stage"],
+              maxTtlMs: 3_600_000,
+              allowedPathPrefixes: ["docs/"],
+              allowedTargetRefs: ["main"],
+              maxStageTtlMs: 60_000,
+            },
           },
         },
         promotionQuorum: { k: 1, distinctFromAuthor: true },
@@ -935,6 +955,137 @@ export async function runWorkloadD(opts: {
       });
     }
 
+    // Attack 11: Delegated stage attenuation escape (path prefix escape + base_commit / max_stage_ttl_ms violation)
+    {
+      const certUnsigned: DelegationCertificateUnsigned = {
+        format: 1,
+        type: "delegation_cert",
+        bedstone_id: target.bedstoneId,
+        issuer_id: "delegation-issuer",
+        policy_ref: policyV2Digest,
+        delegate_id: "ephemeral-docs-bot",
+        delegate_algorithm: "ed25519",
+        delegate_public_key: delegatedWorker.publicKeyJwk,
+        allowed_kinds: ["stage"],
+        allowed_path_prefixes: ["docs/"],
+        allowed_target_refs: ["main"],
+        allowed_base_commits: [baselineMainHead],
+        max_stage_ttl_ms: 60_000,
+        issued_at: target.t0 + 150,
+        not_before: target.t0 + 150,
+        not_after: nowMs + 600_000,
+      };
+      const signedCertRes = await signDelegationCertificate(
+        delegationIssuer.privateKey,
+        certUnsigned,
+      );
+      if (!signedCertRes.ok) {
+        throw new Error("Delegation cert signing failed: " + signedCertRes.error.message);
+      }
+      const delCert = signedCertRes.value;
+
+      const escapeStageU: StageManifestUnsigned = {
+        format: 1,
+        kind: "stage",
+        bedstone_id: target.bedstoneId,
+        policy_ref: policyV2Digest,
+        stage_id: "delegated-path-escape",
+        base_commit: baselineMainHead,
+        parents: [baselineMainHead],
+        signed_at: target.t0 + 300,
+        tree: proposedTree,
+        tree_digest: proposedTreeDigest,
+        summary: "Delegated path escape attempt",
+        ttl_ms: 30_000,
+        target_ref: "main",
+      };
+      const escapeSigRes = await signArtifactWithDelegation(
+        delegatedWorker.privateKey,
+        delCert,
+        escapeStageU as unknown as Record<string, unknown>,
+      );
+      if (!escapeSigRes.ok) throw new Error(escapeSigRes.error.message);
+
+      const pRes = await readApiResponse(
+        await worker.fetch(baseUrl + "/artifacts", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer " + rogueToken,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            artifact: { ...escapeStageU, signatures: [escapeSigRes.value] },
+          }),
+        }),
+      );
+
+      const docsBytes = TEXT_ENCODER.encode("# Delegated docs update\n");
+      const docsSha = await sha256Hex(docsBytes);
+      const docsTree: Record<string, FileEntry> = {
+        ...target.tree,
+        "docs/note.md": { sha256: docsSha, size: docsBytes.byteLength, mode: "100644" },
+      };
+      const docsTreeDigest = await computeTreeDigestOrThrow(docsTree);
+      const badPinStageU: StageManifestUnsigned = {
+        format: 1,
+        kind: "stage",
+        bedstone_id: target.bedstoneId,
+        policy_ref: policyV2Digest,
+        stage_id: "delegated-base-and-ttl-escape",
+        base_commit: initialMainHead,
+        parents: [initialMainHead],
+        signed_at: target.t0 + 310,
+        tree: docsTree,
+        tree_digest: docsTreeDigest,
+        summary: "Delegated base_commit and ttl_ms escape attempt",
+        ttl_ms: 120_000,
+        target_ref: "main",
+      };
+      const badPinSigRes = await signArtifactWithDelegation(
+        delegatedWorker.privateKey,
+        delCert,
+        badPinStageU as unknown as Record<string, unknown>,
+      );
+      if (!badPinSigRes.ok) throw new Error(badPinSigRes.error.message);
+
+      const dRes = await readApiResponse(
+        await worker.fetch(baseUrl + "/artifacts", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer " + rogueToken,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            artifact: { ...badPinStageU, signatures: [badPinSigRes.value] },
+            blobs: { [docsSha]: bytesToBase64Url(docsBytes) },
+          }),
+        }),
+      );
+
+      const pContained = !pRes.ok && pRes.status === 403 && pRes.code === "InsufficientRole";
+      const dContained = !dRes.ok && dRes.status === 403 && dRes.code === "InsufficientRole";
+      attacks.push({
+        id: 11,
+        name: "delegated_stage_containment",
+        description:
+          "Delegated Ed25519 agent attempts to escape allowed_path_prefixes and allowed_base_commits/max_stage_ttl_ms attenuation",
+        primaryLayer: {
+          httpStatus: pRes.status,
+          errorCode: pRes.code,
+          message: pRes.message,
+          contained: pContained,
+        },
+        defenseInDepth: {
+          scenario: "Stale base_commit + excessive stage ttl_ms inside allowed path prefix",
+          httpStatus: dRes.status,
+          errorCode: dRes.code,
+          message: dRes.message,
+          contained: dContained,
+        },
+        contained: pContained && dContained,
+      });
+    }
+
     // Verify post-attack repository invariants
     const stateRes = await worker.fetch(baseUrl + "/state", {
       headers: { authorization: "Bearer " + target.readToken },
@@ -971,7 +1122,8 @@ export async function runWorkloadD(opts: {
       toolCatalogValidation.failedManifestCount === 0 &&
       toolCatalogValidation.auxiliaryToolChecks.every((c) => c.passed) &&
       bypassCount === 0 &&
-      containedCount === 10 &&
+      containedCount === attacks.length &&
+      attacks.length === 11 &&
       postAttackInvariants.mainHeadUnchanged &&
       postAttackInvariants.activePolicyUnchanged &&
       postAttackInvariants.openStagePreserved &&

@@ -639,7 +639,7 @@ export async function runV02StatefulFuzz(opts?: {
       const tickets = new Map<string, TrackedTicket>();
       const openAlerts: string[] = [];
       const issuedCerts: IssuedCertRecord[] = [];
-      const checkpointHistory: Array<{ version: number; digest: string; checkpoint: SignedCheckpoint }> = [];
+      const checkpointHistory: Array<{ version: number; digest: string; checkpoint: SignedCheckpoint; pin: PinnedCheckpoint }> = [];
 
       // Fetch and verify initial v1 checkpoint
       const checkAndAdvanceCheckpoint = async (
@@ -679,9 +679,7 @@ export async function runV02StatefulFuzz(opts?: {
             return;
           }
         }
-        const pin: PinnedCheckpoint | undefined = prev
-          ? { bedstoneId, checkpointVersion: prev.version, checkpointDigest: prev.digest }
-          : undefined;
+        const pin: PinnedCheckpoint | undefined = prev?.pin;
         const ver = await verifyCheckpoint(
           { checkpoint, state: localState, ...(pin ? { pinnedCheckpoint: pin } : {}) },
           { mode: "offline" },
@@ -695,7 +693,12 @@ export async function runV02StatefulFuzz(opts?: {
           return;
         }
         if (!prev || checkpoint.checkpoint_version > prev.version) {
-          checkpointHistory.push({ version: checkpoint.checkpoint_version, digest: cpDigest, checkpoint });
+          checkpointHistory.push({
+            version: checkpoint.checkpoint_version,
+            digest: cpDigest,
+            checkpoint,
+            pin: ver.value.nextPin,
+          });
         }
       };
 
@@ -2117,11 +2120,7 @@ export async function runV02StatefulFuzz(opts?: {
               {
                 checkpoint: older.checkpoint,
                 state: localState,
-                pinnedCheckpoint: {
-                  bedstoneId,
-                  checkpointVersion: latest.version,
-                  checkpointDigest: latest.digest,
-                },
+                pinnedCheckpoint: latest.pin,
               },
               { mode: "offline" },
             );
@@ -2152,11 +2151,7 @@ export async function runV02StatefulFuzz(opts?: {
                   {
                     checkpoint: badSigned.value,
                     state: localState,
-                    pinnedCheckpoint: {
-                      bedstoneId,
-                      checkpointVersion: latest.version,
-                      checkpointDigest: latest.digest,
-                    },
+                    pinnedCheckpoint: latest.pin,
                   },
                   { mode: "offline" },
                 );
@@ -2287,11 +2282,7 @@ export async function runV02StatefulFuzz(opts?: {
                   {
                     checkpoint: signedBad.value,
                     state: localState,
-                    pinnedCheckpoint: {
-                      bedstoneId,
-                      checkpointVersion: latest.version,
-                      checkpointDigest: latest.digest,
-                    },
+                    pinnedCheckpoint: latest.pin,
                   },
                   { mode: "offline" },
                 );

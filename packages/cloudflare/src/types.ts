@@ -86,6 +86,11 @@ export interface ClaimCheckEvent {
   readonly kind: ArtifactKind;
   readonly ref?: string;
   readonly actorKeyId: string;
+  readonly delegation?: {
+    readonly issuerId: string;
+    readonly delegateId: string;
+    readonly certDigest: string;
+  };
   readonly summary: string;
   readonly occurredAt: number;
 }

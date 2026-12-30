@@ -611,9 +611,8 @@ describe("@bedstone/core Phase 4A: GC-safe TUF-style Checkpoints", () => {
       state: stateV2,
       checkpoint: cpV2,
       pinnedCheckpoint: {
+        ...pinV1,
         bedstoneId: `bedstone:${"b".repeat(64)}`,
-        checkpointVersion: 1,
-        checkpointDigest: pinV1.checkpointDigest,
       },
     });
     expect(wrongRepoRes.ok).toBe(false);

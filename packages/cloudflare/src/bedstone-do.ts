@@ -4,6 +4,7 @@ import {
   base64UrlToBytes,
   bytesToHex,
   canonicalizeJcs,
+  canonicalPublicKeyFingerprint,
   computeCheckpointDigest,
   computePermanentNonBranchDigest,
   createFixedClock,
@@ -16,6 +17,7 @@ import {
   evaluateStageGatesWithContext,
   FORMAT_VERSION,
   formatBedstoneId,
+  getApplicableApprovalGates,
   isValidSha256Hex,
   ok,
   parseStrictCanonicalJson,
@@ -139,7 +141,7 @@ import {
 const MAX_SAFE_ALARM_MS = Date.UTC(2180, 0, 1);
 const REF_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$/;
 const HEX_PREFIX_RE = /^[0-9a-f]{6,63}$/;
-const STRICT_POS_INT_RE = /^[1-9]d*$/;
+const STRICT_POS_INT_RE = /^[1-9]\d*$/;
 const RESERVED_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const ARTIFACT_KIND_SET = new Set<string>(ARTIFACT_KINDS);
 const HISTORY_DEFAULT_LIMIT = 50;
@@ -747,7 +749,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
   }> {
     return this.sql
       .exec<{ kind: string; digest: string }>(
-        "SELECT kind, digest FROM artifacts WHERE kind IN ('ticket_delta', 'note', 'alert', 'approval')",
+        "SELECT kind, digest FROM artifacts WHERE kind IN ('ticket_delta', 'note', 'alert', 'approval') ORDER BY seq ASC",
       )
       .toArray()
       .map((r) => ({ kind: r.kind as ArtifactKind, digest: r.digest }));
@@ -1243,7 +1245,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       getApprovalDigestsForTarget: (targetDigest) =>
         this.sql
           .exec<{ digest: string }>(
-            "SELECT digest FROM approvals WHERE target_digest = ? ORDER BY rowid ASC",
+            "SELECT ap.digest FROM approvals ap JOIN artifacts a ON a.digest = ap.digest WHERE ap.target_digest = ? ORDER BY a.seq ASC",
             targetDigest,
           )
           .toArray()
@@ -1410,6 +1412,21 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       if (!authRes.ok) return authRes;
 
       await this.awaitActiveR2Deletes(pinnedBlobHashes);
+
+      const preTombstone = this.sql
+        .exec<{ digest: string }>(
+          "SELECT digest FROM gc_stage_tombstones WHERE digest = ? LIMIT 1",
+          artifactDigest,
+        )
+        .toArray()[0];
+      if (preTombstone) {
+        return err({
+          code: "BindingMismatch",
+          message: `Stage "${artifactDigest}" was previously garbage-collected and cannot be re-submitted`,
+          artifactDigest,
+          field: "digest",
+        });
+      }
 
       const sqlCtxRes = this.createSqlVerificationContextSync();
       if (!sqlCtxRes.ok) return sqlCtxRes;
@@ -1659,8 +1676,10 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           }
 
           const cpPolicy = nextActivePolicy?.checkpointPolicy;
+          const cpPolicyK = cpPolicy?.k ?? 1;
           const cpSignerEntry =
             cpPolicy !== undefined &&
+            cpPolicyK === 1 &&
             cpPolicy.signerIds.includes(cpSignerConfig.signerId) &&
             nextActivePolicy !== undefined &&
             Object.hasOwn(nextActivePolicy.signers, cpSignerConfig.signerId)
@@ -1678,18 +1697,23 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             (cpSignerEntry.notAfter === undefined ||
               ingestNowMs <= cpSignerEntry.notAfter);
 
+          const prevMeta =
+            artifact.kind === "inception"
+              ? {
+                  checkpointVersion: 0,
+                  latestCheckpointDigest: null,
+                  latestCheckpointJson: null,
+                }
+              : this.readCheckpointMetaSync();
+          const canChainCheckpoint =
+            prevMeta.latestCheckpointDigest !== null ||
+            prevMeta.checkpointVersion === 0;
+
           if (
             cpSignerActive &&
+            canChainCheckpoint &&
             nextActivePolicyDigest !== undefined
           ) {
-            const prevMeta =
-              artifact.kind === "inception"
-                ? {
-                    checkpointVersion: 0,
-                    latestCheckpointDigest: null,
-                    latestCheckpointJson: null,
-                  }
-                : this.readCheckpointMetaSync();
             const prevRefs =
               artifact.kind === "inception" ? {} : readCurrentRefsMapSync();
             const prevRefsJcsRes = canonicalizeJcs(prevRefs);
@@ -2044,6 +2068,21 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             this.sql.exec("DELETE FROM uploaded_blobs WHERE sha256 = ?", sha);
           }
 
+          const txTombstone = this.sql
+            .exec<{ digest: string }>(
+              "SELECT digest FROM gc_stage_tombstones WHERE digest = ? LIMIT 1",
+              artifactDigest,
+            )
+            .toArray()[0];
+          if (txTombstone) {
+            return err({
+              code: "BindingMismatch",
+              message: `Stage "${artifactDigest}" was previously garbage-collected and cannot be re-submitted`,
+              artifactDigest,
+              field: "digest",
+            });
+          }
+
           this.sql.exec(
             "INSERT INTO artifacts (digest, kind, parent_digests, raw_json, created_at) VALUES (?, ?, ?, ?, ?)",
             artifactDigest,
@@ -2145,30 +2184,66 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
               preparedCheckpoint.nextDigest,
               preparedCheckpoint.nextJson,
             );
-          } else if (isPermanentWrite && artifact.kind !== "inception") {
-            const liveMeta = this.readCheckpointMetaSync();
-            if (liveMeta.latestCheckpointDigest !== null) {
-              this.sql.exec(
-                "UPDATE policy_state SET checkpoint_version = checkpoint_version + 1, latest_checkpoint_json = NULL WHERE id = 1",
-              );
+          } else if (isPermanentWrite) {
+            if (artifact.kind === "inception") {
+              if (artifact.policy.checkpointPolicy !== undefined) {
+                this.sql.exec(
+                  "UPDATE policy_state SET checkpoint_version = 1, latest_checkpoint_json = NULL WHERE id = 1",
+                );
+              }
+            } else {
+              const liveMeta = this.readCheckpointMetaSync();
+              let activeHasCheckpointPolicy = false;
+              const psCpRow = this.sql
+                .exec<{ active_policy_json: string }>(
+                  "SELECT active_policy_json FROM policy_state WHERE id = 1",
+                )
+                .toArray()[0];
+              if (psCpRow) {
+                try {
+                  const parsedActive = JSON.parse(psCpRow.active_policy_json) as Policy;
+                  activeHasCheckpointPolicy = parsedActive.checkpointPolicy !== undefined;
+                } catch {
+                  // ignore
+                }
+              }
+              if (
+                liveMeta.latestCheckpointDigest !== null ||
+                liveMeta.checkpointVersion > 0 ||
+                activeHasCheckpointPolicy
+              ) {
+                this.sql.exec(
+                  "UPDATE policy_state SET checkpoint_version = checkpoint_version + 1, latest_checkpoint_json = NULL WHERE id = 1",
+                );
+              }
             }
           }
 
+          const eventDelegation =
+            entry.delegation !== undefined
+              ? {
+                  issuerId: entry.delegation.issuerId,
+                  delegateId: entry.delegation.delegateId,
+                  certDigest: entry.delegation.certDigest,
+                }
+              : undefined;
           const event = buildClaimCheckEvent({
             bedstoneId: verifiedBedstoneId,
             seq,
             digest: artifactDigest,
             artifact,
             actorKeyId: entry.verifiedSigners[0]!,
+            ...(eventDelegation !== undefined ? { delegation: eventDelegation } : {}),
           });
           this.sql.exec(
-            "INSERT INTO event_outbox (bedstone_id, seq, digest, kind, ref, actor_key_id, summary, occurred_at, delivered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+            "INSERT INTO event_outbox (bedstone_id, seq, digest, kind, ref, actor_key_id, delegation_json, summary, occurred_at, delivered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
             event.bedstoneId,
             event.seq,
             event.digest,
             event.kind,
             event.ref ?? null,
             event.actorKeyId,
+            eventDelegation !== undefined ? JSON.stringify(eventDelegation) : null,
             event.summary,
             event.occurredAt,
           );
@@ -3624,61 +3699,114 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           created_at: number;
           ingested_at: number;
           ttl_ms: number | null;
+          target_ref: string | null;
           status: string;
+          author_ids_json: string;
         }>(
-          "SELECT digest, tree_json, created_at, COALESCE(ingested_at, created_at) AS ingested_at, ttl_ms, status FROM stages",
+          "SELECT digest, tree_json, created_at, COALESCE(ingested_at, created_at) AS ingested_at, ttl_ms, target_ref, status, author_ids_json FROM stages",
         )
         .toArray();
 
-      // Latest decision per (signer, target_digest) so a rejected then re-approved stage is NOT GC'd
-      const approvalRows = this.sql
-        .exec<{
-          target_digest: string;
-          decision: string;
-          approver_ids_json: string;
-          created_at: number;
-        }>(
-          "SELECT target_digest, decision, approver_ids_json, created_at FROM approvals ORDER BY created_at ASC, rowid ASC",
-        )
-        .toArray();
-      const latestDecisionByTargetAndSigner = new Map<
-        string,
-        { readonly decision: string; readonly signedAt: number }
-      >();
-      for (const row of approvalRows) {
-        let signers: string[];
-        try {
-          signers = JSON.parse(row.approver_ids_json) as string[];
-        } catch {
-          continue;
-        }
-        for (const signerId of signers) {
-          const key = `${row.target_digest}\u0000${signerId}`;
-          const prev = latestDecisionByTargetAndSigner.get(key);
-          if (!prev || row.created_at > prev.signedAt) {
-            latestDecisionByTargetAndSigner.set(key, {
-              decision: row.decision,
-              signedAt: row.created_at,
-            });
-          } else if (row.created_at === prev.signedAt && row.decision === "rejected") {
-            latestDecisionByTargetAndSigner.set(key, {
-              decision: "rejected",
-              signedAt: row.created_at,
-            });
-          }
-        }
-      }
-      const rejectedTargets = new Set<string>();
-      for (const [key, entry] of latestDecisionByTargetAndSigner.entries()) {
-        if (entry.decision === "rejected") {
-          const sep = key.indexOf("\u0000");
-          if (sep > 0) {
-            rejectedTargets.add(key.slice(0, sep));
-          }
-        }
-      }
+      const sqlCtxRes = this.createSqlVerificationContextSync();
+      const sqlCtx = sqlCtxRes.ok ? sqlCtxRes.value : null;
+      const activePolicy = sqlCtx?.activePolicy;
 
       const eligibleStageDigests = new Set<string>();
+      const stageGcReason = new Map<string, string>();
+
+      const isUngatedStageRejected = (s: {
+        readonly digest: string;
+        readonly author_ids_json: string;
+      }): boolean => {
+        if (!activePolicy || !sqlCtx) return false;
+        const promoRoles = activePolicy.promotionQuorum.roles ?? ["promoter"];
+        const approvalKindRoles = activePolicy.kindRoles?.approval ?? ["approver", "promoter"];
+        const distinctFromAuthor = activePolicy.promotionQuorum.distinctFromAuthor === true;
+
+        const excludedIds = new Set<string>();
+        const excludedFps = new Set<string>();
+        if (distinctFromAuthor) {
+          try {
+            const authors = JSON.parse(s.author_ids_json) as string[];
+            for (const aid of authors) excludedIds.add(aid);
+          } catch {
+            // ignore
+          }
+          const stageProj = sqlCtx.getStage(s.digest);
+          if (stageProj?.delegation !== undefined) {
+            excludedIds.add(stageProj.delegation.delegateId);
+            excludedIds.add(stageProj.delegation.issuerId);
+          }
+          for (const aid of excludedIds) {
+            if (Object.hasOwn(activePolicy.signers, aid)) {
+              const as = activePolicy.signers[aid]!;
+              const fp = canonicalPublicKeyFingerprint(as.algorithm, as.public_key);
+              if (fp.ok) excludedFps.add(fp.value);
+            }
+          }
+        }
+
+        const rows = this.sql
+          .exec<{
+            digest: string;
+            policy_ref: string;
+            decision: string;
+            scope: string | null;
+            approver_ids_json: string;
+            seq: number;
+          }>(
+            "SELECT ap.digest, ap.policy_ref, ap.decision, ap.scope, ap.approver_ids_json, a.seq FROM approvals ap JOIN artifacts a ON a.digest = ap.digest WHERE ap.target_digest = ? ORDER BY a.seq ASC",
+            s.digest,
+          )
+          .toArray();
+
+        const latestByFp = new Map<string, { readonly decision: string; readonly seq: number }>();
+        for (const row of rows) {
+          // Only unscoped decisions apply to ungated promotionQuorum
+          if (row.scope !== null) continue;
+          let signers: string[];
+          try {
+            signers = JSON.parse(row.approver_ids_json) as string[];
+          } catch {
+            continue;
+          }
+          const appPolicy = sqlCtx.getPolicyAtArtifact(row.policy_ref);
+          for (const signerId of signers) {
+            if (!Object.hasOwn(activePolicy.signers, signerId)) continue;
+            const signer = activePolicy.signers[signerId]!;
+            if (signer.revoked === true) continue;
+            if (signer.revokedAt !== undefined && nowMs >= signer.revokedAt) continue;
+            if (signer.notBefore !== undefined && nowMs < signer.notBefore) continue;
+            if (signer.notAfter !== undefined && nowMs > signer.notAfter) continue;
+            if (!signer.roles.some((r) => promoRoles.includes(r))) continue;
+            if (!signer.roles.some((r) => approvalKindRoles.includes(r))) continue;
+            const fpRes = canonicalPublicKeyFingerprint(signer.algorithm, signer.public_key);
+            if (!fpRes.ok) continue;
+            const keyFp = fpRes.value;
+            if (appPolicy && Object.hasOwn(appPolicy.signers, signerId)) {
+              const appSigner = appPolicy.signers[signerId]!;
+              const appFp = canonicalPublicKeyFingerprint(appSigner.algorithm, appSigner.public_key);
+              if (!appFp.ok || appFp.value !== keyFp) continue;
+            }
+            if (distinctFromAuthor && (excludedIds.has(signerId) || excludedFps.has(keyFp))) {
+              continue;
+            }
+            const prev = latestByFp.get(keyFp);
+            if (!prev || row.seq > prev.seq) {
+              latestByFp.set(keyFp, { decision: row.decision, seq: row.seq });
+            }
+          }
+        }
+
+        let approvedCount = 0;
+        let rejectedCount = 0;
+        for (const dec of latestByFp.values()) {
+          if (dec.decision === "approved") approvedCount++;
+          else if (dec.decision === "rejected") rejectedCount++;
+        }
+        return rejectedCount > 0 && approvedCount < activePolicy.promotionQuorum.k;
+      };
+
       for (const s of stageRows) {
         if (s.status === "promoted") continue;
         const isSuperseded = s.status === "superseded";
@@ -3686,9 +3814,29 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           s.status === "open" &&
           s.ttl_ms !== null &&
           Math.min(s.created_at, s.ingested_at) + s.ttl_ms <= nowMs;
-        const isRejected = s.status === "open" && rejectedTargets.has(s.digest);
+        let isRejected = false;
+        if (s.status === "open" && !isSuperseded && !isExpired && activePolicy && sqlCtx) {
+          const targetRef = s.target_ref ?? "main";
+          const applicableGates = getApplicableApprovalGates(targetRef, activePolicy);
+          if (applicableGates.length > 0) {
+            const evalRes = evaluateStageGatesWithContext(sqlCtx, s.digest, targetRef, nowMs);
+            if (
+              evalRes.ok &&
+              evalRes.value.ready === false &&
+              evalRes.value.gates.some((g) => !g.satisfied && g.rejectedBy.length > 0)
+            ) {
+              isRejected = true;
+            }
+          } else {
+            isRejected = isUngatedStageRejected(s);
+          }
+        }
         if (isSuperseded || isExpired || isRejected) {
           eligibleStageDigests.add(s.digest);
+          stageGcReason.set(
+            s.digest,
+            isSuperseded ? "superseded" : isExpired ? "expired" : "rejected",
+          );
         }
       }
 
@@ -3828,6 +3976,12 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       }
 
       for (const digest of deletedStages) {
+        this.sql.exec(
+          "INSERT OR REPLACE INTO gc_stage_tombstones (digest, deleted_at, reason) VALUES (?, ?, ?)",
+          digest,
+          nowMs,
+          stageGcReason.get(digest) ?? "gc",
+        );
         this.sql.exec("DELETE FROM stages WHERE digest = ?", digest);
         this.sql.exec("DELETE FROM artifacts WHERE digest = ?", digest);
         this.sql.exec(
@@ -3959,7 +4113,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
 
     const rows = this.sql
       .exec<OutboxRow>(
-        "SELECT id, bedstone_id, seq, digest, kind, ref, actor_key_id, summary, occurred_at, delivered_at, attempts, last_error, dead_lettered_at FROM event_outbox WHERE delivered_at IS NULL AND dead_lettered_at IS NULL AND id > ? ORDER BY id ASC LIMIT ?",
+        "SELECT id, bedstone_id, seq, digest, kind, ref, actor_key_id, delegation_json, summary, occurred_at, delivered_at, attempts, last_error, dead_lettered_at FROM event_outbox WHERE delivered_at IS NULL AND dead_lettered_at IS NULL AND id > ? ORDER BY id ASC LIMIT ?",
         cursor,
         limit + 1,
       )
@@ -4032,7 +4186,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const limit = Math.min(Math.max(Math.trunc(req.limit ?? 100), 1), 1000);
     const rows = this.sql
       .exec<OutboxRow>(
-        "SELECT id, bedstone_id, seq, digest, kind, ref, actor_key_id, summary, occurred_at, delivered_at, attempts, last_error, dead_lettered_at FROM event_outbox WHERE delivered_at IS NULL AND dead_lettered_at IS NULL ORDER BY id ASC LIMIT ?",
+        "SELECT id, bedstone_id, seq, digest, kind, ref, actor_key_id, delegation_json, summary, occurred_at, delivered_at, attempts, last_error, dead_lettered_at FROM event_outbox WHERE delivered_at IS NULL AND dead_lettered_at IS NULL ORDER BY id ASC LIMIT ?",
         limit,
       )
       .toArray();
@@ -5075,15 +5229,27 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         404,
       );
     } catch (e) {
+      if (e instanceof SyntaxError) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: {
+              code: "InvalidManifest",
+              message: "Invalid JSON request payload",
+            },
+          },
+          400,
+        );
+      }
       return jsonResponse(
         {
           ok: false,
           error: {
-            code: "InvalidManifest",
-            message: `Invalid request payload: ${String(e)}`,
+            code: "CorruptProjection",
+            message: "Internal server error",
           },
         },
-        400,
+        500,
       );
     }
   }

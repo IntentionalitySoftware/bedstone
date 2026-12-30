@@ -88,6 +88,7 @@ export async function runVerifyCommand(
     "require-active-policy-head": { type: "boolean" },
     "pin-file": { type: "string" },
     "require-checkpoint": { type: "boolean" },
+    "allow-missing-checkpoint": { type: "boolean" },
   });
   if (!parsed.ok) return parsed;
 
@@ -108,6 +109,7 @@ export async function runVerifyCommand(
   const requireActivePolicyHead =
     values["require-active-policy-head"] === true;
   const requireCheckpoint = values["require-checkpoint"] === true;
+  const allowMissingCheckpoint = values["allow-missing-checkpoint"] === true;
   const pinFileRaw =
     typeof values["pin-file"] === "string" ? values["pin-file"] : undefined;
   const pinFilePath =
@@ -141,6 +143,18 @@ export async function runVerifyCommand(
       code: "BindingMismatch",
       message:
         "Target does not contain a signed checkpoint required for --pin-file verification",
+      field: "checkpoint",
+    });
+  }
+  if (
+    checkpoint === undefined &&
+    state.activePolicy.checkpointPolicy !== undefined &&
+    !allowMissingCheckpoint
+  ) {
+    return err({
+      code: "BindingMismatch",
+      message:
+        "Active policy configures checkpointPolicy, but target does not contain a signed checkpoint (pass --allow-missing-checkpoint to override)",
       field: "checkpoint",
     });
   }

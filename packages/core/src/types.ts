@@ -29,6 +29,8 @@ export interface DelegationAuthority {
   readonly maxTtlMs: number;
   readonly allowedPathPrefixes?: readonly string[];
   readonly allowedTargetRefs?: readonly string[];
+  readonly allowedBaseCommits?: readonly string[];
+  readonly maxStageTtlMs?: number;
 }
 
 export const ROLES = [
@@ -209,6 +211,8 @@ export interface DelegationCertificateUnsigned {
   readonly allowed_kinds: readonly DelegatableArtifactKind[];
   readonly allowed_path_prefixes?: readonly string[];
   readonly allowed_target_refs?: readonly string[];
+  readonly allowed_base_commits?: readonly string[];
+  readonly max_stage_ttl_ms?: number;
   readonly issued_at: number;
   readonly not_before: number;
   readonly not_after: number;
@@ -573,7 +577,7 @@ export interface CheckpointUnsigned {
   readonly active_policy_digest: string;
   /** Complete map of committed ref heads (ref -> digest). */
   readonly refs: Readonly<Record<string, string>>;
-  /** SHA-256 of canonical JCS sorted array of digests of all permanent non-branch artifacts (ticket_delta, note, alert, approval). Deliberately excludes GC-able unpromoted stages! */
+  /** SHA-256 of canonical JCS log-ordered array of digests of all permanent non-branch artifacts (ticket_delta, note, alert, approval). Deliberately excludes GC-able unpromoted stages! */
   readonly permanent_non_branch_digest: string;
   readonly permanent_non_branch_count: number;
   /** Optional informational digest of currently open stages (not required to be monotonic across GC). */
@@ -590,6 +594,10 @@ export interface PinnedCheckpoint {
   readonly bedstoneId: string;
   readonly checkpointVersion: number;
   readonly checkpointDigest: string;
+  readonly activePolicyDigest: string;
+  readonly refs: Readonly<Record<string, string>>;
+  readonly permanentNonBranchCount: number;
+  readonly permanentNonBranchDigest: string;
 }
 
 export interface PermanentNonBranchDigest {

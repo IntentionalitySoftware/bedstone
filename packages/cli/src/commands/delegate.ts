@@ -132,6 +132,8 @@ export async function runDelegateCommand(
     "ttl-ms": { type: "string" },
     paths: { type: "string", multiple: true },
     refs: { type: "string", multiple: true },
+    "base-commits": { type: "string", multiple: true },
+    "max-stage-ttl-ms": { type: "string" },
     claim: { type: "string", multiple: true },
     "policy-ref": { type: "string" },
     "issued-at": { type: "string" },
@@ -171,6 +173,13 @@ export async function runDelegateCommand(
   }
   const ttlMs = ttlMsRes.value;
 
+  const maxStageTtlRes = parseIntFlag(
+    values["max-stage-ttl-ms"],
+    "max-stage-ttl-ms",
+    1,
+  );
+  if (!maxStageTtlRes.ok) return maxStageTtlRes;
+
   const issuedAtRes = parseIntFlag(values["issued-at"], "issued-at", 0);
   if (!issuedAtRes.ok) return issuedAtRes;
   const notBeforeRes = parseIntFlag(values["not-before"], "not-before", 0);
@@ -181,6 +190,7 @@ export async function runDelegateCommand(
 
   const pathsList = parseCommaOrRepeatList(values["paths"]);
   const refsList = parseCommaOrRepeatList(values["refs"]);
+  const rawBaseCommitsList = parseCommaOrRepeatList(values["base-commits"]);
 
   const repoRes = await loadRepoForRead(globals, io);
   if (!repoRes.ok) return repoRes;
@@ -205,13 +215,46 @@ export async function runDelegateCommand(
   if (typeof values["policy-ref"] === "string") {
     const resolved = resolveArtifactDigestPrefix(state, values["policy-ref"]);
     if (!resolved.ok) return err(resolved.error);
+    const refEntry = state.artifactByDigest[resolved.digest];
+    if (
+      !refEntry ||
+      (refEntry.artifact.kind !== "inception" &&
+        refEntry.artifact.kind !== "policy")
+    ) {
+      return err({
+        code: "BindingMismatch",
+        message: `--policy-ref "${resolved.digest}" must reference an inception or policy artifact`,
+        field: "policy_ref",
+        actual: resolved.digest,
+      });
+    }
     policyRef = resolved.digest;
   }
 
-  const governingPolicy =
-    Object.hasOwn(state.policyAtArtifact, policyRef)
-      ? state.policyAtArtifact[policyRef]!
-      : state.activePolicy;
+  if (!Object.hasOwn(state.policyAtArtifact, policyRef)) {
+    return err({
+      code: "BindingMismatch",
+      message: `No policy snapshot recorded for policy_ref "${policyRef}"`,
+      field: "policy_ref",
+      actual: policyRef,
+    });
+  }
+  const governingPolicy = state.policyAtArtifact[policyRef]!;
+
+  const baseCommitsList: string[] = [];
+  const seenBaseCommits = new Set<string>();
+  for (const rawBc of rawBaseCommitsList) {
+    let resolvedBc = rawBc;
+    if (!/^[0-9a-f]{64}$/.test(rawBc)) {
+      const resolved = resolveArtifactDigestPrefix(state, rawBc);
+      if (!resolved.ok) return err(resolved.error);
+      resolvedBc = resolved.digest;
+    }
+    if (!seenBaseCommits.has(resolvedBc)) {
+      seenBaseCommits.add(resolvedBc);
+      baseCommitsList.push(resolvedBc);
+    }
+  }
   const issuerEntry = Object.hasOwn(governingPolicy.signers, issuerId)
     ? governingPolicy.signers[issuerId]
     : undefined;
@@ -290,6 +333,40 @@ export async function runDelegateCommand(
           signerId: issuerId,
         });
       }
+    }
+  }
+  if (issuerAuth.allowedBaseCommits !== undefined) {
+    if (baseCommitsList.length === 0) {
+      return err({
+        code: "InsufficientRole",
+        message: `Issuer requires --base-commits within [${issuerAuth.allowedBaseCommits.join(", ")}]`,
+        signerId: issuerId,
+      });
+    }
+    for (const bc of baseCommitsList) {
+      if (!issuerAuth.allowedBaseCommits.includes(bc)) {
+        return err({
+          code: "InsufficientRole",
+          message: `Requested base commit "${bc}" exceeds issuer allowedBaseCommits [${issuerAuth.allowedBaseCommits.join(", ")}]`,
+          signerId: issuerId,
+        });
+      }
+    }
+  }
+  if (issuerAuth.maxStageTtlMs !== undefined) {
+    if (maxStageTtlRes.value === undefined) {
+      return err({
+        code: "InsufficientRole",
+        message: `Issuer requires --max-stage-ttl-ms <= ${issuerAuth.maxStageTtlMs}`,
+        signerId: issuerId,
+      });
+    }
+    if (maxStageTtlRes.value > issuerAuth.maxStageTtlMs) {
+      return err({
+        code: "InsufficientRole",
+        message: `Requested --max-stage-ttl-ms (${maxStageTtlRes.value}) exceeds issuer maxStageTtlMs (${issuerAuth.maxStageTtlMs})`,
+        signerId: issuerId,
+      });
     }
   }
 
@@ -393,10 +470,39 @@ export async function runDelegateCommand(
       message: "delegate issue requires --delegate-id <id>",
     });
   }
+  if (Object.hasOwn(governingPolicy.signers, delegateId)) {
+    return err({
+      code: "BindingMismatch",
+      message: `delegate-id "${delegateId}" cannot match an existing registered signer in policy "${policyRef}"`,
+      field: "delegate_id",
+      actual: delegateId,
+    });
+  }
 
   const issuedAt = issuedAtRes.value ?? io.now();
   const notBefore = notBeforeRes.value ?? issuedAt;
   const notAfter = notBefore + ttlMs;
+
+  if (issuerEntry.notBefore !== undefined && notBefore < issuerEntry.notBefore) {
+    return err({
+      code: "KeyExpired",
+      message: `Delegation certificate not_before (${notBefore}) precedes issuer "${issuerId}" notBefore (${issuerEntry.notBefore})`,
+      signerId: issuerId,
+      timestamp: notBefore,
+      notBefore: issuerEntry.notBefore,
+      ...(issuerEntry.notAfter !== undefined ? { notAfter: issuerEntry.notAfter } : {}),
+    });
+  }
+  if (issuerEntry.notAfter !== undefined && notAfter > issuerEntry.notAfter) {
+    return err({
+      code: "KeyExpired",
+      message: `Delegation certificate not_after (${notAfter}) exceeds issuer "${issuerId}" notAfter (${issuerEntry.notAfter})`,
+      signerId: issuerId,
+      timestamp: notAfter,
+      ...(issuerEntry.notBefore !== undefined ? { notBefore: issuerEntry.notBefore } : {}),
+      notAfter: issuerEntry.notAfter,
+    });
+  }
 
   const unsignedCert: DelegationCertificateUnsigned = {
     format: FORMAT_VERSION,
@@ -410,6 +516,12 @@ export async function runDelegateCommand(
     allowed_kinds: kindsRes.value,
     ...(pathsList.length > 0 ? { allowed_path_prefixes: pathsList } : {}),
     ...(refsList.length > 0 ? { allowed_target_refs: refsList } : {}),
+    ...(baseCommitsList.length > 0
+      ? { allowed_base_commits: baseCommitsList }
+      : {}),
+    ...(maxStageTtlRes.value !== undefined
+      ? { max_stage_ttl_ms: maxStageTtlRes.value }
+      : {}),
     issued_at: issuedAt,
     not_before: notBefore,
     not_after: notAfter,
@@ -461,6 +573,12 @@ export async function runDelegateCommand(
     ...(cert.allowed_target_refs
       ? { allowedTargetRefs: cert.allowed_target_refs }
       : {}),
+    ...(cert.allowed_base_commits
+      ? { allowedBaseCommits: cert.allowed_base_commits }
+      : {}),
+    ...(cert.max_stage_ttl_ms !== undefined
+      ? { maxStageTtlMs: cert.max_stage_ttl_ms }
+      : {}),
     issuedAt: cert.issued_at,
     notBefore: cert.not_before,
     notAfter: cert.not_after,
@@ -481,6 +599,12 @@ export async function runDelegateCommand(
       : []),
     ...(cert.allowed_target_refs
       ? [`  refs:     ${cert.allowed_target_refs.join(", ")}`]
+      : []),
+    ...(cert.allowed_base_commits
+      ? [`  bases:    ${cert.allowed_base_commits.join(", ")}`]
+      : []),
+    ...(cert.max_stage_ttl_ms !== undefined
+      ? [`  stageTtl: ${cert.max_stage_ttl_ms}ms`]
       : []),
     ...(outPath ? [`  out:      ${outPath}`] : []),
     ...(delegateKeyPath ? [`  key:      ${delegateKeyPath}`] : []),

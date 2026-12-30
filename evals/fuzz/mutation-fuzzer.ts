@@ -1058,6 +1058,10 @@ export async function runMutationFuzz(opts?: {
     bedstoneId,
     checkpointVersion: 2,
     checkpointDigest: baseCpDigestRes.value,
+    activePolicyDigest: cpUres.value.active_policy_digest,
+    refs: cpUres.value.refs,
+    permanentNonBranchCount: cpUres.value.permanent_non_branch_count,
+    permanentNonBranchDigest: cpUres.value.permanent_non_branch_digest,
   };
 
   for (let i = 0; i < perSurface; i++) {
@@ -1090,16 +1094,16 @@ export async function runMutationFuzz(opts?: {
         mutCp["permanent_non_branch_digest"] = prng.hex(64);
       } else if (strat === 5) {
         strategy = "cp-rollback-pin";
-        pin = { bedstoneId, checkpointVersion: 3, checkpointDigest: prng.hex(64) };
+        pin = { ...basePin, checkpointVersion: 3, checkpointDigest: prng.hex(64) };
       } else if (strat === 6) {
         strategy = "cp-equivocation-pin";
-        pin = { bedstoneId, checkpointVersion: 2, checkpointDigest: prng.hex(64) };
+        pin = { ...basePin, checkpointVersion: 2, checkpointDigest: prng.hex(64) };
       } else if (strat === 7) {
         strategy = "cp-broken-prev-digest-pin";
-        pin = { bedstoneId, checkpointVersion: 1, checkpointDigest: prng.hex(64) };
+        pin = { ...basePin, checkpointVersion: 1, checkpointDigest: prng.hex(64) };
       } else if (strat === 8) {
         strategy = "cp-wrong-pin-bedstone-id";
-        pin = { bedstoneId: formatBedstoneId(prng.hex(64)), checkpointVersion: 2, checkpointDigest: baseCpDigestRes.value };
+        pin = { ...basePin, bedstoneId: formatBedstoneId(prng.hex(64)) };
       } else if (strat === 9) {
         strategy = "cp-empty-signatures";
         mutCp["signatures"] = [];
