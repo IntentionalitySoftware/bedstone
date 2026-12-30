@@ -413,8 +413,9 @@ describe("Handwritten strict manifest validators & tools.json", () => {
     expect(allDefs["SignedCheckpoint"]).toBeTruthy();
     expect(allDefs["PinnedCheckpoint"]).toBeTruthy();
     expect(byName.get("bedstone_verify_checkpoint")).toBeTruthy();
+    expect(byName.get("bedstone_explain")).toBeTruthy();
     expect(byName.get("bedstone_append_ticket_delta")?.inputSchema.properties?.["prev_ticket_delta"]).toBeTruthy();
-    expect(catalog.tools.length).toBe(16);
+    expect(catalog.tools.length).toBe(17);
     for (const tool of catalog.tools) {
       expect(tool.name.startsWith("bedstone_")).toBe(true);
       expect(tool.description.length).toBeGreaterThan(5);

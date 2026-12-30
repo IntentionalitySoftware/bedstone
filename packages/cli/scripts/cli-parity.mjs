@@ -99,6 +99,7 @@ try {
     ["verify", bundlePath, "--json"],
     ["inspect", bundlePath, "--json"],
     ["log", bundlePath, "--json"],
+    ["explain", "main", "--bundle", bundlePath, "--as-of", "1767000004000", "--json"],
   ]) {
     const n = exec("node", args);
     const b = exec("bun", args);

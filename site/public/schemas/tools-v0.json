@@ -1704,6 +1704,38 @@
         },
         "message": {
           "type": "string"
+        },
+        "artifactDigest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "required": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "achieved": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reason": {
+          "type": "string"
+        },
+        "stageDigest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "evaluatedPolicy": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "unmetGates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UnmetGateDetail"
+          }
+        },
+        "nextActions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ExplainNextAction"
+          }
         }
       }
     },
@@ -1896,6 +1928,681 @@
           "items": {
             "$ref": "#/$defs/StageGateStatus"
           }
+        }
+      }
+    },
+    "UnmetGateDetail": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scope",
+        "required",
+        "achieved",
+        "distinctFromAuthor"
+      ],
+      "properties": {
+        "scope": {
+          "$ref": "#/$defs/ApprovalScope"
+        },
+        "required": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "achieved": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "distinctFromAuthor": {
+          "type": "boolean"
+        }
+      }
+    },
+    "ExplainNextAction": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "scope"
+          ],
+          "properties": {
+            "kind": {
+              "const": "request_approval"
+            },
+            "scope": {
+              "$ref": "#/$defs/ApprovalScope"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "stageDigest"
+          ],
+          "properties": {
+            "kind": {
+              "const": "promote"
+            },
+            "stageDigest": {
+              "$ref": "#/$defs/Sha256Hex"
+            },
+            "ref": {
+              "$ref": "#/$defs/RefName"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "ref",
+            "head"
+          ],
+          "properties": {
+            "kind": {
+              "const": "restage"
+            },
+            "ref": {
+              "$ref": "#/$defs/RefName"
+            },
+            "head": {
+              "$ref": "#/$defs/Sha256Hex"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "required",
+            "achieved"
+          ],
+          "properties": {
+            "kind": {
+              "const": "collect_quorum_signatures"
+            },
+            "required": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "achieved": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "roles": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/Role"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "ExplainSource": {
+      "type": "string",
+      "enum": [
+        "local",
+        "bundle",
+        "remote"
+      ]
+    },
+    "ExplainCheckpointStatus": {
+      "type": "string",
+      "enum": [
+        "verified",
+        "absent",
+        "present_unverified"
+      ]
+    },
+    "ExplainFreshnessStatus": {
+      "type": "string",
+      "enum": [
+        "pinned",
+        "unpinned",
+        "unknown"
+      ]
+    },
+    "ExplainEvaluationMode": {
+      "type": "string",
+      "enum": [
+        "open_stage",
+        "historical_promotion",
+        "historical_commit",
+        "decision",
+        "artifact"
+      ]
+    },
+    "ExplainStatus": {
+      "type": "string",
+      "enum": [
+        "awaiting_approval",
+        "ready_to_promote",
+        "rejected",
+        "head_advanced",
+        "expired",
+        "superseded",
+        "promoted",
+        "committed",
+        "approved",
+        "target_unavailable",
+        "active",
+        "historical",
+        "recorded",
+        "resolved"
+      ]
+    },
+    "ExplainOmittedReason": {
+      "type": "string",
+      "enum": [
+        "binary",
+        "oversized",
+        "blob_unavailable"
+      ]
+    },
+    "ExplainBounds": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxChanges": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "maxJsonBytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "maxTextPatchBytes": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "ExplainSubject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "digest",
+        "seq",
+        "signedAt",
+        "authorIds"
+      ],
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ArtifactKind"
+        },
+        "digest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "signedAt": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "requestedRef": {
+          "$ref": "#/$defs/RefName"
+        },
+        "targetRef": {
+          "$ref": "#/$defs/RefName"
+        },
+        "ref": {
+          "$ref": "#/$defs/RefName"
+        },
+        "stageId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "stageDigest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "targetDigest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "authorIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "delegation": {
+          "$ref": "#/$defs/VerifiedDelegationAttribution"
+        }
+      }
+    },
+    "ExplainBasis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "evaluation",
+        "asOfMs",
+        "bedstoneId",
+        "repositoryVerified",
+        "expectedIdMatched",
+        "checkpoint",
+        "freshness",
+        "evaluatedPolicy",
+        "policySignerIds"
+      ],
+      "properties": {
+        "source": {
+          "$ref": "#/$defs/ExplainSource"
+        },
+        "evaluation": {
+          "$ref": "#/$defs/ExplainEvaluationMode"
+        },
+        "asOfMs": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "bedstoneId": {
+          "$ref": "#/$defs/BedstoneId"
+        },
+        "repositoryVerified": {
+          "const": true
+        },
+        "expectedIdMatched": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "checkpoint": {
+          "$ref": "#/$defs/ExplainCheckpointStatus"
+        },
+        "checkpointDigest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "checkpointVersion": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "freshness": {
+          "$ref": "#/$defs/ExplainFreshnessStatus"
+        },
+        "baseCommit": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "headMatchesBase": {
+          "type": "boolean"
+        },
+        "stagePolicy": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "evaluatedPolicy": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "policySignerIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "head": {
+          "$ref": "#/$defs/Sha256Hex"
+        }
+      }
+    },
+    "ExplainChange": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pointer": {
+          "type": "string"
+        },
+        "before": {},
+        "after": {},
+        "beforeSha256": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "afterSha256": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "patch": {
+          "type": "string"
+        },
+        "omittedReason": {
+          "$ref": "#/$defs/ExplainOmittedReason"
+        }
+      }
+    },
+    "ExplainGate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scope",
+        "required",
+        "achieved",
+        "satisfied",
+        "distinctFromAuthor",
+        "requireWebAuthn",
+        "deviceBoundOnly",
+        "approvalDigests",
+        "rejectionDigests"
+      ],
+      "properties": {
+        "scope": {
+          "$ref": "#/$defs/ApprovalScope"
+        },
+        "required": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "achieved": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "satisfied": {
+          "type": "boolean"
+        },
+        "distinctFromAuthor": {
+          "type": "boolean"
+        },
+        "requireWebAuthn": {
+          "type": "boolean"
+        },
+        "deviceBoundOnly": {
+          "type": "boolean"
+        },
+        "approvalDigests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Sha256Hex"
+          }
+        },
+        "rejectionDigests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Sha256Hex"
+          }
+        }
+      }
+    },
+    "ExplainEvidenceGap": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "type": "string",
+          "enum": [
+            "target_unavailable",
+            "blob_unavailable"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        },
+        "subject": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "$ref": "#/$defs/Sha256Hex"
+        }
+      }
+    },
+    "ExplainPromotionDetail": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "promoteDigest",
+        "seq",
+        "signedAt",
+        "resultingRef",
+        "stageDigest",
+        "stageAuthorIds",
+        "executorIds",
+        "governingPolicy",
+        "approvalDigests"
+      ],
+      "properties": {
+        "promoteDigest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "signedAt": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "resultingRef": {
+          "$ref": "#/$defs/RefName"
+        },
+        "stageDigest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "stageAuthorIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "stageDelegation": {
+          "$ref": "#/$defs/VerifiedDelegationAttribution"
+        },
+        "executorIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "governingPolicy": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "approvalDigests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Sha256Hex"
+          }
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "ExplainSurvivingFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256",
+        "size"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "json": {},
+        "text": {
+          "type": "string"
+        },
+        "omittedReason": {
+          "$ref": "#/$defs/ExplainOmittedReason"
+        }
+      }
+    },
+    "ExplainSurvivingRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ref",
+        "head",
+        "files"
+      ],
+      "properties": {
+        "ref": {
+          "$ref": "#/$defs/RefName"
+        },
+        "head": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ExplainSurvivingFile"
+          }
+        }
+      }
+    },
+    "ExplainDecisionDetail": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "verdict",
+        "targetDigest",
+        "targetPresent",
+        "approverIds",
+        "algorithm",
+        "deviceBound"
+      ],
+      "properties": {
+        "verdict": {
+          "$ref": "#/$defs/ApprovalDecision"
+        },
+        "scope": {
+          "$ref": "#/$defs/ApprovalScope"
+        },
+        "targetDigest": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "targetPresent": {
+          "type": "boolean"
+        },
+        "targetKind": {
+          "$ref": "#/$defs/ArtifactKind"
+        },
+        "targetStatus": {
+          "$ref": "#/$defs/ExplainStatus"
+        },
+        "comment": {
+          "type": "string"
+        },
+        "approverIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "algorithm": {
+          "type": "string",
+          "enum": [
+            "ed25519",
+            "webauthn-es256"
+          ]
+        },
+        "deviceBound": {
+          "type": "boolean"
+        },
+        "survivingRef": {
+          "$ref": "#/$defs/ExplainSurvivingRef"
+        }
+      }
+    },
+    "ExplainResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "subject",
+        "basis",
+        "changes",
+        "status",
+        "gates",
+        "nextActions",
+        "evidenceGaps",
+        "truncated",
+        "extensions"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "subject": {
+          "$ref": "#/$defs/ExplainSubject"
+        },
+        "basis": {
+          "$ref": "#/$defs/ExplainBasis"
+        },
+        "changes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ExplainChange"
+          }
+        },
+        "status": {
+          "$ref": "#/$defs/ExplainStatus"
+        },
+        "gates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ExplainGate"
+          }
+        },
+        "nextActions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ExplainNextAction"
+          }
+        },
+        "evidenceGaps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ExplainEvidenceGap"
+          }
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "extensions": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "promotion": {
+          "$ref": "#/$defs/ExplainPromotionDetail"
+        },
+        "decision": {
+          "$ref": "#/$defs/ExplainDecisionDetail"
+        },
+        "details": {
+          "type": "object",
+          "additionalProperties": true
         }
       }
     }
@@ -2657,6 +3364,54 @@
             "minLength": 1
           }
         }
+      }
+    },
+    {
+      "name": "bedstone_explain",
+      "description": "Return a deterministic, read-only schemaVersion 1 explanation of a verified Bedstone artifact or mutable ref—including bounded JSON/text diffs, governing policy, approval gates, factual next actions, and explicit evidence gaps (CLI `bedstone explain <digest-or-ref> --json`).",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "subject"
+        ],
+        "properties": {
+          "subject": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Artifact SHA-256 digest (full or unambiguous prefix) or mutable ref name (resolved once)."
+          },
+          "asOfMs": {
+            "$ref": "#/$defs/TimestampMs"
+          },
+          "source": {
+            "$ref": "#/$defs/ExplainSource"
+          },
+          "expectedId": {
+            "$ref": "#/$defs/BedstoneId"
+          },
+          "checkpoint": {
+            "$ref": "#/$defs/ExplainCheckpointStatus"
+          },
+          "freshness": {
+            "$ref": "#/$defs/ExplainFreshnessStatus"
+          },
+          "requireCheckpoint": {
+            "type": "boolean"
+          },
+          "allowMissingCheckpoint": {
+            "type": "boolean"
+          },
+          "metadataOnly": {
+            "type": "boolean"
+          },
+          "bounds": {
+            "$ref": "#/$defs/ExplainBounds"
+          }
+        }
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/ExplainResult"
       }
     }
   ]

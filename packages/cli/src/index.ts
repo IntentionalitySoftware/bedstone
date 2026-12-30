@@ -1,4 +1,5 @@
 export { CLI_VERSION, runCli } from "./cli.js";
+export { formatExplainHuman } from "./commands/explain.js";
 export {
   computeProjectionDigest,
   createProcessIo,

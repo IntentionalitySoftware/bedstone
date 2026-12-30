@@ -187,6 +187,36 @@ export function formatBedstoneErrorHuman(error: BedstoneError): string {
   if ("actual" in error && error.actual !== undefined) {
     parts.push(`  actual: ${error.actual}`);
   }
+  if (error.code === "QuorumNotMet") {
+    if (error.stageDigest) {
+      parts.push(`  stage: ${error.stageDigest}`);
+    }
+    if (error.evaluatedPolicy) {
+      parts.push(`  policy: ${error.evaluatedPolicy}`);
+    }
+    if (error.unmetGates && error.unmetGates.length > 0) {
+      for (const g of error.unmetGates) {
+        parts.push(
+          `  unmet_gate: ${g.scope} (${g.achieved}/${g.required}${g.distinctFromAuthor ? ", distinctFromAuthor" : ""})`,
+        );
+      }
+    }
+    if (error.nextActions && error.nextActions.length > 0) {
+      for (const act of error.nextActions) {
+        if (act.kind === "request_approval") {
+          parts.push(`  next_action: request_approval (scope=${act.scope})`);
+        } else if (act.kind === "promote") {
+          parts.push(`  next_action: promote (${act.stageDigest})`);
+        } else if (act.kind === "restage") {
+          parts.push(`  next_action: restage (ref=${act.ref}, head=${act.head})`);
+        } else if (act.kind === "collect_quorum_signatures") {
+          parts.push(
+            `  next_action: collect_quorum_signatures (${act.achieved}/${act.required})`,
+          );
+        }
+      }
+    }
+  }
   return parts.join("\n");
 }
 

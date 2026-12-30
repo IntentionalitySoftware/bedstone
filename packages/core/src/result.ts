@@ -1,4 +1,9 @@
-import type { ArtifactKind, Role } from "./types.js";
+import type {
+  ArtifactKind,
+  ExplainNextAction,
+  Role,
+  UnmetGateDetail,
+} from "./types.js";
 
 export type Result<T, E = BedstoneError> =
   | { readonly ok: true; readonly value: T }
@@ -95,6 +100,10 @@ export interface QuorumNotMetError {
   readonly required?: number;
   readonly achieved?: number;
   readonly reason?: string;
+  readonly stageDigest?: string;
+  readonly evaluatedPolicy?: string;
+  readonly unmetGates?: readonly UnmetGateDetail[];
+  readonly nextActions?: readonly ExplainNextAction[];
 }
 
 export interface HeadMismatchError {

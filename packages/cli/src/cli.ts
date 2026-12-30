@@ -5,6 +5,7 @@ import { runApproveCommand } from "./commands/approve.js";
 import type { CommandResult, GlobalOptions } from "./commands/common.js";
 import { runDelegateCommand } from "./commands/delegate.js";
 import { runDiffCommand } from "./commands/diff.js";
+import { runExplainCommand } from "./commands/explain.js";
 import { runExportCommand } from "./commands/export.js";
 import { runFilesCommand } from "./commands/files.js";
 import { runInitCommand } from "./commands/init.js";
@@ -34,6 +35,7 @@ Usage:
 Commands:
   init       Initialize a new Bedstone repository with founding Ed25519 key & inception artifact
   verify     Offline cryptographic verification of a bundle file, '-' stdin, or local repo (zero network)
+  explain    Deterministic provenance, diff, gate, and next-action explanation for a digest or ref
   inspect    Inspect repository identity, refs/heads, active policy, and projection counts
   log        List verified artifact DAG entries (--kind, --ref, --limit, --reverse)
   diff       Deterministic tree diff between refs, commits, stage digests, or working directory
@@ -262,6 +264,7 @@ export async function runCli(
         commands: [
           "init",
           "verify",
+          "explain",
           "inspect",
           "log",
           "diff",
@@ -298,6 +301,9 @@ export async function runCli(
         break;
       case "verify":
         res = await runVerifyCommand(split.rest, split.globals, io);
+        break;
+      case "explain":
+        res = await runExplainCommand(split.rest, split.globals, io);
         break;
       case "inspect":
         res = await runInspectCommand(split.rest, split.globals, io);

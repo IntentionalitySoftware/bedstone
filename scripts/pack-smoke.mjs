@@ -181,9 +181,11 @@ try {
     esmScript,
     `
 import {
+  EXPLAIN_SCHEMA_VERSION,
   FORMAT_VERSION,
   computeTreeDigest,
   createMemoryBlobStore,
+  explainArtifact,
   generateEd25519KeyPair,
   sha256Hex,
   signArtifactEd25519,
@@ -192,8 +194,8 @@ import {
 } from "@bedstone/core";
 import toolsCatalog from "@bedstone/core/tools.json" with { type: "json" };
 
-if (!toolsCatalog || toolsCatalog.version !== "0.2.0" || !Array.isArray(toolsCatalog.tools) || toolsCatalog.tools.length === 0) {
-  throw new Error("tools.json catalog version/tools check failed");
+if (!toolsCatalog || toolsCatalog.version !== "0.2.0" || !Array.isArray(toolsCatalog.tools) || !toolsCatalog.tools.some((t) => t.name === "bedstone_explain") || !toolsCatalog.$defs?.ExplainResult) {
+  throw new Error("tools.json catalog version/tools/bedstone_explain check failed");
 }
 
 const key = await generateEd25519KeyPair();
@@ -230,10 +232,21 @@ const inception = { ...unsigned, signatures: [sig.value] };
 const verified = await verifyRepository({ artifacts: [inception], ports: { blobs } });
 const dynCore = await import("@bedstone/core");
 const dynTools = await import("@bedstone/core/tools.json", { with: { type: "json" } });
-if (typeof dynCore.verifyRepository !== "function" || !Array.isArray(dynTools.default.tools)) {
+if (typeof dynCore.verifyRepository !== "function" || typeof dynCore.explainArtifact !== "function" || !Array.isArray(dynTools.default.tools)) {
   throw new Error("Dynamic ESM import check failed");
 }
 if (!verified.ok) throw new Error(verified.error.message);
+const explained = await explainArtifact({
+  state: verified.value,
+  blobs,
+  subject: "main",
+  asOfMs: Date.now(),
+  source: "local",
+  expectedId: verified.value.bedstoneId,
+});
+if (!explained.ok || explained.value.schemaVersion !== EXPLAIN_SCHEMA_VERSION || explained.value.status !== "committed") {
+  throw new Error("explainArtifact pack smoke check failed");
+}
 
 console.log(JSON.stringify({
   ok: true,
@@ -317,6 +330,11 @@ console.log(JSON.stringify({
     run(bedstoneBin, ["verify", bundlePath, "--expected-id", initRes.bedstoneId, "--json"], { cwd: consumerDir }),
   );
   assert(verifyRes.ok === true && verifyRes.verified === true && verifyRes.bedstoneId === initRes.bedstoneId, "verify failed");
+
+  const explainRes = JSON.parse(
+    run(bedstoneBin, ["explain", "main", "--bundle", bundlePath, "--expected-id", initRes.bedstoneId, "--json"], { cwd: consumerDir }),
+  );
+  assert(explainRes.ok === true && explainRes.schemaVersion === 1 && explainRes.status === "promoted", "explain failed");
 
   console.log(
     JSON.stringify(

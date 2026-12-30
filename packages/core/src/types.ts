@@ -523,6 +523,35 @@ export interface StageGateEvaluation {
   readonly gates: readonly StageGateStatus[];
 }
 
+export interface UnmetGateDetail {
+  readonly scope: string;
+  readonly required: number;
+  readonly achieved: number;
+  readonly distinctFromAuthor: boolean;
+}
+
+export type ExplainNextAction =
+  | {
+      readonly kind: "request_approval";
+      readonly scope: string;
+    }
+  | {
+      readonly kind: "promote";
+      readonly stageDigest: string;
+      readonly ref?: string;
+    }
+  | {
+      readonly kind: "restage";
+      readonly ref: string;
+      readonly head: string;
+    }
+  | {
+      readonly kind: "collect_quorum_signatures";
+      readonly required: number;
+      readonly achieved: number;
+      readonly roles?: readonly Role[];
+    };
+
 export interface RepoProjection {
   readonly bedstoneId: string;
   readonly rpId: string;

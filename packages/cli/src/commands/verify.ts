@@ -24,7 +24,7 @@ import {
   type GlobalOptions,
 } from "./common.js";
 
-async function readExistingPinFileNoFollow(
+export async function readExistingPinFileNoFollow(
   absPath: string,
 ): Promise<Result<PinnedCheckpoint | undefined, BedstoneError>> {
   let info: Awaited<ReturnType<typeof lstat>>;
