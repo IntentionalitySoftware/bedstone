@@ -35,6 +35,7 @@
     "fuzz:diff": "tsc -p evals/tsconfig.json && node dist/fuzz/differential-fuzzer.js",
     "bench": "tsc -p evals/tsconfig.json && node dist/bench/bench-core.js",
     "bench:workers": "tsc -p evals/tsconfig.json && node dist/bench/bench-workers.js",
+    "bench:checkpoints": "tsc -p evals/tsconfig.json && node dist/bench/bench-checkpoint-scale.js",
     "bench:all": "tsc -p evals/tsconfig.json && node dist/bench/bench-core.js && node dist/bench/bench-workers.js",
     "pack:smoke": "node scripts/pack-smoke.mjs"
   },

@@ -6,9 +6,13 @@ compatibility_date = "2025-05-01"
 name = "BEDSTONE_DO"
 class_name = "BedstoneDO"
 
+[[durable_objects.bindings]]
+name = "BEDSTONE_INSTRUMENTED_DO"
+class_name = "InstrumentedBedstoneDO"
+
 [[migrations]]
 tag = "v1"
-new_sqlite_classes = ["BedstoneDO"]
+new_sqlite_classes = ["BedstoneDO", "InstrumentedBedstoneDO"]
 
 [[r2_buckets]]
 binding = "BEDSTONE_BLOBS"

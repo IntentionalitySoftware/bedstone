@@ -20,6 +20,121 @@ import {
 } from "../fuzz/differential-cases.js";
 import { runCoreBenchSuite } from "../bench/core-bench-suite.js";
 
+export interface SqlQueryBreakdown {
+  readonly query: string;
+  readonly calls: number;
+  readonly rowsRead: number;
+  readonly rowsWritten: number;
+}
+
+export interface SqlCallMetrics {
+  readonly queryCount: number;
+  readonly totalRowsRead: number;
+  readonly totalRowsWritten: number;
+  readonly byQuery: readonly SqlQueryBreakdown[];
+}
+
+export class InstrumentedBedstoneDO extends BedstoneDO {
+  private readonly rawSql: SqlStorage;
+  private activeTrace: Array<{
+    readonly query: string;
+    readonly cursor: SqlStorageCursor<Record<string, SqlStorageValue>>;
+  }> | null = null;
+
+  constructor(ctx: DurableObjectState, env: BedstoneEnv) {
+    super(ctx, env);
+    this.rawSql = ctx.storage.sql;
+    const rawSql = this.rawSql;
+    const self = this;
+    const wrappedSql = new Proxy(rawSql, {
+      get(target, prop, receiver) {
+        if (prop === "exec") {
+          return <T extends Record<string, SqlStorageValue>>(
+            query: string,
+            ...bindings: unknown[]
+          ): SqlStorageCursor<T> => {
+            const cursor = target.exec<T>(query, ...bindings);
+            if (self.activeTrace !== null) {
+              self.activeTrace.push({
+                query: query.replace(/\s+/g, " ").trim(),
+                cursor: cursor as unknown as SqlStorageCursor<
+                  Record<string, SqlStorageValue>
+                >,
+              });
+            }
+            return cursor;
+          };
+        }
+        const val = Reflect.get(target, prop, target);
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    });
+    (this as unknown as { sql: SqlStorage }).sql = wrappedSql;
+  }
+
+  async submitArtifactMeasured(
+    req: Parameters<BedstoneDO["submitArtifact"]>[0],
+  ): Promise<{
+    readonly result: Result<SubmitArtifactResponse, BedstoneError>;
+    readonly workerdMs: number;
+    readonly sql: SqlCallMetrics;
+  }> {
+    const trace: Array<{
+      readonly query: string;
+      readonly cursor: SqlStorageCursor<Record<string, SqlStorageValue>>;
+    }> = [];
+    this.activeTrace = trace;
+    const t0 = performance.now();
+    let result: Result<SubmitArtifactResponse, BedstoneError>;
+    try {
+      result = await super.submitArtifact(req);
+    } finally {
+      this.activeTrace = null;
+    }
+    const workerdMs = performance.now() - t0;
+
+    let totalRowsRead = 0;
+    let totalRowsWritten = 0;
+    const grouped = new Map<
+      string,
+      { calls: number; rowsRead: number; rowsWritten: number }
+    >();
+    for (const item of trace) {
+      const rr = Number(item.cursor.rowsRead ?? 0);
+      const rw = Number(item.cursor.rowsWritten ?? 0);
+      totalRowsRead += rr;
+      totalRowsWritten += rw;
+      const existing = grouped.get(item.query);
+      if (existing) {
+        existing.calls += 1;
+        existing.rowsRead += rr;
+        existing.rowsWritten += rw;
+      } else {
+        grouped.set(item.query, { calls: 1, rowsRead: rr, rowsWritten: rw });
+      }
+    }
+    const byQuery: SqlQueryBreakdown[] = Array.from(grouped.entries())
+      .map(([query, stats]) => ({
+        query,
+        calls: stats.calls,
+        rowsRead: stats.rowsRead,
+        rowsWritten: stats.rowsWritten,
+      }))
+      .sort((a, b) => b.rowsRead - a.rowsRead || b.calls - a.calls);
+
+    return {
+      result,
+      workerdMs,
+      sql: {
+        queryCount: trace.length,
+        totalRowsRead,
+        totalRowsWritten,
+        byQuery,
+      },
+    };
+  }
+}
+
 export { BedstoneDO };
 
 const baseWorker = createBedstoneWorker();
@@ -39,7 +154,12 @@ function decodeBlobMap(
   return out;
 }
 
+interface EvalWorkerEnv extends BedstoneEnv {
+  readonly BEDSTONE_INSTRUMENTED_DO: DurableObjectNamespace;
+}
+
 type BedstoneDoStub = DurableObjectStub<BedstoneDO>;
+type InstrumentedDoStub = DurableObjectStub<InstrumentedBedstoneDO>;
 
 function getDoStub(env: BedstoneEnv, repoKey: string): BedstoneDoStub {
   return env.BEDSTONE_DO.get(
@@ -47,10 +167,19 @@ function getDoStub(env: BedstoneEnv, repoKey: string): BedstoneDoStub {
   ) as unknown as BedstoneDoStub;
 }
 
+function getInstrumentedDoStub(
+  env: EvalWorkerEnv,
+  repoKey: string,
+): InstrumentedDoStub {
+  return env.BEDSTONE_INSTRUMENTED_DO.get(
+    env.BEDSTONE_INSTRUMENTED_DO.idFromName(repoKey),
+  ) as unknown as InstrumentedDoStub;
+}
+
 export default {
   async fetch(
     request: Request,
-    env: BedstoneEnv,
+    env: EvalWorkerEnv,
     ctx: ExecutionContext,
   ): Promise<Response> {
     const url = new URL(request.url);
@@ -112,9 +241,43 @@ export default {
         checkpointSigner?: { signerId: string; privateKey: string } | null;
       };
 
-      const stub = getDoStub(env, body.repoKey);
+      const useInstrumented = (body as { instrumented?: boolean }).instrumented === true;
+      const stub = useInstrumented
+        ? (getInstrumentedDoStub(env, body.repoKey) as unknown as BedstoneDoStub)
+        : getDoStub(env, body.repoKey);
 
       switch (body.action) {
+        case "submitArtifactMeasured": {
+          const instStub = getInstrumentedDoStub(env, body.repoKey);
+          const measured = await instStub.submitArtifactMeasured({
+            artifact: body.artifact,
+            rawJson: body.rawJson,
+            blobs: decodeBlobMap(body.blobs),
+            token: body.token,
+            nowMs: body.nowMs,
+            enforceClockWindow: body.enforceClockWindow,
+            requireActivePolicyHead: body.requireActivePolicyHead,
+            expectedPolicyRef: body.expectedPolicyRef,
+          });
+          return Response.json(measured);
+        }
+
+        case "submitArtifactTimed": {
+          const t0 = performance.now();
+          const res = await stub.submitArtifact({
+            artifact: body.artifact,
+            rawJson: body.rawJson,
+            blobs: decodeBlobMap(body.blobs),
+            token: body.token,
+            nowMs: body.nowMs,
+            enforceClockWindow: body.enforceClockWindow,
+            requireActivePolicyHead: body.requireActivePolicyHead,
+            expectedPolicyRef: body.expectedPolicyRef,
+          });
+          const workerdMs = performance.now() - t0;
+          return Response.json({ result: res, workerdMs });
+        }
+
         case "inception": {
           const res = await stub.inception({
             artifact: body.artifact,
