@@ -1,0 +1,30 @@
+---
+import BaseLayout from "../layouts/BaseLayout.astro";
+---
+
+<BaseLayout
+  title="Page not found — Bedstone"
+  description="The requested page on bedstone.dev does not exist."
+  currentPath="/404/"
+>
+  <main class="guide-main" id="main-content">
+    <div class="guide-wrap no-toc">
+      <article class="guide-article">
+        <header class="guide-header">
+          <div class="status-line">
+            <span class="status-badge">404</span>
+            <span>Not found</span>
+          </div>
+          <h1>Page not found.</h1>
+          <p>
+            The documentation route you requested does not exist on <code>bedstone.dev</code>.
+          </p>
+          <div class="hero-actions">
+            <a class="btn-primary" href="/">Return to overview</a>
+            <a class="text-link" href="/protocol/">Read the protocol</a>
+          </div>
+        </header>
+      </article>
+    </div>
+  </main>
+</BaseLayout>

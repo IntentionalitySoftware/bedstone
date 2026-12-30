@@ -1,0 +1,206 @@
+---
+import GuideLayout from "../layouts/GuideLayout.astro";
+
+const toc = [
+  { id: "protects-against", label: "What Bedstone protects against" },
+  { id: "wysiwys", label: "WYSIWYS & local verification" },
+  { id: "checkpoint-boundary", label: "Host-signed vs. external witness" },
+  { id: "operational-boundaries", label: "Operational boundaries" },
+  { id: "assurance", label: "Audits & fuzzing posture" },
+  { id: "reporting", label: "Reporting vulnerabilities" },
+];
+---
+
+<GuideLayout
+  title="Security & Threat Model — Bedstone"
+  heading="Security & threat model"
+  description="Explicit cryptographic guarantees, honest trust boundaries (WYSIWYS and host-signed vs. external witness checkpoints), and Bedstone's multi-model audit and fuzzing posture."
+  currentPath="/security/"
+  toc={toc}
+>
+  <section class="guide-section" id="protects-against">
+    <h2>What Bedstone protects against</h2>
+    <p>
+      Bedstone's design centers on one invariant: <strong>validity lives in the signed artifact DAG,
+      not the host</strong>. Every artifact is canonicalized with RFC 8785 (JCS), content-addressed
+      by SHA-256, and verified against its governing policy starting from <code>inception</code>.
+    </p>
+    <ol>
+      <li>
+        <strong>Rogue agents or delegated keys escalating privileges:</strong> Stage keys and 1-hop
+        <code>delegated-ed25519</code> certificates cannot advance committed refs
+        (<code>InsufficientRole</code>), cannot nest delegation, cannot impersonate registered
+        signers or widen issuer validity windows, and cannot modify policy
+        (<code>SelfAuthorization</code>, V2).
+      </li>
+      <li>
+        <strong>Leaked host credentials &amp; Worker RBAC bugs:</strong> Even if a route has an
+        authorization bug or a capability token leaks, unauthorized mutations fail V0–V6
+        cryptographic verification on write and during offline verification.
+      </li>
+      <li>
+        <strong>Cross-repo, cross-ref &amp; wrong-parent replay:</strong> Signatures cryptographically
+        bind <code>bedstone_id</code>, <code>kind</code>, <code>ref</code>, <code>parents</code>,
+        <code>policy_ref</code>, and payload/tree digests (V3).
+      </li>
+      <li>
+        <strong>Weak human assertions &amp; approval-gate bypass:</strong> WebAuthn requires
+        <code>UP = 1, UV = 1</code> and enforces <code>BE = 0</code> when
+        <code>deviceBoundOnly: true</code>. On gated refs, direct <code>commit</code> is blocked,
+        promotions must be fast-forward, decisions follow log-order (<code>seq</code>)
+        latest-decision-wins semantics, and <code>distinctFromAuthor</code> excludes both delegate
+        and delegating issuer.
+      </li>
+      <li>
+        <strong>Expired, revoked &amp; colluding signers:</strong> Policy updates form one
+        repository-wide lineage descending from <code>activePolicyDigest</code>. Small-order
+        Ed25519 torsion points and non-canonical SPKI encodings are rejected. Quorums require
+        <code>k</code> distinct signer IDs and canonical key fingerprints, and
+        <code>emergencyRevocation</code> enforces strict anti-lockout guards.
+      </li>
+      <li>
+        <strong>Silent storage tampering &amp; projection corruption:</strong> Manifest or blob
+        tampering fails <code>DigestMismatch</code>; corrupted SQLite derived tables fail
+        deterministic replay with <code>CorruptProjection</code> (V7).
+      </li>
+      <li>
+        <strong>Rollback, equivocation, reordering &amp; retroactive omission:</strong> Monotonic
+        GC-safe <code>SignedCheckpoint</code> objects paired with 7-field local
+        <code>PinnedCheckpoint</code> state prove policy ancestry, ref ancestry, and log-ordered
+        permanent prefix extension—rejecting version rollback, ref deletion, truncation, reordering,
+        or same-version equivocation. Optional <code>prev_ticket_delta</code> chaining catches
+        mid-thread ticket deletion offline and forks via CAS live.
+      </li>
+    </ol>
+  </section>
+
+  <section class="guide-section" id="wysiwys">
+    <h2>Explicit boundary: compromised web UI (WYSIWYS)</h2>
+    <div class="guide-callout guide-callout-accent">
+      <strong>What a compromised frontend can still do</strong>
+      <p>
+        A compromised web server or browser frontend can display one diff to a human reviewer while
+        sending a different <code>artifact_digest</code> challenge to
+        <code>navigator.credentials.get()</code>. Because the authenticator signs the challenge it
+        receives without rendering the repository tree itself, server-side WebAuthn verification
+        alone cannot detect a misleading UI.
+      </p>
+    </div>
+    <p>
+      <strong>How to close this gap:</strong> Inspect and sign high-authority promotions and policy
+      updates through an independent local client (<code>@bedstone/cli</code> or an offline verifier)
+      that fetches the bundle, verifies the DAG from <code>inception</code>, computes the diff and
+      <code>artifact_digest</code> locally, and signs only the locally verified digest (for example
+      via <code>--prepare-unsigned</code> and <code>--signature-file</code>).
+    </p>
+  </section>
+
+  <section class="guide-section" id="checkpoint-boundary">
+    <h2>Host-signed vs. external witness checkpoints</h2>
+    <p>
+      Extension-proof local pins (<code>PinnedCheckpoint</code> + <code>verifyStateExtendsPin</code>)
+      and external witnesses solve two distinct halves of freshness and equivocation:
+    </p>
+    <div class="guide-table-wrap">
+      <table class="guide-table">
+        <thead>
+          <tr>
+            <th>Checkpoint model</th>
+            <th>What it guarantees</th>
+            <th>Remaining exposure</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Host-signed (<code>k = 1</code>) + local pin</strong></td>
+            <td>
+              Once a consumer pins version <code>N</code>, even a compromised host holding a current
+              or rotated checkpoint key cannot roll back <code>activePolicyDigest</code> or any
+              committed ref, truncate the permanent log, or omit/reorder artifacts covered by
+              <code>vN</code>.
+            </td>
+            <td>
+              A compromised host can still censor a brand-new write <em>before</em> emitting a
+              checkpoint (or before any consumer pins it), or serve diverging split views to two
+              uncoordinated consumers who never compare pins.
+            </td>
+          </tr>
+          <tr>
+            <td><strong>External witness quorum (<code>k</code>-of-<code>n</code>) + optional <code>timestamp_proof</code></strong></td>
+            <td>
+              Independent witnesses verify extension via <code>verifyStateExtendsPin</code> before
+              co-signing; optional <code>requireTimestampProof: true</code> binds external RFC 3161
+              or transparency-log freshness proofs via the injected
+              <code>verifyTimestampProof</code> hook.
+            </td>
+            <td>
+              Requires availability of at least <code>k</code> honest witnesses (and any configured
+              timestamping authority) to advance checkpoints.
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="guide-section" id="operational-boundaries">
+    <h2>Additional operational boundaries</h2>
+    <ul>
+      <li>
+        <strong>Auth-agnostic by design:</strong> Bedstone verifies cryptographic keys and WebAuthn
+        assertions—not user accounts, OAuth sessions, or IdP directories.
+      </li>
+      <li>
+        <strong>Compromised promoter key or unlocked device:</strong> Cryptographic signatures
+        cannot distinguish an authorized holder from an attacker who steals their unlocked private
+        key. Limit blast radius with <code>k</code>-of-<code>n</code> quorums,
+        <code>distinctFromAuthor: true</code>, scoped <code>approvalGates</code>,
+        <code>commitRolesByRef: &#123; main: [] &#125;</code>, short <code>notAfter</code> windows,
+        <code>emergencyRevocation</code>, and <code>deviceBoundOnly: true</code>.
+      </li>
+    </ul>
+  </section>
+
+  <section class="guide-section" id="assurance">
+    <h2>Multi-model audits &amp; fuzzing posture</h2>
+    <p>
+      Bedstone's protocol, Worker storage seam, and CLI are continuously stress-tested across three
+      independent runtimes (Node 24, Bun 1.4.4, and Cloudflare <code>workerd</code>):
+    </p>
+    <ul>
+      <li>
+        <strong>Multi-model adversarial security audits:</strong> Independent adversarial reviews
+        have produced executable proof-of-concept exploits across core, Workers, and CLI; every
+        confirmed finding has been patched and inverted into permanent regression tests.
+      </li>
+      <li>
+        <strong>Four automated fuzzing suites:</strong> Stateful DAG + SQLite/FTS5/R2 fuzzer
+        (<code>fuzz:stateful</code>), v0.2 delegation/gates/checkpoint stateful fuzzer
+        (<code>fuzz:v02</code>), fail-closed mutation fuzzer across JCS/DER/WebAuthn/bundles/blobs
+        (<code>fuzz:mutation</code>, 200/200 fail-closed in smoke runs), and 3-runtime differential
+        fuzzer (<code>fuzz:diff</code>, 251/251 100% agreement across Node, Bun, and
+        <code>workerd</code>).
+      </li>
+      <li>
+        <strong>Live HTTP containment suite:</strong> 11/11 adversarial attacks against a live
+        <code>workerd</code> Durable Object (replay, self-authorization, delegated escalation,
+        revocation bypass, and gate-skipping) contained with zero bypasses.
+      </li>
+    </ul>
+  </section>
+
+  <section class="guide-section" id="reporting">
+    <h2>Reporting a vulnerability</h2>
+    <p>
+      Please do not open public GitHub issues for security vulnerabilities. Report suspected issues
+      privately to <strong>security@bedstone.dev</strong> with reproduction steps, affected package
+      versions, and impact assessment.
+    </p>
+  </section>
+
+  <div class="guide-next">
+    <a href="/compare/">Next: Comparisons →</a>
+    <a href="/protocol/">Review V0–V7 verification rules →</a>
+    <a href="/deploy/">Self-host on Cloudflare →</a>
+  </div>
+</GuideLayout>

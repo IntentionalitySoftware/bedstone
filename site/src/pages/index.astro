@@ -1,0 +1,358 @@
+---
+import BaseLayout from "../layouts/BaseLayout.astro";
+import CodeBlock from "../components/CodeBlock.astro";
+import { DOCS_SIDEBAR_GROUPS, GITHUB_URL } from "../lib/nav";
+
+const minimalManifest = `{
+  "format": 1,
+  "kind": "inception",
+  "signed_at": 1767052800000,
+  "rp_id": "bedstone.dev",
+  "allowed_origins": ["https://bedstone.dev"],
+  "policy": {
+    "signers": {
+      "founder": {
+        "id": "founder",
+        "algorithm": "ed25519",
+        "public_key": { "kty": "OKP", "crv": "Ed25519", "x": "<base64url-32B>" },
+        "roles": ["promoter", "steward", "approver"]
+      }
+    },
+    "promotionQuorum": { "k": 1, "roles": ["promoter"] },
+    "policyQuorum": { "k": 1, "roles": ["promoter"] }
+  },
+  "signatures": [
+    { "key_id": "founder", "algorithm": "ed25519", "signature": "<base64url-64B>" }
+  ]
+}`;
+
+const quickstartCli = `# 1. Initialize a signed repository with a local Ed25519 founding key
+bedstone init --rp-id bedstone.dev --allowed-origin https://bedstone.dev
+
+# 2. Admit a staging key (authority updates default to --ref policy)
+bedstone policy admit --key-id builder --roles stage --generate
+
+# 3. Propose file changes on an ephemeral stage without advancing main
+bedstone stage --from ./workspace --key builder --summary "Add release config"
+
+# 4. Promote the verified stage onto main with parent-head CAS
+bedstone promote <stage_digest> --ref main --key founder
+
+# 5. Export a deterministic NDJSON bundle and verify it completely offline
+bedstone export --out repo.ndjson
+bedstone verify repo.ndjson --pin-file .bedstone-pin.json`;
+---
+
+<BaseLayout
+  title="Bedstone — Self-Hosted Cryptographic Artifact Repositories"
+  description="Fossil-inspired cryptographic artifact repository for Cloudflare Durable Objects SQLite and R2. Zero-dependency TypeScript core, offline-verifiable NDJSON bundles, and host-independent trust."
+  ogDescription="Signed artifact DAG on Cloudflare Durable Objects SQLite + R2. Zero-dependency core and offline-verifiable bundles."
+  currentPath="/"
+  pageType="website"
+>
+  <div class="docs-shell" id="overview">
+    <aside class="sidebar" aria-label="Page navigation">
+      <div class="sidebar-inner">
+        <div class="sidebar-group">
+          <p>Start here</p>
+          <ul>
+            <li><a class="active" href="#overview">Overview</a></li>
+            <li><a href="#quickstart">Minimal manifest &amp; CLI</a></li>
+            <li><a href="#two-policy-separation">Two-policy separation</a></li>
+            <li><a href="#packages">Three packages</a></li>
+            <li><a href="#benchmarks">Benchmarks &amp; assurance</a></li>
+            <li><a href="#explore">Explore the docs</a></li>
+          </ul>
+        </div>
+        {DOCS_SIDEBAR_GROUPS.map((group) => (
+          <div class="sidebar-group">
+            <p>{group.title}</p>
+            <ul>
+              {group.items.map((item) => (
+                <li>
+                  <a
+                    href={item.href}
+                    target={item.external ? "_blank" : undefined}
+                    rel={item.external ? "noreferrer" : undefined}
+                  >
+                    {item.label}
+                    {item.external && <span aria-hidden="true">↗</span>}
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))}
+      </div>
+    </aside>
+
+    <main class="doc-content" id="main-content">
+      <div class="article-wrap">
+        <article class="prose">
+          <header class="article-header">
+            <div class="status-line">
+              <span class="status-badge">v0.2</span>
+              <span>MIT · Zero-dependency core · Node 24+ / Bun / workerd</span>
+            </div>
+            <h1>Self-hosted cryptographic artifact repositories.</h1>
+            <p class="lede">
+              A lightweight, Fossil-inspired signed artifact DAG built for Cloudflare Durable Objects
+              (SQLite + FTS5) and R2. Verify any repository end to end from its signed
+              <code>inception</code> artifact—completely offline, without trusting the host.
+            </p>
+            <div class="hero-actions">
+              <a class="btn-primary" href="/protocol/">Read the protocol</a>
+              <a class="text-link" href="/deploy/">Self-host on Cloudflare</a>
+            </div>
+          </header>
+
+          <section id="core-invariant">
+            <div class="note note-accent">
+              <strong>Core invariant: validity lives in the signed artifact DAG, not the host.</strong>
+              <span>
+                Every manifest is canonicalized with RFC 8785 (JCS), content-addressed by SHA-256,
+                and verified against its governing parent policy starting from
+                <code>bedstone:&lt;sha256&gt;</code>. Even if an application route or bearer token
+                leaks, unauthorized writes fail cryptographic verification on ingress and offline replay.
+              </span>
+            </div>
+          </section>
+
+          <section id="quickstart">
+            <h2>Minimal signed manifest &amp; CLI quickstart</h2>
+            <p>
+              Every repository starts with a signed <code>inception</code> artifact that establishes
+              its permanent identity (<code>bedstone:&lt;sha256&gt;</code>), WebAuthn relying-party
+              binding, and initial signer policy. Ephemeral agents propose changes via
+              <code>stage</code>; authorized keys advance committed refs via <code>promote</code>.
+            </p>
+            <CodeBlock label="inception.json (RFC 8785 JCS canonicalized)" code={minimalManifest} />
+            <CodeBlock label="Offline-first CLI workflow" code={quickstartCli} />
+            <p>
+              Pass <code>--remote &lt;url&gt; --token &lt;bearer&gt;</code> on read or write commands
+              to work against a live <code>BedstoneDO</code> Worker while keeping local cryptographic
+              pre-checks and strictly offline bundle verification.
+            </p>
+          </section>
+
+          <section id="two-policy-separation">
+            <h2>Two-policy separation</h2>
+            <p>
+              Bedstone keeps repository governance structurally separate from versioned content.
+              Signer membership and quorum rules can never be silently altered by an ordinary file
+              proposal.
+            </p>
+            <figure class="diagram-window" aria-label="Two-Policy Separation architecture">
+              <div class="diagram-chrome">
+                <span class="diagram-chrome-title">authority vs. versioned tree</span>
+                <span class="diagram-chrome-meta">enforced by V1 &amp; V2</span>
+              </div>
+              <div class="diagram-body">
+                <div class="policy-split">
+                  <div class="policy-plane policy-plane-authority">
+                    <span class="policy-plane-kicker">Outside the file tree</span>
+                    <h3>Bedstone authority policy</h3>
+                    <p>
+                      Signed <code>inception</code> and <code>policy</code> artifacts live outside
+                      the repository file tree (defaulting to <code>--ref policy</code> in the CLI).
+                    </p>
+                    <ul>
+                      <li>Signer keys, roles, validity windows &amp; revocations</li>
+                      <li>1-hop delegation authority &amp; emergency revocation</li>
+                      <li>Scoped <code>approvalGates</code>, quorums &amp; checkpoint signers</li>
+                      <li>A <code>stage</code> artifact can never modify repository authority</li>
+                    </ul>
+                  </div>
+                  <div class="policy-plane">
+                    <span class="policy-plane-kicker">Inside the file tree</span>
+                    <h3>Application &amp; domain policy</h3>
+                    <p>
+                      Application configs, specs, and domain policies live inside the tree as
+                      content-addressed files alongside code and data.
+                    </p>
+                    <ul>
+                      <li>Proposed via ephemeral <code>stage</code> artifacts</li>
+                      <li>Reviewed with signed <code>approval</code>, <code>note</code> &amp; <code>ticket_delta</code></li>
+                      <li>Promoted to <code>main</code> under the active Bedstone policy</li>
+                      <li>Hydrated by path prefix via <code>GET /files</code></li>
+                    </ul>
+                  </div>
+                </div>
+              </div>
+            </figure>
+            <p>
+              Because policy updates form a single repository-wide active lineage descending from
+              <code>activePolicyDigest</code>, updating signers or revoking a key never clobbers
+              <code>main</code> or invalidates open stages unnecessarily.
+            </p>
+          </section>
+
+          <section id="packages">
+            <h2>Three focused packages</h2>
+            <p>
+              Plain strict ESM TypeScript with explicit discriminated
+              <code>Result&lt;T, BedstoneError&gt;</code> return values—no hidden exceptions on
+              expected verification failures and no heavy runtime frameworks.
+            </p>
+            <div class="card-grid-3">
+              <a class="guide-card" href="/protocol/">
+                <span class="pkg-badge">0 runtime deps</span>
+                <div class="guide-card-head">
+                  <h3>@bedstone/core</h3>
+                  <span class="guide-card-cue" aria-hidden="true">→</span>
+                </div>
+                <p>
+                  RFC 8785 JCS, WebCrypto Ed25519 + WebAuthn ES256, V0–V7 verifier, 1-hop delegation,
+                  scoped approval gates, GC-safe TUF checkpoints, reducer, deterministic diff, NDJSON
+                  codec, and <code>tools.json</code>.
+                </p>
+                <span>Protocol &amp; V0–V7 →</span>
+              </a>
+              <a class="guide-card" href="/architecture/">
+                <span class="pkg-badge">Cloudflare Workers</span>
+                <div class="guide-card-head">
+                  <h3>@bedstone/cloudflare</h3>
+                  <span class="guide-card-cue" aria-hidden="true">→</span>
+                </div>
+                <p>
+                  <code>BedstoneDO</code> (SQLite + FTS5 + R2 spillover), O(1) incremental writes,
+                  partial-hydration HTTP API with ETag/304, <code>bst1</code> capability tokens, and
+                  Claim-Check event outbox.
+                </p>
+                <span>Storage &amp; HTTP API →</span>
+              </a>
+              <a class="guide-card" href="/cli/">
+                <span class="pkg-badge">Offline-first CLI</span>
+                <div class="guide-card-head">
+                  <h3>@bedstone/cli</h3>
+                  <span class="guide-card-cue" aria-hidden="true">→</span>
+                </div>
+                <p>
+                  Unix CLI with <code>--json</code> on every command, local <code>0600</code>
+                  Ed25519 signing, delegated certificates, scoped approvals, remote sync, and
+                  zero-network checkpoint pin verification.
+                </p>
+                <span>CLI reference →</span>
+              </a>
+            </div>
+          </section>
+
+          <section id="benchmarks">
+            <h2>Verified performance &amp; security posture</h2>
+            <p>
+              Measured directly on Cloudflare Workers (<code>workerd</code>), Node 24, and Bun 1.4.4
+              with SQLite + FTS5 + R2 enabled, alongside multi-model adversarial audits and stateful,
+              mutation, and 3-runtime differential fuzzing.
+            </p>
+            <div class="metric-grid">
+              <div class="metric-card">
+                <span class="metric-value">5.37 ms</span>
+                <span class="metric-label">O(1) promote p50 @ 1,000 artifacts</span>
+                <span class="metric-note">
+                  Incremental V0–V6 verification on <code>workerd</code> (stage p50 5.84 ms),
+                  eliminating full-log replay on writes.
+                </span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-value">0.24 ms/art</span>
+                <span class="metric-label">Linear verifyAndRebuild</span>
+                <span class="metric-note">
+                  Full log + blob verification and atomic SQLite/FTS5 rebuild in 239 ms at 1,000
+                  artifacts with 0 projection drift.
+                </span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-value">923.9×</span>
+                <span class="metric-label">Smaller metadata bootstrap</span>
+                <span class="metric-note">
+                  <code>GET /refs</code> returns 567 B vs. 523.9 KiB full tree at 2,773 files;
+                  443.5 mixed ops/s under 50 concurrent clients.
+                </span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-value">182 tests</span>
+                <span class="metric-label">Cross-runtime parity suite</span>
+                <span class="metric-note">
+                  121 Node 24 Vitest + 54 <code>workerd</code> DO tests + 7 Bun tests with
+                  byte-for-byte Node/Bun core &amp; CLI parity.
+                </span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-value">251 / 251</span>
+                <span class="metric-label">3-runtime differential fuzzing</span>
+                <span class="metric-note">
+                  100% agreement across Node 24, Bun 1.4.4, and <code>workerd</code>, plus 200/200
+                  fail-closed mutation fuzzing cases.
+                </span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-value">11 / 11</span>
+                <span class="metric-label">Adversarial HTTP containment</span>
+                <span class="metric-note">
+                  Zero bypasses across replay, self-authorization, delegation escalation, revocation
+                  bypass, and gate-skipping attacks.
+                </span>
+              </div>
+            </div>
+            <div class="link-row">
+              <a class="text-link" href="/security/">Read the security &amp; threat model →</a>
+              <a class="text-link" href="/compare/">Compare with Cloudflare Artifacts &amp; Git →</a>
+            </div>
+          </section>
+
+          <section id="explore">
+            <div class="try-panel">
+              <div>
+                <h2>Explore the contract</h2>
+                <p>
+                  Every verification rule, HTTP endpoint, CLI command, and Draft 2020-12 JSON Schema
+                  is documented directly from the Bedstone implementation.
+                </p>
+              </div>
+              <div class="try-links">
+                <a class="inline-link" href="/protocol/">Protocol &amp; V0–V7 →</a>
+                <a class="inline-link" href="/architecture/">Storage &amp; HTTP API →</a>
+                <a class="inline-link" href="/cli/">CLI reference →</a>
+                <a class="inline-link" href="/schemas/">16 tool schemas →</a>
+              </div>
+            </div>
+          </section>
+
+          <section id="next-steps">
+            <h2>Next steps</h2>
+            <div class="next-grid">
+              <a class="next-card" href="/deploy/">
+                <div class="next-card-head">
+                  <strong>Self-host on Cloudflare</strong>
+                  <span class="next-card-cue" aria-hidden="true">→</span>
+                </div>
+                <span>Deploy BedstoneDO with SQLite migrations, R2 spillover, and capability tokens.</span>
+              </a>
+              <a class="next-card" href={GITHUB_URL} target="_blank" rel="noreferrer">
+                <div class="next-card-head">
+                  <strong>Browse source on GitHub</strong>
+                  <span class="next-card-cue" aria-hidden="true">↗</span>
+                </div>
+                <span>Inspect @bedstone/core, @bedstone/cloudflare, @bedstone/cli, and eval harnesses.</span>
+              </a>
+            </div>
+          </section>
+        </article>
+
+        <aside class="toc" aria-label="On this page">
+          <div class="toc-inner">
+            <p>On this page</p>
+            <ul>
+              <li><a href="#quickstart">Minimal manifest &amp; CLI</a></li>
+              <li><a href="#two-policy-separation">Two-policy separation</a></li>
+              <li><a href="#packages">Three packages</a></li>
+              <li><a href="#benchmarks">Benchmarks &amp; assurance</a></li>
+              <li><a href="#explore">Explore the contract</a></li>
+              <li><a href="#next-steps">Next steps</a></li>
+            </ul>
+          </div>
+        </aside>
+      </div>
+    </main>
+  </div>
+</BaseLayout>

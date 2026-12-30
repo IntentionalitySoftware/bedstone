@@ -1,0 +1,193 @@
+---
+import GuideLayout from "../layouts/GuideLayout.astro";
+import CodeBlock from "../components/CodeBlock.astro";
+
+const toc = [
+  { id: "prerequisites", label: "Prerequisites" },
+  { id: "wrangler-config", label: "wrangler.toml & Worker entry" },
+  { id: "bindings-secrets", label: "Secrets & environment bindings" },
+  { id: "deploy-steps", label: "Provision & deploy" },
+  { id: "live-walkthrough", label: "Live verification walkthrough" },
+];
+
+const workerEntry = `// src/index.ts
+export { BedstoneDO, default } from "@bedstone/cloudflare/worker";`;
+
+const wranglerToml = `name = "bedstone-host"
+main = "src/index.ts"
+compatibility_date = "2025-05-01"
+
+[[durable_objects.bindings]]
+name = "BEDSTONE_DO"
+class_name = "BedstoneDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["BedstoneDO"]
+
+[[r2_buckets]]
+binding = "BEDSTONE_BLOBS"
+bucket_name = "bedstone-blobs"
+
+# Optional: Cloudflare Queue producer for Claim-Check outbox events
+[[queues.producers]]
+binding = "BEDSTONE_EVENTS"
+queue = "bedstone-events"
+
+[vars]
+BEDSTONE_REQUIRE_TOKENS = "true"
+BEDSTONE_EXPECTED_ORIGIN = "https://your-app.example"
+# Optional: when using host-signed 1-of-1 checkpoints
+# BEDSTONE_CHECKPOINT_SIGNER_ID = "host-checkpoint"`;
+
+const provisionCommands = `# 1. Create the R2 bucket for > 64 KiB spillover blobs
+npx wrangler r2 bucket create bedstone-blobs
+
+# 2. (Optional) Create the Claim-Check event queue
+npx wrangler queues create bedstone-events
+
+# 3. Set capability token signing/verification key (HMAC or Ed25519 public key)
+npx wrangler secret put BEDSTONE_TOKEN_HMAC_SECRET
+# Or for asymmetric Ed25519 capability tokens:
+# npx wrangler secret put BEDSTONE_TOKEN_ED25519_PUBLIC_KEY
+
+# 4. (Optional) Set host Ed25519 PKCS#8/raw private key for 1-of-1 automatic checkpoints
+# npx wrangler secret put BEDSTONE_CHECKPOINT_ED25519_PRIVATE_KEY
+
+# 5. Deploy Worker + Durable Object SQLite migration
+npx wrangler deploy`;
+
+const liveWalkthrough = `# 1. Verify Worker health
+curl -sS https://bedstone-host.<subdomain>.workers.dev/health
+# => {"ok":true,"service":"bedstone"}
+
+# 2. Mint a short-lived bst1 capability token (e.g. via @bedstone/cloudflare/tokens)
+export BEDSTONE_TOKEN="bst1.<header>.<payload>.<signature>"
+export REPO_URL="https://bedstone-host.<subdomain>.workers.dev/repos/demo"
+
+# 3. Initialize the remote repository with your local Ed25519 founding key
+bedstone init --remote "$REPO_URL" --rp-id bedstone.dev \
+  --allowed-origin https://your-app.example --key-id founder
+
+# 4. Stage and promote a file tree onto main
+bedstone stage --remote "$REPO_URL" --from ./workspace --key founder --summary "Initial files"
+bedstone promote <stage_digest> --remote "$REPO_URL" --ref main --key founder
+
+# 5. Inspect conditional refs & checkpoint, then export and verify offline
+curl -i -H "Authorization: Bearer $BEDSTONE_TOKEN" "$REPO_URL/refs"
+curl -sS -H "Authorization: Bearer $BEDSTONE_TOKEN" "$REPO_URL/bundle" -o demo.ndjson
+bedstone verify demo.ndjson --pin-file ./demo-pin.json --json`;
+---
+
+<GuideLayout
+  title="Self-Hosting on Cloudflare — Bedstone"
+  heading="Self-hosting on Cloudflare"
+  description="Step-by-step guide to deploying BedstoneDO on Cloudflare Workers with Durable Object SQLite migrations, R2 spillover, bst1 capability tokens, optional checkpoint signing, and live verification."
+  currentPath="/deploy/"
+  toc={toc}
+>
+  <section class="guide-section" id="prerequisites">
+    <h2>Prerequisites</h2>
+    <ul>
+      <li>A Cloudflare account with Workers Paid (required for SQLite-backed Durable Objects) and R2 enabled.</li>
+      <li>Node 24+ and Wrangler 4+ (<code>npm install -D wrangler</code>).</li>
+      <li><code>@bedstone/cloudflare</code> (and optionally <code>@bedstone/cli</code> for remote administration and offline bundle verification).</li>
+    </ul>
+  </section>
+
+  <section class="guide-section" id="wrangler-config">
+    <h2>Worker entry point &amp; <code>wrangler.toml</code></h2>
+    <p>
+      Re-export <code>BedstoneDO</code> and the default Worker handler from
+      <code>@bedstone/cloudflare/worker</code>, and declare the Durable Object SQLite migration
+      (<code>new_sqlite_classes = ["BedstoneDO"]</code>) plus the R2 bucket binding.
+    </p>
+    <CodeBlock label="src/index.ts" code={workerEntry} />
+    <CodeBlock label="wrangler.toml" code={wranglerToml} />
+  </section>
+
+  <section class="guide-section" id="bindings-secrets">
+    <h2>Secrets &amp; environment variables</h2>
+    <p>
+      <code>BedstoneDO</code> reads its runtime configuration from standard Cloudflare Worker
+      bindings and secrets:
+    </p>
+    <div class="guide-table-wrap">
+      <table class="guide-table">
+        <thead>
+          <tr>
+            <th>Binding / Secret</th>
+            <th>Required</th>
+            <th>Role</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>BEDSTONE_DO</code></td>
+            <td>Yes</td>
+            <td>Durable Object namespace bound to <code>BedstoneDO</code> with SQLite storage enabled.</td>
+          </tr>
+          <tr>
+            <td><code>BEDSTONE_BLOBS</code></td>
+            <td>Yes</td>
+            <td>R2 bucket storing spillover blobs <code>&gt; 64 KiB</code> under <code>blobs/&lt;bedstone_id&gt;/&lt;sha256&gt;</code>.</td>
+          </tr>
+          <tr>
+            <td><code>BEDSTONE_REQUIRE_TOKENS</code></td>
+            <td>Recommended</td>
+            <td>Set to <code>"true"</code> to enforce <code>bst1</code> bearer tokens on every repository endpoint.</td>
+          </tr>
+          <tr>
+            <td><code>BEDSTONE_TOKEN_HMAC_SECRET</code> / <code>BEDSTONE_TOKEN_ED25519_PUBLIC_KEY</code></td>
+            <td>When tokens enabled</td>
+            <td>Verification secret (<code>hs256</code>) or public key (<code>ed25519</code>) for <code>bst1</code> capability tokens.</td>
+          </tr>
+          <tr>
+            <td><code>BEDSTONE_EXPECTED_ORIGIN</code></td>
+            <td>For WebAuthn</td>
+            <td>Constrains expected browser origin during live <code>webauthn-es256</code> verification.</td>
+          </tr>
+          <tr>
+            <td><code>BEDSTONE_CHECKPOINT_ED25519_PRIVATE_KEY</code> &amp; <code>BEDSTONE_CHECKPOINT_SIGNER_ID</code></td>
+            <td>Optional</td>
+            <td>Enables atomic host-signed checkpoints when <code>policy.checkpointPolicy</code> has <code>k = 1</code> and lists this signer ID.</td>
+          </tr>
+          <tr>
+            <td><code>BEDSTONE_EVENTS</code></td>
+            <td>Optional</td>
+            <td>Cloudflare Queue producer binding for draining Claim-Check rows from <code>event_outbox</code>.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="guide-callout">
+      <strong>Multi-signer external witness checkpoints (<code>k &gt; 1</code>)</strong>
+      <p>
+        When <code>policy.checkpointPolicy</code> sets <code>k &gt; 1</code>, <code>BedstoneDO</code>
+        still advances <code>checkpoint_version</code> monotonically on permanent writes while
+        leaving single-key host signing disabled—letting independent external witnesses verify state
+        extension via <code>verifyStateExtendsPin</code> before co-signing.
+      </p>
+    </div>
+  </section>
+
+  <section class="guide-section" id="deploy-steps">
+    <h2>Provision resources &amp; deploy</h2>
+    <CodeBlock label="Provision R2, secrets, and deploy with Wrangler" code={provisionCommands} />
+  </section>
+
+  <section class="guide-section" id="live-walkthrough">
+    <h2>Live verification walkthrough</h2>
+    <p>
+      Once deployed, initialize a repository over HTTPS, stage and promote a change, and verify the
+      exported NDJSON bundle locally without trusting the host.
+    </p>
+    <CodeBlock label="End-to-end live verification" code={liveWalkthrough} />
+  </section>
+
+  <div class="guide-next">
+    <a href="/schemas/">Next: Schemas &amp; tool catalog →</a>
+    <a href="/security/">Review security &amp; threat model →</a>
+    <a href="/cli/">Back to CLI reference →</a>
+  </div>
+</GuideLayout>

@@ -1,0 +1,300 @@
+---
+import GuideLayout from "../layouts/GuideLayout.astro";
+import CodeBlock from "../components/CodeBlock.astro";
+
+const toc = [
+  { id: "core-design", label: "@bedstone/core runtime" },
+  { id: "bedstone-do", label: "BedstoneDO SQLite + R2" },
+  { id: "incremental-tx", label: "O(1) verification & tx seam" },
+  { id: "capability-tokens", label: "bst1 capability tokens" },
+  { id: "outbox", label: "Claim-Check outbox" },
+  { id: "http-api", label: "HTTP API reference" },
+  { id: "partial-hydration", label: "Partial hydration & streaming" },
+];
+
+const tokenSnippet = `import { issueCapabilityToken, verifyCapabilityToken } from "@bedstone/cloudflare/tokens";
+
+const issued = await issueCapabilityToken(
+  {
+    bedstoneId: "bedstone:<64-hex>",
+    scopes: ["read", "stage"],
+    keyId: "builder",
+    ttlMs: 15_000, // No 60s minimum floor
+  },
+  { algorithm: "hs256", hmacSecret: env.BEDSTONE_TOKEN_HMAC_SECRET },
+);
+// Returns compact bst1.<header>.<payload>.<sig> bearer token`;
+
+const partialHydration = `# 1. Tiny metadata bootstrap (567 B typical) with ETag/304
+curl -H "Authorization: Bearer $TOKEN" \
+  https://your-worker.example/repos/my-repo/refs
+
+# 2. Prefix-filtered batch hydration with inline content (up to 4 MiB/page)
+curl -H "Authorization: Bearer $TOKEN" \
+  "https://your-worker.example/repos/my-repo/files?ref=main&prefix=config/&inline=true&limit=256"
+
+# 3. Check scoped approval gate readiness before promotion
+curl -H "Authorization: Bearer $TOKEN" \
+  https://your-worker.example/repos/my-repo/stages/<stage_digest>/gates?ref=main
+
+# 4. Stream deterministic NDJSON bundle in O(1) isolate RAM
+curl -H "Authorization: Bearer $TOKEN" \
+  https://your-worker.example/repos/my-repo/bundle -o repo.ndjson`;
+---
+
+<GuideLayout
+  title="Storage & HTTP API — Bedstone"
+  heading="Storage & HTTP API"
+  description="Architecture of @bedstone/core (0 runtime dependencies across Node 24, Bun, and workerd) and @bedstone/cloudflare (BedstoneDO SQLite + FTS5 + R2, O(1) incremental verification, bst1 tokens, Claim-Check outbox, and partial-hydration HTTP API)."
+  currentPath="/architecture/"
+  toc={toc}
+>
+  <section class="guide-section" id="core-design">
+    <h2><code>@bedstone/core</code> — zero-dependency runtime</h2>
+    <p>
+      <code>@bedstone/core</code> has <strong>zero external runtime dependencies</strong> and uses
+      only standard WebCrypto (<code>crypto.subtle</code>), <code>TextEncoder</code>, and
+      <code>ReadableStream</code>. Every verification routine, JCS serializer, deterministic tree
+      diff, and NDJSON bundle codec produces byte-for-byte identical outputs across
+      <strong>Node 24+</strong>, <strong>Bun 1.4+</strong>, <strong>Cloudflare
+      <code>workerd</code></strong>, and modern browsers.
+    </p>
+    <ul>
+      <li><strong>Explicit results:</strong> Expected verification and validation failures return typed <code>Result&lt;T, BedstoneError&gt;</code> values rather than thrown exceptions.</li>
+      <li><strong>Plain-object ports:</strong> Side effects are injected through minimal interfaces (<code>clock</code>, <code>blobs</code>, <code>crypto</code>, <code>events</code>) so storage adapters stay small and testable.</li>
+    </ul>
+  </section>
+
+  <section class="guide-section" id="bedstone-do">
+    <h2><code>BedstoneDO</code> — SQLite + FTS5 + R2 spillover</h2>
+    <p>
+      <code>@bedstone/cloudflare</code> runs one SQLite-backed Cloudflare Durable Object
+      (<code>BedstoneDO</code>) per repository, routing requests at
+      <code>/repos/:repoKey/&lt;endpoint&gt;</code>. Storage splits cleanly into authoritative state
+      and rebuildable projections:
+    </p>
+    <div class="guide-grid">
+      <div class="guide-card">
+        <h3>Authoritative tables</h3>
+        <p>
+          <code>artifacts</code> (append-only log ordered by monotonic <code>seq</code>) and
+          <code>inline_blobs</code> for payloads <code>&lt;= 64 KiB</code>. Blobs
+          <code>&gt; 64 KiB</code> spill over to R2 at
+          <code>blobs/&lt;bedstone_id&gt;/&lt;sha256&gt;</code> with fail-closed SHA-256 verification
+          on every read.
+        </p>
+      </div>
+      <div class="guide-card">
+        <h3>Rebuildable derived projections</h3>
+        <p>
+          <code>refs</code>, <code>files</code>, <code>stages</code>, <code>tickets</code>,
+          <code>notes</code>, <code>alerts</code>, <code>approvals</code>,
+          <code>policy_state</code>, <code>gc_stage_tombstones</code>, and
+          <code>search_fts</code> (SQLite FTS5 indexing inline blobs full-text and R2 spillover blobs
+          by path + metadata).
+        </p>
+      </div>
+    </div>
+    <p>
+      Calling <code>POST /verify-and-rebuild</code> replays the entire authoritative log and blobs
+      through <code>@bedstone/core</code>, reports any derived-table drift, and atomically rebuilds
+      every derived table and FTS5 index inside one SQLite transaction.
+    </p>
+  </section>
+
+  <section class="guide-section" id="incremental-tx">
+    <h2>O(1) incremental verification &amp; strict async/sync seam</h2>
+    <p>
+      Cloudflare Durable Object SQLite transactions (<code>ctx.storage.transactionSync</code>) are
+      synchronous, while WebCrypto and R2 I/O are asynchronous. <code>BedstoneDO</code> enforces a
+      strict two-phase seam on every write:
+    </p>
+    <ol>
+      <li>
+        <strong>Async phase (outside SQLite tx):</strong> Verify the <code>bst1</code> capability
+        token, verify uploaded blob SHA-256 digests, fetch referenced R2 blobs, and run
+        <code>verifyArtifactIncremental()</code> from <code>@bedstone/core</code> (100% of V0–V6
+        rules backed by indexed SQLite lookups and a bounded committed-blob verification cache).
+      </li>
+      <li>
+        <strong>Sync commit phase (inside <code>transactionSync</code>):</strong> Re-check CAS head
+        and active policy head atomically, insert into <code>artifacts</code>, update derived
+        projections + FTS5, advance <code>SignedCheckpoint</code> (when host 1-of-1 checkpoint
+        signing is configured), and insert the Claim-Check outbox row in the exact same transaction.
+      </li>
+    </ol>
+    <p>
+      Alarm-driven <code>gcStages()</code> removes only expired, superseded, or canonically rejected
+      unpromoted stages and their unreferenced inline/R2 blobs, recording tombstones in
+      <code>gc_stage_tombstones</code> while keeping promoted stages and checkpoints permanently
+      intact.
+    </p>
+  </section>
+
+  <section class="guide-section" id="capability-tokens">
+    <h2><code>bst1</code> capability tokens</h2>
+    <p>
+      <code>@bedstone/cloudflare/tokens</code> issues compact short-lived bearer tokens signed with
+      <code>hs256</code> or <code>ed25519</code>. Tokens have <strong>no 60-second TTL floor</strong>,
+      bind a single <code>bedstoneId</code>, <code>keyId</code>, and explicit scopes
+      (<code>read</code>, <code>stage</code>, <code>append</code>, <code>promote</code>), and accept
+      explicit algorithm allowlists to prevent cross-algorithm confusion.
+    </p>
+    <CodeBlock label="@bedstone/cloudflare/tokens" code={tokenSnippet} />
+    <div class="guide-callout">
+      <strong>Defense in depth, not the root of trust</strong>
+      <p>
+        Capability tokens govern network admission and rate-limit isolation at the Worker boundary.
+        Even if a <code>promote</code>-scoped bearer token leaks, the attacker still cannot forge
+        V0–V6 artifact signatures or bypass active policy quorums.
+      </p>
+    </div>
+  </section>
+
+  <section class="guide-section" id="outbox">
+    <h2>Transactional Claim-Check outbox</h2>
+    <p>
+      Every accepted artifact writes a lightweight <code>ClaimCheckEvent</code> row into
+      <code>event_outbox</code> inside the same SQLite transaction—carrying <code>bedstoneId</code>,
+      <code>seq</code>, <code>digest</code>, <code>kind</code>, <code>ref</code>,
+      <code>actorKeyId</code>, optional <code>delegation</code> attribution
+      (<code>issuerId</code>, <code>delegateId</code>, <code>certDigest</code>), and
+      <code>occurredAt</code>.
+    </p>
+    <p>
+      Outbox rows drain idempotently via a Cloudflare Queue binding (<code>BEDSTONE_EVENTS</code>)
+      or a pluggable host callback, dead-lettering after 5 failed attempts
+      (<code>DEFAULT_OUTBOX_MAX_ATTEMPTS</code>) and inspectable via cursor-paginated
+      <code>GET /outbox</code>.
+    </p>
+  </section>
+
+  <section class="guide-section" id="http-api">
+    <h2>HTTP API reference</h2>
+    <p>
+      All repository endpoints are served under <code>/repos/:repoKey/&lt;endpoint&gt;</code>
+      (with <code>GET /health</code> at the Worker root). JSON write bodies are bounded at 16 MiB
+      and raw <code>PUT /blobs</code> uploads at 32 MiB.
+    </p>
+    <div class="guide-table-wrap">
+      <table class="guide-table">
+        <thead>
+          <tr>
+            <th>Method &amp; Path</th>
+            <th>Scope</th>
+            <th>Caching / Notes</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>POST /inception</code></td>
+            <td><code>promote</code></td>
+            <td>Initializes the repository with its root <code>inception</code> artifact and optional base64url blob map.</td>
+          </tr>
+          <tr>
+            <td><code>POST /artifacts</code></td>
+            <td><code>stage</code> | <code>append</code> | <code>promote</code></td>
+            <td>Submits any signed artifact; enforces live host clock window &amp; active policy head.</td>
+          </tr>
+          <tr>
+            <td><code>PUT /blobs</code></td>
+            <td><code>stage</code> | <code>append</code> | <code>promote</code></td>
+            <td>Pre-uploads raw binary blobs (inline &lt;= 64 KiB, R2 &gt; 64 KiB) with optional <code>?sha256=</code> check.</td>
+          </tr>
+          <tr>
+            <td><code>GET /blobs/:sha256</code></td>
+            <td><code>read</code></td>
+            <td>Content-addressed raw bytes; <code>ETag</code> / <code>304</code> + <code>immutable</code> cache header.</td>
+          </tr>
+          <tr>
+            <td><code>GET /refs</code></td>
+            <td><code>read</code></td>
+            <td>Compact refs, active policy digest, and projection counts; <code>ETag</code> / <code>304</code>.</td>
+          </tr>
+          <tr>
+            <td><code>GET /files</code></td>
+            <td><code>read</code></td>
+            <td>Prefix-filtered file listing (<code>?ref=&amp;prefix=&amp;inline=true&amp;limit=&amp;cursor=</code>; up to 256 inline files / 4 MiB or 1,000 metadata entries).</td>
+          </tr>
+          <tr>
+            <td><code>GET /files/:path</code></td>
+            <td><code>read</code></td>
+            <td>Single file bytes or <code>?meta=true</code> JSON; fast-path <code>ETag</code> / <code>304</code> before reading R2.</td>
+          </tr>
+          <tr>
+            <td><code>GET /history</code></td>
+            <td><code>read</code></td>
+            <td>Paginated DAG history filtered by <code>ref</code>, <code>kind</code>, <code>limit</code>, <code>cursor</code>, <code>reverse</code>.</td>
+          </tr>
+          <tr>
+            <td><code>GET /diff</code></td>
+            <td><code>read</code></td>
+            <td>Deterministic tree diff between any two refs, commits, or stage digests (<code>?from=&amp;to=</code>).</td>
+          </tr>
+          <tr>
+            <td><code>GET /search</code></td>
+            <td><code>read</code></td>
+            <td>SQLite FTS5 search across files, tickets, notes, and alerts (<code>?q=&amp;kind=&amp;ref=&amp;limit=</code>).</td>
+          </tr>
+          <tr>
+            <td><code>GET /stages/:digest/gates</code></td>
+            <td><code>read</code></td>
+            <td>Evaluates scoped <code>approvalGates</code> readiness (<code>ready</code>, <code>missingScopes</code>, per-gate approvals/rejections).</td>
+          </tr>
+          <tr>
+            <td><code>GET /checkpoint</code></td>
+            <td><code>read</code></td>
+            <td>Latest monotonic <code>SignedCheckpoint</code> with <code>ETag</code> / <code>304</code> (404 if unset or multi-signer external witness quorum).</td>
+          </tr>
+          <tr>
+            <td><code>GET /bundle</code></td>
+            <td><code>read</code></td>
+            <td>Streaming canonical NDJSON bundle with <code>x-bedstone-bundle-sha256</code> in O(1) isolate RAM.</td>
+          </tr>
+          <tr>
+            <td><code>GET /state</code></td>
+            <td><code>read</code></td>
+            <td>Full verified state snapshot (pass <code>?includeTrees=false</code> to omit heavy file maps).</td>
+          </tr>
+          <tr>
+            <td><code>POST /verify-and-rebuild</code></td>
+            <td><code>promote</code></td>
+            <td>Full async log + blob verification and atomic derived projection / FTS5 rebuild.</td>
+          </tr>
+          <tr>
+            <td><code>POST /gc-stages</code></td>
+            <td><code>promote</code></td>
+            <td>Triggers immediate stage garbage collection using the DO's authoritative clock.</td>
+          </tr>
+          <tr>
+            <td><code>GET /outbox</code> / <code>POST /drain-outbox</code></td>
+            <td><code>read</code> / <code>promote</code></td>
+            <td>Inspect cursor-paginated pending Claim-Check events or trigger manual queue drain.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="guide-section" id="partial-hydration">
+    <h2>Partial hydration &amp; streaming NDJSON bundles</h2>
+    <p>
+      Agents and services rarely need to download an entire repository to read one subtree or check
+      whether a branch moved. Bedstone supports two complementary access patterns: fast conditional
+      partial hydration for day-to-day reads, and streaming full-bundle export for zero-trust
+      offline audits.
+    </p>
+    <CodeBlock label="Partial hydration & streaming bundle export" code={partialHydration} />
+    <p>
+      <code>GET /bundle</code> streams manifests and one blob at a time through WebCrypto's
+      <code>DigestStream("SHA-256")</code>, keeping Workers isolate memory flat regardless of
+      repository size while failing closed on any missing or corrupted blob.
+    </p>
+  </section>
+
+  <div class="guide-next">
+    <a href="/cli/">Next: CLI reference →</a>
+    <a href="/deploy/">Self-host on Cloudflare →</a>
+    <a href="/protocol/">Back to protocol →</a>
+  </div>
+</GuideLayout>

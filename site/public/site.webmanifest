@@ -1,0 +1,21 @@
+{
+  "name": "Bedstone",
+  "short_name": "Bedstone",
+  "description": "Self-hosted cryptographic artifact repository for Cloudflare Durable Objects SQLite and R2.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#16181d",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    },
+    {
+      "src": "/brand/logo-mark-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

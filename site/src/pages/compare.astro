@@ -1,0 +1,166 @@
+---
+import GuideLayout from "../layouts/GuideLayout.astro";
+
+const toc = [
+  { id: "side-by-side", label: "Side-by-side comparison" },
+  { id: "vs-cloudflare-artifacts", label: "Bedstone vs. Cloudflare Artifacts" },
+  { id: "vs-git", label: "Bedstone vs. Git servers" },
+  { id: "vs-object-storage", label: "Bedstone vs. plain object storage" },
+  { id: "when-to-use", label: "Choosing the right tool" },
+];
+---
+
+<GuideLayout
+  title="Comparisons — Bedstone"
+  heading="How Bedstone compares"
+  description="An honest, domain-agnostic comparison of Bedstone against Cloudflare Artifacts, Git servers, and plain object storage."
+  currentPath="/compare/"
+  toc={toc}
+>
+  <section class="guide-section" id="side-by-side">
+    <h2>Side-by-side comparison</h2>
+    <p>
+      Bedstone solves a narrow, specific problem: self-hosted, multi-actor versioned repositories
+      where cryptographic authorization, review approvals, and offline auditability live inside the
+      repository format itself rather than in a hosting platform's database.
+    </p>
+    <div class="guide-table-wrap">
+      <table class="guide-table">
+        <thead>
+          <tr>
+            <th>Capability</th>
+            <th>Bedstone</th>
+            <th>Cloudflare Artifacts</th>
+            <th>Git servers (GitHub / GitLab / Gitea)</th>
+            <th>Plain object storage (R2 / S3)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Hosting model</strong></td>
+            <td>Self-hosted in your own Cloudflare account (DO SQLite + R2) or local filesystem.</td>
+            <td>Managed Git-compatible repository service hosted by Cloudflare.</td>
+            <td>SaaS or self-hosted server + database + filesystem.</td>
+            <td>Managed key-value object bucket.</td>
+          </tr>
+          <tr>
+            <td><strong>Root of trust</strong></td>
+            <td>Signed <code>inception</code> artifact (<code>bedstone:&lt;sha256&gt;</code>); host is untrusted for validity.</td>
+            <td>Cloudflare platform auth &amp; API tokens.</td>
+            <td>Platform RBAC, branch protection rules, and server-side hooks.</td>
+            <td>IAM / bucket policies &amp; presigned URLs.</td>
+          </tr>
+          <tr>
+            <td><strong>Offline verification</strong></td>
+            <td>Full V0–V7 DAG, quorum, approval gate &amp; TUF checkpoint verification from one NDJSON bundle.</td>
+            <td>Standard Git object hash integrity (no built-in policy/approval verification).</td>
+            <td>Optional GPG/SSH commit signatures; PR approvals &amp; branch rules live only in host DB.</td>
+            <td>Checksum/ETag per object only.</td>
+          </tr>
+          <tr>
+            <td><strong>Staging vs. promotion</strong></td>
+            <td>First-class ephemeral <code>stage</code> + CAS <code>promote</code> + alarm GC.</td>
+            <td>Standard Git branches / refs.</td>
+            <td>Branches + platform pull requests.</td>
+            <td>Manual prefix conventions.</td>
+          </tr>
+          <tr>
+            <td><strong>Delegation &amp; approvals</strong></td>
+            <td>1-hop attenuated Ed25519 certs, WebAuthn <code>UV=1/BE=0</code>, per-scope <code>approvalGates</code>.</td>
+            <td>Platform-level API tokens.</td>
+            <td>Platform review rules &amp; PATs / GitHub Apps.</td>
+            <td>Short-lived STS / presigned URLs.</td>
+          </tr>
+          <tr>
+            <td><strong>Tickets, notes &amp; alerts</strong></td>
+            <td>Signed, immutable DAG artifacts indexed by FTS5 and exported inside bundles.</td>
+            <td>Not built in.</td>
+            <td>Platform database (separate from Git DAG).</td>
+            <td>Not built in.</td>
+          </tr>
+          <tr>
+            <td><strong>Partial hydration</strong></td>
+            <td><code>GET /refs</code> (ETag/304) + prefix-filtered inline <code>GET /files</code> + FTS5 <code>GET /search</code>.</td>
+            <td>Git smart HTTP / clone / sparse fetch.</td>
+            <td>REST/GraphQL APIs + Git partial clone.</td>
+            <td>Single-object <code>GET</code> + prefix <code>ListObjects</code>.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="guide-section" id="vs-cloudflare-artifacts">
+    <h2>Bedstone vs. Cloudflare Artifacts</h2>
+    <p>
+      <strong>Cloudflare Artifacts</strong> provides managed Git-compatible storage built for
+      high-throughput Git workflows on Cloudflare without managing Durable Objects or SQLite schemas
+      yourself. If your primary need is standard Git wire-protocol compatibility (<code>git clone</code>,
+      <code>git push</code>, existing Git tooling) with platform-managed auth, Cloudflare Artifacts
+      is the simpler fit.
+    </p>
+    <p>
+      <strong>Bedstone</strong> is self-hosted inside your own Workers account and replaces Git's
+      mutable server-side branch protection with an explicit cryptographic protocol: RFC 8785 JCS
+      manifests, parent-policy lineage (V1/V2), 1-hop attenuated delegation certificates, WebAuthn
+      hardware-bound approval gates, Fossil-style embedded tickets/notes/alerts, and GC-safe TUF
+      checkpoints verifiable completely offline.
+    </p>
+  </section>
+
+  <section class="guide-section" id="vs-git">
+    <h2>Bedstone vs. Git servers</h2>
+    <p>
+      Git excels at distributed source-code collaboration, rich merge history, submodules, and a
+      massive ecosystem of IDEs and CI integrations. However, Git separates code from governance:
+      branch protection, pull-request approvals, issue trackers, and reviewer identities live in a
+      centralized platform database. If you export a bare Git repository, you lose cryptographic proof
+      of who approved a merge, which policy was active at the time, or whether an approval was
+      revoked before promotion.
+    </p>
+    <p>
+      Bedstone keeps governance, proposals, approvals, tickets, notes, and alerts inside the same
+      signed DAG so any downstream verifier can audit both the files and the exact authorization
+      chain offline.
+    </p>
+  </section>
+
+  <section class="guide-section" id="vs-object-storage">
+    <h2>Bedstone vs. plain object storage (R2 / S3)</h2>
+    <p>
+      Plain R2 or S3 buckets are ideal for immutable static assets, backups, and large media files
+      where you only need bucket IAM and key-value reads. They do not provide atomic multi-file tree
+      snapshots, compare-and-swap ref promotion, FTS5 search, cryptographic quorum enforcement, or
+      rollback-resistant checkpoints. Bedstone uses R2 where object storage shines—storing spillover
+      blobs <code>&gt; 64 KiB</code> content-addressed by SHA-256—while letting a per-repository
+      SQLite Durable Object enforce atomic CAS, incremental verification, and indexing.
+    </p>
+  </section>
+
+  <section class="guide-section" id="when-to-use">
+    <h2>Choosing the right tool</h2>
+    <ul>
+      <li>
+        <strong>Use Bedstone</strong> when multiple automated workers, services, or human reviewers
+        propose and promote versioned artifacts and you want host-independent cryptographic proof of
+        policy lineage, scoped approvals, and rollback protection inside a single self-hosted
+        Cloudflare Worker.
+      </li>
+      <li>
+        <strong>Use a Git server or Cloudflare Artifacts</strong> when you need standard Git CLI
+        compatibility, large developer monorepos with complex rebases/merges, or turnkey Git-native
+        CI integrations.
+      </li>
+      <li>
+        <strong>Use plain R2 / S3</strong> when you are storing unversioned blobs, media assets, or
+        append-only logs where bucket IAM already meets your trust model.
+      </li>
+    </ul>
+  </section>
+
+  <div class="guide-next">
+    <a href="/protocol/">Read the protocol →</a>
+    <a href="/deploy/">Self-host on Cloudflare →</a>
+    <a href="/">Back to overview →</a>
+  </div>
+</GuideLayout>

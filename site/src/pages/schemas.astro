@@ -1,0 +1,244 @@
+---
+import GuideLayout from "../layouts/GuideLayout.astro";
+import CodeBlock from "../components/CodeBlock.astro";
+import {
+  ARTIFACT_KINDS,
+  CATALOG_META,
+  ERROR_CODES,
+  ROLES,
+  TOOL_ENTRIES,
+} from "../data/toolsCatalog";
+
+const toc = [
+  { id: "catalog-overview", label: "Catalog overview" },
+  { id: "tool-schemas", label: "All 16 tool contracts" },
+  { id: "policy-shape", label: "Policy & ApprovalGate shape" },
+  { id: "stage-promote-shape", label: "Stage & Promote manifests" },
+  { id: "checkpoint-pin-shape", label: "SignedCheckpoint & PinnedCheckpoint" },
+  { id: "error-codes", label: "BedstoneErrorCode reference" },
+];
+
+const policyJson = `{
+  "signers": {
+    "founder": {
+      "id": "founder",
+      "algorithm": "webauthn-es256",
+      "public_key": { "kty": "EC", "crv": "P-256", "x": "<b64u>", "y": "<b64u>" },
+      "credential_id": "<b64u>",
+      "roles": ["promoter", "steward", "approver"],
+      "approvalScopes": ["security", "release"]
+    },
+    "ci-issuer": {
+      "id": "ci-issuer",
+      "algorithm": "ed25519",
+      "public_key": { "kty": "OKP", "crv": "Ed25519", "x": "<b64u>" },
+      "roles": ["contributor"],
+      "delegation": {
+        "allowedKinds": ["stage", "note"],
+        "maxTtlMs": 3600000,
+        "allowedPathPrefixes": ["services/"],
+        "allowedTargetRefs": ["main"],
+        "maxStageTtlMs": 86400000
+      }
+    }
+  },
+  "promotionQuorum": { "k": 1, "roles": ["promoter"], "distinctFromAuthor": true },
+  "policyQuorum": { "k": 1, "roles": ["promoter"] },
+  "emergencyRevocation": { "k": 1, "roles": ["steward"] },
+  "commitRolesByRef": { "main": [] },
+  "deviceBoundOnly": true,
+  "approvalGates": [
+    {
+      "scope": "security",
+      "k": 1,
+      "roles": ["approver"],
+      "refs": ["main"],
+      "requireWebAuthn": true,
+      "deviceBoundOnly": true,
+      "distinctFromAuthor": true
+    }
+  ],
+  "approvalGateExecutorRoles": ["promoter"],
+  "checkpointPolicy": { "signerIds": ["witness-1"], "k": 1 }
+}`;
+
+const stagePromoteJson = `// StageManifest (ephemeral proposal; does not advance committed refs)
+{
+  "format": 1,
+  "kind": "stage",
+  "bedstone_id": "bedstone:<64-hex>",
+  "policy_ref": "<active-policy-sha256>",
+  "stage_id": "stg-2026-001",
+  "base_commit": "<parent-commit-sha256>",
+  "parents": ["<parent-commit-sha256>"],
+  "signed_at": 1767052800000,
+  "tree": {
+    "config/limits.json": { "sha256": "<64-hex>", "size": 148, "mode": "100644" }
+  },
+  "tree_digest": "<64-hex>",
+  "summary": "Raise worker concurrency cap",
+  "ttl_ms": 86400000,
+  "target_ref": "main",
+  "signatures": [{ "key_id": "...", "algorithm": "delegated-ed25519", "cert": { ... }, "signature": "..." }]
+}
+
+// PromoteManifest (advances ref head via parent CAS)
+{
+  "format": 1,
+  "kind": "promote",
+  "bedstone_id": "bedstone:<64-hex>",
+  "ref": "main",
+  "parents": ["<parent-commit-sha256>"],
+  "policy_ref": "<active-policy-sha256>",
+  "signed_at": 1767053100000,
+  "stage_digest": "<stage-manifest-sha256>",
+  "tree_digest": "<64-hex>",
+  "approval_digests": ["<approval-manifest-sha256>"],
+  "message": "Promote verified config change",
+  "signatures": [{ "key_id": "founder", "algorithm": "webauthn-es256", "authenticator_data": "...", "client_data_json": "...", "signature": "..." }]
+}`;
+
+const pinJson = `// PinnedCheckpoint (stored locally by offline consumers, e.g. --pin-file)
+{
+  "bedstoneId": "bedstone:<64-hex>",
+  "checkpointVersion": 12,
+  "checkpointDigest": "<64-hex>",
+  "activePolicyDigest": "<64-hex>",
+  "refs": {
+    "main": "<64-hex>",
+    "policy": "<64-hex>"
+  },
+  "permanentNonBranchCount": 47,
+  "permanentNonBranchDigest": "<64-hex>"
+}`;
+---
+
+<GuideLayout
+  title="Schemas & Tool Catalog — Bedstone"
+  heading="Schemas & tool catalog"
+  description="Complete JSON Schema Draft 2020-12 contract exported at @bedstone/core/tools.json—covering all 16 repository operations, 53 schema definitions, signed manifest shapes, and typed error codes."
+  currentPath="/schemas/"
+  toc={toc}
+>
+  <section class="guide-section" id="catalog-overview">
+    <h2>Catalog overview</h2>
+    <p>
+      <code>@bedstone/core/tools.json</code> publishes the canonical, machine-readable JSON Schema
+      catalog for Bedstone CLI, MCP, and agent integrations. This page is generated directly from
+      that schema artifact.
+    </p>
+    <div class="guide-callout guide-callout-accent">
+      <strong>Download the canonical schema</strong>
+      <p>
+        Schema ID: <code>{CATALOG_META.id}</code> · Version <code>{CATALOG_META.version}</code> ·
+        <strong>{CATALOG_META.toolsCount} tools</strong> and <strong>{CATALOG_META.defsCount} <code>$defs</code></strong>.
+        <a href="/schemas/tools-v0.json">Open raw tools-v0.json →</a>
+      </p>
+    </div>
+    <ul>
+      <li><strong>Artifact kinds ({ARTIFACT_KINDS.length}):</strong> {ARTIFACT_KINDS.map((k, i) => (<>{i > 0 && ", "}<code>{k}</code></>))}</li>
+      <li><strong>Signer roles ({ROLES.length}):</strong> {ROLES.map((r, i) => (<>{i > 0 && ", "}<code>{r}</code></>))}</li>
+    </ul>
+  </section>
+
+  <section class="guide-section" id="tool-schemas">
+    <h2>All {TOOL_ENTRIES.length} tool contracts</h2>
+    <p>
+      Each tool defines strict Draft 2020-12 <code>inputSchema</code> and
+      <code>outputSchema</code> contracts referencing shared <code>$defs</code>.
+    </p>
+    <div class="guide-table-wrap">
+      <table class="guide-table">
+        <thead>
+          <tr>
+            <th>Tool name</th>
+            <th>Required inputs</th>
+            <th>Description</th>
+          </tr>
+        </thead>
+        <tbody>
+          {TOOL_ENTRIES.map((tool) => (
+            <tr>
+              <td><code>{tool.name}</code></td>
+              <td>
+                <span class="wrap-code">
+                  {tool.requiredInputs.map((req, idx) => (
+                    <>{idx > 0 && ", "}<code>{req}</code></>
+                  ))}
+                </span>
+              </td>
+              <td>{tool.description}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="guide-section" id="policy-shape">
+    <h2><code>Policy</code> &amp; <code>ApprovalGate</code> shape</h2>
+    <p>
+      Carried inside both <code>InceptionManifest.policy</code> and subsequent
+      <code>PolicyManifest.policy</code> updates with <code>additionalProperties: false</code>.
+    </p>
+    <CodeBlock label="$defs.Policy (abbreviated example)" code={policyJson} />
+  </section>
+
+  <section class="guide-section" id="stage-promote-shape">
+    <h2><code>StageManifest</code> &amp; <code>PromoteManifest</code></h2>
+    <p>
+      Stages carry a complete content-addressed <code>tree</code> and <code>tree_digest</code>;
+      fast-forward promotions reference the verified <code>stage_digest</code> and any required
+      <code>approval_digests</code>.
+    </p>
+    <CodeBlock label="$defs.StageManifest & $defs.PromoteManifest" code={stagePromoteJson} />
+  </section>
+
+  <section class="guide-section" id="checkpoint-pin-shape">
+    <h2><code>SignedCheckpoint</code> &amp; <code>PinnedCheckpoint</code></h2>
+    <p>
+      Consumers verify monotonic checkpoints against a local 7-field <code>PinnedCheckpoint</code>
+      to prove policy ancestry, ref ancestry, and log-ordered permanent prefix extension without
+      retaining full historical bundles.
+    </p>
+    <CodeBlock label="$defs.PinnedCheckpoint" code={pinJson} />
+  </section>
+
+  <section class="guide-section" id="error-codes">
+    <h2><code>BedstoneErrorCode</code> reference</h2>
+    <p>
+      Every core, Cloudflare Worker, and CLI operation reports verification failures using one of
+      these {ERROR_CODES.length} discriminated error codes:
+    </p>
+    <div class="guide-table-wrap">
+      <table class="guide-table">
+        <thead>
+          <tr>
+            <th>Code</th>
+            <th>Triggered when</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>SelfAuthorization</code></td><td>A <code>policy</code> artifact relies on a key it introduces, unrevokes, or elevates (V2).</td></tr>
+          <tr><td><code>InsufficientRole</code></td><td>Signer lacks the role, delegation scope, or <code>pathRules</code> clearance required for the artifact kind.</td></tr>
+          <tr><td><code>BindingMismatch</code></td><td>Mismatched <code>bedstone_id</code>, <code>ref</code>, <code>parents</code>, <code>policy_ref</code>, <code>target_digest</code>, delegate impersonation, or checkpoint equivocation (V3).</td></tr>
+          <tr><td><code>UserVerificationRequired</code></td><td>WebAuthn assertion missing <code>UP = 1</code> or <code>UV = 1</code> (V5).</td></tr>
+          <tr><td><code>DeviceBoundKeyRequired</code></td><td>WebAuthn assertion has <code>BE = 1</code> when repo policy or a gate requires <code>deviceBoundOnly: true</code> (V5).</td></tr>
+          <tr><td><code>KeyExpired</code></td><td>Timestamp falls outside <code>[notBefore, notAfter]</code> or delegation widens issuer window (V4).</td></tr>
+          <tr><td><code>KeyRevoked</code></td><td>Signer is revoked under the governing policy at evaluation time (V4).</td></tr>
+          <tr><td><code>QuorumNotMet</code></td><td>Fewer than <code>k</code> distinct signer fingerprints, unsatisfied <code>approvalGates</code>, or failed <code>distinctFromAuthor</code> (V6).</td></tr>
+          <tr><td><code>HeadMismatch</code></td><td>CAS parent head mismatch, checkpoint version/policy/ref rollback, or permanent log truncation.</td></tr>
+          <tr><td><code>DigestMismatch</code></td><td>Blob bytes, JCS manifest hash, <code>tree_digest</code>, or ordered permanent log digest does not match.</td></tr>
+          <tr><td><code>InvalidManifest</code></td><td>Malformed JSON, schema violation, invalid SPKI/Ed25519 torsion point, or unknown route/flag.</td></tr>
+          <tr><td><code>CorruptProjection</code></td><td>Claimed or cached derived projection diverges from deterministic replay of the verified DAG (V7).</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <div class="guide-next">
+    <a href="/security/">Next: Security &amp; threat model →</a>
+    <a href="/schemas/tools-v0.json">Download tools-v0.json →</a>
+    <a href="/protocol/">Back to protocol →</a>
+  </div>
+</GuideLayout>
