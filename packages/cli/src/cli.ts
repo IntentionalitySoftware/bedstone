@@ -24,7 +24,7 @@ import {
   type CliRunResult,
 } from "./io.js";
 
-export const CLI_VERSION = "0.0.1";
+export const CLI_VERSION = "0.2.0";
 
 const HELP_TEXT = `bedstone v${CLI_VERSION} — Offline-first cryptographic artifact repository CLI
 

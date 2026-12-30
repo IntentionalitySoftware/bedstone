@@ -46,7 +46,7 @@ describe("@bedstone/cli command edge cases & human output", () => {
 
     const version = await runCli(["--version", "--json"], io);
     expect(version.exitCode).toBe(0);
-    expect(JSON.parse(version.stdout)).toEqual({ ok: true, version: "0.0.1" });
+    expect(JSON.parse(version.stdout)).toEqual({ ok: true, version: "0.2.0" });
 
     const unknownHuman = await runCli(["bogus-cmd"], io);
     expect(unknownHuman.exitCode).toBe(1);

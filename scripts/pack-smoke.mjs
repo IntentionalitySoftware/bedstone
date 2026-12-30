@@ -192,8 +192,8 @@ import {
 } from "@bedstone/core";
 import toolsCatalog from "@bedstone/core/tools.json" with { type: "json" };
 
-if (!toolsCatalog || !Array.isArray(toolsCatalog.tools) || toolsCatalog.tools.length === 0) {
-  throw new Error("tools.json catalog missing tools array");
+if (!toolsCatalog || toolsCatalog.version !== "0.2.0" || !Array.isArray(toolsCatalog.tools) || toolsCatalog.tools.length === 0) {
+  throw new Error("tools.json catalog version/tools check failed");
 }
 
 const key = await generateEd25519KeyPair();
@@ -253,6 +253,9 @@ console.log(JSON.stringify({
 
   const helpOut = run(bedstoneBin, ["--help"], { cwd: repoDir });
   assert(helpOut.includes("Usage:") && helpOut.includes("bedstone <command>"), "--help output missing Usage");
+
+  const versionRes = JSON.parse(run(bedstoneBin, ["--version", "--json"], { cwd: repoDir }));
+  assert(versionRes.ok === true && versionRes.version === "0.2.0", "CLI --version expected 0.2.0");
 
   const initRes = JSON.parse(
     run(bedstoneBin, ["init", "--rp-id", "smoke.example", "--key-id", "founder", "--json"], { cwd: repoDir }),

@@ -3,7 +3,7 @@
   "$id": "https://bedstone.dev/schemas/tools-v0.json",
   "title": "Bedstone v0 Tool Catalog",
   "description": "Declarative JSON Schema catalog of Bedstone cryptographic artifact repository operations and signed manifest schemas for CLI, MCP, and agent integrations.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "$defs": {
     "Sha256Hex": {
       "type": "string",
