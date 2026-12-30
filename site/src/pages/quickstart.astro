@@ -1,0 +1,243 @@
+---
+import GuideLayout from "../layouts/GuideLayout.astro";
+import CodeBlock from "../components/CodeBlock.astro";
+
+const toc = [
+  { id: "install", label: "1. Install the CLI" },
+  { id: "first-repo", label: "2. Create a local repository" },
+  { id: "stage-promote", label: "3. Stage, diff & promote" },
+  { id: "approval-gate", label: "4. Add an approval gate" },
+  { id: "export-verify", label: "5. Export & verify offline" },
+  { id: "typescript-sdk", label: "6. Use from TypeScript" },
+];
+
+const installFromSource = `# Requires Node.js 24+ and pnpm
+git clone https://github.com/IntentionalitySoftware/bedstone.git
+cd bedstone
+pnpm install
+pnpm build
+
+# Link the 'bedstone' binary into your PATH (or invoke packages/cli/dist/bin.js)
+npm link ./packages/cli
+bedstone --version
+# => 0.2.0`;
+
+const initAndAdmit = `mkdir my-configs && cd my-configs
+
+# 1. Initialize the repository and generate a founding Ed25519 key
+bedstone init --rp-id example.com --key-id founder
+
+# 2. Create a second key that is ONLY allowed to propose stages (not promote to main)
+bedstone policy admit --key-id agent-ci --roles stage --generate`;
+
+const stageAndPromote = `# 1. Create a file and propose it as an isolated stage using the agent key
+mkdir -p config
+cat <<'EOF' > config/limits.json
+{
+  "maxConcurrency": 16,
+  "timeoutMs": 5000
+}
+EOF
+
+bedstone stage --file config/limits.json --key agent-ci --summary "Add initial worker limits"
+# Prints: Staged <stage_digest> (e.g. 4b19e7c2...)
+
+# 2. Capture the latest stage digest (or copy the short prefix printed above)
+STAGE=$(bedstone log --kind stage --limit 1 --json | node -e '
+  const data = JSON.parse(require("fs").readFileSync(0, "utf8"));
+  console.log(data.entries[0].digest);
+')
+
+# 3. Inspect what changed against main — notice main still has 0 files!
+bedstone diff main "$STAGE"
+
+# 4. Promote the verified stage onto main using the founder key
+bedstone promote "$STAGE" --ref main --key founder --message "Publish initial limits"
+
+# 5. Read the committed files on main
+bedstone files --ref main --inline`;
+
+const addApprovalGate = `# 1. Admit a security reviewer key with the 'security' approval scope
+bedstone policy admit --key-id sec-reviewer --roles approver --approval-scopes security --generate
+
+# 2. Require at least 1 'security' approval from someone other than the stage author before main can advance
+bedstone policy gates --add security --k 1 --roles approver --refs main --distinct-from-author --key founder
+
+# 3. Have the agent stage a change
+cat <<'EOF' > config/limits.json
+{
+  "maxConcurrency": 64,
+  "timeoutMs": 5000
+}
+EOF
+STAGE2=$(bedstone stage --file config/limits.json --key agent-ci --summary "Raise concurrency to 64" --json | node -e '
+  console.log(JSON.parse(require("fs").readFileSync(0, "utf8")).stageDigest);
+')
+
+# 4. Check gate readiness (reports ready: no, missing_scopes: security)
+bedstone stage status "$STAGE2" --ref main
+
+# 5. Sign the scoped approval and promote with --auto-approvals
+bedstone approve "$STAGE2" --decision approved --scope security --key sec-reviewer
+bedstone promote "$STAGE2" --ref main --auto-approvals --key founder --message "Approved capacity bump"`;
+
+const exportAndVerify = `# Export the entire repository (manifests + file blobs; private keys are never included)
+bedstone export --out my-configs.ndjson
+
+# Verify every signature, approval gate, and file digest from inception — zero network access
+bedstone verify my-configs.ndjson`;
+
+const tsSnippet = `import {
+  FORMAT_VERSION,
+  computeTreeDigest,
+  createMemoryBlobStore,
+  generateEd25519KeyPair,
+  sha256Hex,
+  signArtifactEd25519,
+  utf8Encode,
+  verifyRepository,
+  type InceptionManifestUnsigned,
+} from "@bedstone/core";
+
+const founder = await generateEd25519KeyPair();
+const blobs = createMemoryBlobStore();
+
+const bytes = utf8Encode('{"maxConcurrency":16}\\n');
+const sha256 = await sha256Hex(bytes);
+await blobs.put(sha256, bytes);
+
+const initialTree = {
+  "config/limits.json": { sha256, size: bytes.byteLength, mode: "100644" },
+};
+const treeDigest = await computeTreeDigest(initialTree);
+if (!treeDigest.ok) throw new Error(treeDigest.error.message);
+
+const unsigned: InceptionManifestUnsigned = {
+  format: FORMAT_VERSION,
+  kind: "inception",
+  signed_at: Date.now(),
+  rp_id: "example.com",
+  allowed_origins: ["https://example.com"],
+  policy: {
+    signers: {
+      founder: {
+        id: "founder",
+        algorithm: "ed25519",
+        public_key: founder.publicKeyBase64Url,
+        roles: ["promoter", "steward", "stage", "approver"],
+      },
+    },
+    promotionQuorum: { k: 1, roles: ["promoter"] },
+  },
+  initial_tree: initialTree,
+  tree_digest: treeDigest.value,
+};
+
+const sig = await signArtifactEd25519(founder.privateKey, "founder", unsigned);
+if (!sig.ok) throw new Error(sig.error.message);
+
+const verified = await verifyRepository({
+  artifacts: [{ ...unsigned, signatures: [sig.value] }],
+  ports: { blobs },
+});
+if (!verified.ok) throw new Error(verified.error.message);
+
+console.log("Verified repository:", verified.value.bedstoneId);`;
+---
+
+<GuideLayout
+  title="Quickstart — Bedstone"
+  heading="Quickstart"
+  description="Install Bedstone, create a repository locally in two minutes, separate agent staging keys from human promoters, add an approval gate, and verify an exported bundle offline."
+  currentPath="/quickstart/"
+  toc={toc}
+>
+  <section class="guide-section" id="install">
+    <h2>1. Install the CLI</h2>
+    <p>
+      Bedstone runs on <strong>Node.js 24+</strong> (or Bun 1.4+) using built-in WebCrypto with
+      zero third-party runtime dependencies in <code>@bedstone/core</code> and
+      <code>@bedstone/cli</code>. You do not need a Cloudflare account to run Bedstone locally.
+    </p>
+    <p>
+      Clone and build the workspace from GitHub to put the <code>bedstone</code> CLI on your
+      <code>PATH</code>:
+    </p>
+    <CodeBlock label="Build and link @bedstone/cli from source" code={installFromSource} />
+  </section>
+
+  <section class="guide-section" id="first-repo">
+    <h2>2. Create a local repository &amp; agent key</h2>
+    <p>
+      Initialize a new folder with <code>bedstone init</code>, then create a restricted
+      <code>stage</code>-only key for an automated agent or CI job:
+    </p>
+    <CodeBlock label="Initialize repo and admit a staging key" code={initAndAdmit} />
+    <div class="guide-callout">
+      <strong>What <code>.bedstone/</code> creates on disk</strong>
+      <p>
+        <code>.bedstone/artifacts.ndjson</code> stores the signed manifest history (starting with
+        your <code>inception</code> artifact, whose SHA-256 hash permanently names the repo
+        <code>bedstone:&lt;sha256&gt;</code>). <code>.bedstone/blobs/</code> stores content-addressed
+        file bytes. <code>.bedstone/keys/</code> holds local Ed25519 private keys with
+        <code>0600</code> permissions and is <strong>never</strong> included when you export a
+        bundle.
+      </p>
+    </div>
+  </section>
+
+  <section class="guide-section" id="stage-promote">
+    <h2>3. Stage a proposal, inspect the diff, and promote</h2>
+    <p>
+      Because <code>agent-ci</code> only has the <code>stage</code> role, it can upload proposed
+      file changes without modifying <code>main</code>. If <code>agent-ci</code> tries to run
+      <code>bedstone promote</code>, verification rejects it with <code>InsufficientRole</code>.
+    </p>
+    <CodeBlock label="Stage with agent-ci, promote with founder" code={stageAndPromote} />
+  </section>
+
+  <section class="guide-section" id="approval-gate">
+    <h2>4. Require an approval gate on <code>main</code></h2>
+    <p>
+      For sensitive repositories, you can require one or more scoped sign-offs (for example
+      <code>security</code> or <code>release</code>) before any stage can be promoted onto
+      <code>main</code>. Signer and gate rules live on the repository's <code>policy</code> ref—so
+      updating governance never clobbers files on <code>main</code>.
+    </p>
+    <CodeBlock label="Add a security gate, approve a stage, and promote" code={addApprovalGate} />
+  </section>
+
+  <section class="guide-section" id="export-verify">
+    <h2>5. Export one file and verify offline</h2>
+    <p>
+      <code>bedstone export</code> packages every manifest, file blob, approval, and policy update
+      into a deterministic <code>.ndjson</code> bundle. Any downstream machine or deployer can
+      audit the entire repository with zero network calls:
+    </p>
+    <CodeBlock label="Export and verify offline" code={exportAndVerify} />
+  </section>
+
+  <section class="guide-section" id="typescript-sdk">
+    <h2>6. Use <code>@bedstone/core</code> directly from TypeScript</h2>
+    <p>
+      If you are embedding Bedstone inside your own Worker, service, or browser app instead of
+      shelling out to the CLI, <code>@bedstone/core</code> exposes the same pure verification and
+      signing primitives directly:
+    </p>
+    <CodeBlock label="Create, sign, and verify in memory (@bedstone/core)" code={tsSnippet} />
+    <div class="guide-callout guide-callout-accent">
+      <strong>Ready to share this repository over HTTPS?</strong>
+      <p>
+        Follow <a href="/deploy/">Self-hosting on Cloudflare</a> to deploy <code>BedstoneDO</code>
+        on Cloudflare Workers + R2, push your local repository's <code>inception</code> artifact,
+        and run the exact same CLI commands against <code>--remote https://...</code>.
+      </p>
+    </div>
+  </section>
+
+  <div class="guide-next">
+    <a href="/examples/">Next: Concrete examples →</a>
+    <a href="/deploy/">Self-host on Cloudflare →</a>
+    <a href="/cli/">Full CLI reference →</a>
+  </div>
+</GuideLayout>

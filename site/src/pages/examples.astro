@@ -1,0 +1,201 @@
+---
+import GuideLayout from "../layouts/GuideLayout.astro";
+import CodeBlock from "../components/CodeBlock.astro";
+
+const toc = [
+  { id: "agent-proposals", label: "1. Sandboxed AI agent proposals" },
+  { id: "partial-hydration", label: "2. Fast prefix reads & FTS5 search" },
+  { id: "release-gates", label: "3. Multi-party gates & review tickets" },
+  { id: "offline-bundles", label: "4. Offline release bundles & pins" },
+];
+
+const delegatedAgentSetup = `# 1. Once (by founder): allow 'orchestrator' to mint short-lived staging certs under prompts/
+bedstone policy admit --key-id orchestrator --roles contributor \\
+  --delegate-kinds stage,note \\
+  --delegate-paths prompts/ \\
+  --delegate-refs main \\
+  --delegate-max-ttl-ms 1800000 \\
+  --generate --key founder
+
+# 2. Per task (no policy mutation needed!): mint a 30-minute keypair + 1-hop certificate for one agent run
+bedstone keygen --key-id run-42 --out ./run-42-key.json
+bedstone delegate issue \\
+  --issuer orchestrator \\
+  --delegate-id run-42 \\
+  --delegate-key ./run-42-key.json \\
+  --kinds stage,note \\
+  --paths prompts/ \\
+  --refs main \\
+  --ttl-ms 1800000 \\
+  --out ./run-42-cert.json`;
+
+const delegatedAgentRun = `# 3. Inside the agent sandbox: propose a prompt update and attach an eval note
+mkdir -p prompts
+cat <<'EOF' > prompts/triage.md
+Classify incoming support tickets by severity (p0-p3) and owning service.
+Always cite the matching log line before assigning p0.
+EOF
+
+STAGE=$(bedstone stage \\
+  --file prompts/triage.md \\
+  --target-ref main \\
+  --ttl-ms 86400000 \\
+  --key ./run-42-key.json \\
+  --cert ./run-42-cert.json \\
+  --summary "Require log citation for p0 triage" \\
+  --json | node -e 'console.log(JSON.parse(require("fs").readFileSync(0,"utf8")).stageDigest)')
+
+bedstone notes add \\
+  --title "Eval run #42" \\
+  --body "Precision on p0 regression set rose from 0.84 to 0.96 (120 cases)." \\
+  --target "$STAGE" \\
+  --key ./run-42-key.json \\
+  --cert ./run-42-cert.json
+
+# 4. Human reviewer inspects the diff + note and promotes the winner
+bedstone diff main "$STAGE"
+bedstone notes list
+bedstone promote "$STAGE" --ref main --key founder --message "Ship prompt update from run-42"`;
+
+const partialHydrationHttp = `export REPO_URL="https://bedstone-host.<subdomain>.workers.dev/repos/platform-config"
+
+# 1. Lightweight poll (~567 bytes): check if main moved using ETag / If-None-Match
+curl -i -H "Authorization: Bearer $BEDSTONE_TOKEN" \\
+  -H 'If-None-Match: "<previous-etag>"' \\
+  "$REPO_URL/refs"
+# Returns 304 Not Modified when unchanged, or compact JSON with current ref heads
+
+# 2. Fetch ONLY the billing service's config files inline in a single HTTP request
+curl -sS -H "Authorization: Bearer $BEDSTONE_TOKEN" \\
+  "$REPO_URL/files?ref=main&prefix=services/billing/&inline=true&limit=256"
+
+# 3. Fetch a single file's raw bytes directly (with ETag caching before R2 read)
+curl -sS -H "Authorization: Bearer $BEDSTONE_TOKEN" \\
+  "$REPO_URL/files/services/billing/limits.json?ref=main"
+
+# 4. Full-text FTS5 search across inline files, review tickets, notes, and alerts
+curl -sS -H "Authorization: Bearer $BEDSTONE_TOKEN" \\
+  "$REPO_URL/search?q=maxConcurrency&ref=main&limit=10"`;
+
+const multiPartyGates = `# 1. Require both 'security' and 'release' approvals on main from distinct reviewers
+bedstone policy admit --key-id sec-lead --roles approver --approval-scopes security --generate --key founder
+bedstone policy admit --key-id rel-mgr --roles approver --approval-scopes release --generate --key founder
+
+bedstone policy gates --add security --k 1 --roles approver --refs main --distinct-from-author --key founder
+bedstone policy gates --add release  --k 1 --roles approver --refs main --distinct-from-author --key founder
+
+# 2. Track review discussion inside the signed DAG (travels inside exported bundles)
+bedstone tickets add --id REL-204 --title "Verify rate-limit defaults" --status open \\
+  --target "$STAGE" --key sec-lead
+
+bedstone tickets update --id REL-204 --status resolved \\
+  --comment "Checked burst ceiling against prod telemetry" --key sec-lead
+
+# 3. Collect both scoped approvals (or use --prepare-unsigned for WebAuthn hardware passkeys)
+bedstone approve "$STAGE" --decision approved --scope security --key sec-lead
+bedstone approve "$STAGE" --decision approved --scope release  --key rel-mgr
+
+# 4. Verify all gates are green, then promote
+bedstone stage status "$STAGE" --ref main
+bedstone promote "$STAGE" --ref main --auto-approvals --key founder --message "Cut release 2026.12"`;
+
+const offlineHandoff = `# Producer / CI exports a streaming canonical NDJSON bundle from the Worker (or local repo)
+curl -sS -H "Authorization: Bearer $BEDSTONE_TOKEN" \\
+  "$REPO_URL/bundle" -o release-2026.12.ndjson
+
+# Deployer verifies offline (zero network) and pins the repository's permanent identity
+bedstone verify release-2026.12.ndjson \\
+  --expected-id bedstone:<64-hex-inception-sha256> \\
+  --json
+
+# When checkpoint signing is configured on the repo, pin monotonic checkpoints locally
+# so even a compromised host cannot roll main back to an older valid bundle:
+bedstone verify release-2026.12.ndjson \\
+  --expected-id bedstone:<64-hex-inception-sha256> \\
+  --pin-file /var/lib/deployer/bedstone-pin.json \\
+  --require-checkpoint`;
+---
+
+<GuideLayout
+  title="Examples — Bedstone"
+  heading="Concrete examples"
+  description="Four end-to-end patterns showing how teams use Bedstone for sandboxed AI agent proposals, fast HTTP prefix reads, multi-party release approvals, and offline-verifiable deploy bundles."
+  currentPath="/examples/"
+  toc={toc}
+>
+  <section class="guide-section" id="agent-proposals">
+    <h2>1. Sandboxed AI agent proposals with 1-hop keys</h2>
+    <p>
+      <strong>Scenario:</strong> You run dozens of ephemeral coding or prompt-tuning agents in
+      sandboxes. You want each agent run to propose file changes under <code>prompts/</code> and
+      post evaluation notes—without giving the sandbox a long-lived repository key or mutating
+      repository policy every time a job starts.
+    </p>
+    <p>
+      <strong>How it works:</strong> Grant an orchestrator key 1-hop delegation authority over
+      <code>prompts/</code>. For each job, the orchestrator mints a 30-minute certificate locally.
+      If the sandbox leaks that key, an attacker still cannot modify files outside
+      <code>prompts/</code>, cannot alter <code>policy</code>, and cannot promote to
+      <code>main</code>.
+    </p>
+    <CodeBlock label="Step A — Orchestrator mints a 30-minute certificate scoped to prompts/" code={delegatedAgentSetup} />
+    <CodeBlock label="Step B — Agent stages changes & notes; human promotes the winner" code={delegatedAgentRun} />
+  </section>
+
+  <section class="guide-section" id="partial-hydration">
+    <h2>2. Selective HTTP reads without cloning a repository</h2>
+    <p>
+      <strong>Scenario:</strong> A shared configuration or specification repository holds 2,500+
+      files across twenty services, hosted on your Cloudflare Worker (<code>BedstoneDO</code>). The
+      billing Worker only needs the 12 files under <code>services/billing/</code> whenever
+      <code>main</code> advances.
+    </p>
+    <p>
+      <strong>How it works:</strong> Instead of downloading a multi-megabyte archive or running
+      <code>git clone</code>, clients poll <code>GET /refs</code> with <code>ETag</code> caching
+      (~567 bytes, or <code>304 Not Modified</code>) and batch-read just their prefix inline:
+    </p>
+    <CodeBlock label="Conditional ETag check, prefix hydration, and FTS5 search" code={partialHydrationHttp} />
+  </section>
+
+  <section class="guide-section" id="release-gates">
+    <h2>3. Multi-party release gates &amp; embedded review tickets</h2>
+    <p>
+      <strong>Scenario:</strong> Before a production policy or schema change lands on
+      <code>main</code>, both a security reviewer and a release manager must sign off, and you want
+      the review ticket thread preserved inside the repository itself rather than trapped in an
+      external SaaS database.
+    </p>
+    <p>
+      <strong>How it works:</strong> Configure two scoped <code>approvalGates</code> on
+      <code>main</code>. Direct commits onto <code>main</code> are automatically blocked once a ref
+      has gates, and <code>--distinct-from-author</code> prevents a stage's author (or delegating
+      issuer) from approving their own change.
+    </p>
+    <CodeBlock label="Two-discipline approval gates + signed review ticket" code={multiPartyGates} />
+  </section>
+
+  <section class="guide-section" id="offline-bundles">
+    <h2>4. Tamper-evident release bundles &amp; anti-rollback pins</h2>
+    <p>
+      <strong>Scenario:</strong> A production deployer or customer environment pulls a single
+      artifact bundle and needs to verify—completely offline—that every file, policy change, and
+      required approval signature is authentic, and that a compromised server hasn't served a stale
+      older release.
+    </p>
+    <p>
+      <strong>How it works:</strong> Stream <code>GET /bundle</code> (or run
+      <code>bedstone export</code>) into one <code>.ndjson</code> file and run
+      <code>bedstone verify</code>. Pinning <code>--expected-id</code> locks the repository's
+      founding identity, and <code>--pin-file</code> enforces monotonic TUF checkpoint progression
+      across updates.
+    </p>
+    <CodeBlock label="Stream bundle and verify offline with identity & checkpoint pins" code={offlineHandoff} />
+  </section>
+
+  <div class="guide-next">
+    <a href="/quickstart/">Run the local quickstart →</a>
+    <a href="/deploy/">Self-host on Cloudflare →</a>
+    <a href="/architecture/">Full HTTP API reference →</a>
+  </div>
+</GuideLayout>

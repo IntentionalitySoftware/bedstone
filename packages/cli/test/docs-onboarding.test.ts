@@ -505,6 +505,8 @@ describe("Finding #4: published onboarding snippets & docs verification in CI", 
     // Guard against stale doc regressions across site and README
     const docFiles = [
       "site/src/pages/index.astro",
+      "site/src/pages/quickstart.astro",
+      "site/src/pages/examples.astro",
       "site/src/pages/deploy.astro",
       "site/src/pages/cli.astro",
       "site/src/pages/architecture.astro",

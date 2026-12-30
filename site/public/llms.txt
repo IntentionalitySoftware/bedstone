@@ -1,22 +1,27 @@
 # Bedstone
 
-> Self-hosted, Fossil-inspired cryptographic artifact repository for Cloudflare Durable Objects (SQLite + FTS5) and R2. Validity lives in the signed artifact DAG, not the host.
+> Versioned file repositories where automated agents stage proposals, humans or policies approve and promote them, and anyone can verify the exported history offline—locally or self-hosted on Cloudflare Workers (Durable Objects SQLite + FTS5 + R2).
 
 Bedstone v0.2.0 is MIT-licensed, written in plain strict ESM TypeScript for Node 24+, Bun, and Cloudflare Workers, and ships as three packages: `@bedstone/core` (zero external runtime dependencies), `@bedstone/cloudflare` (Durable Objects SQLite + R2 host), and `@bedstone/cli` (offline-first and `--remote` CLI). Every artifact is canonicalized with RFC 8785 (JCS), content-addressed by SHA-256, signed with Ed25519 or WebAuthn ES256, and exportable as offline-verifiable NDJSON bundles with GC-safe TUF checkpoints.
 
-## Documentation
+## Getting Started & Examples
 
-- [Overview](https://bedstone.dev/): What Bedstone is, Two-Policy Separation, the three packages, quickstart, and verified benchmarks.
+- [Overview](https://bedstone.dev/): How the stage -> approve -> promote -> verify workflow operates, common use cases, local vs. Cloudflare setup modes, and a 5-command demo.
+- [Quickstart](https://bedstone.dev/quickstart/): Install the CLI, initialize a local repository, separate agent staging keys from promoters, configure an approval gate, verify an exported bundle offline, and use `@bedstone/core` from TypeScript.
+- [Examples](https://bedstone.dev/examples/): End-to-end walkthroughs for 1-hop delegated AI agent sandboxes, selective HTTP prefix hydration and FTS5 search, multi-party release gates with embedded tickets, and offline release bundles.
+- [Self-Hosting on Cloudflare](https://bedstone.dev/deploy/): `package.json`, `wrangler.toml`, Durable Object SQLite migrations, R2 bindings, minting `bst1` capability tokens, `POST /inception` remote bootstrap, and host checkpoint pinning.
+
+## Reference & Assurance
+
+- [CLI Reference](https://bedstone.dev/cli/): Offline-first and `--remote` commands for `@bedstone/cli` v0.2.0 (`init`, `keygen`, `policy`, `delegate`, `stage`, `approve`, `promote`, `explain`, `tickets`, `notes`, `alerts`, `inspect`, `log`, `diff`, `files`, `export`, `verify`).
+- [Storage & HTTP API](https://bedstone.dev/architecture/): `@bedstone/core` zero-dependency design, `BedstoneDO` SQLite + FTS5 + R2 architecture, O(1) incremental DAG verification (and O(N) permanent-log checkpoint hashing when host signing is active), `bst1` capability tokens, Claim-Check outbox, and complete HTTP API reference.
 - [Protocol & Verification](https://bedstone.dev/protocol/): Signed artifact DAG, RFC 8785 JCS, 9 artifact kinds, Ed25519 + WebAuthn ES256, V0–V7 verification rules, 1-hop delegated issuers, emergency revocation, scoped approval gates, GC-safe TUF checkpoints, and optional ticket chaining.
-- [Storage & HTTP API](https://bedstone.dev/architecture/): @bedstone/core zero-dependency design, BedstoneDO SQLite + FTS5 + R2 architecture, O(1) incremental DAG verification (and O(N) permanent-log checkpoint hashing when host signing is active), bst1 capability tokens, Claim-Check outbox, and complete HTTP API reference.
-- [CLI Reference](https://bedstone.dev/cli/): Offline-first and --remote workflows for @bedstone/cli v0.2.0 (init, keygen, policy, delegate, stage, approve, promote, tickets, notes, alerts, inspect, log, diff, files, export, verify).
-- [Self-Hosting on Cloudflare](https://bedstone.dev/deploy/): wrangler.toml, Durable Object SQLite migrations, R2 bindings, capability token keys, optional checkpoint keys, and live verification walkthrough.
-- [Schemas & Tool Catalog](https://bedstone.dev/schemas/): All 16 tool contracts, 53 JSON Schema definitions, manifest shapes, and BedstoneErrorCode reference.
-- [Security & Threat Model](https://bedstone.dev/security/): Trust boundaries, host-signed vs. external witness checkpoint guarantees, adversarial audits, and stateful/differential fuzzing posture.
+- [Schemas & Tool Catalog](https://bedstone.dev/schemas/): All 17 tool contracts, JSON Schema definitions, manifest shapes, and `BedstoneErrorCode` reference.
+- [Security & Threat Model](https://bedstone.dev/security/): Trust boundaries, WYSIWYS guidance, host-signed vs. external witness checkpoint guarantees, adversarial audits, and stateful/differential fuzzing posture.
 - [Comparisons](https://bedstone.dev/compare/): Honest comparison of Bedstone vs. Cloudflare Artifacts, Git servers, and plain object storage.
 
 ## Machine-Readable Schemas & Source
 
-- [Bedstone v0.2.0 Tool Catalog JSON Schema](https://bedstone.dev/schemas/tools-v0.json): Draft 2020-12 JSON Schema covering all 16 operations and 53 signed manifest and contract definitions.
-- [GitHub Repository](https://github.com/IntentionalitySoftware/bedstone): Source code for @bedstone/core, @bedstone/cloudflare, and @bedstone/cli (MIT licensed).
+- [Bedstone v0.2.0 Tool Catalog JSON Schema](https://bedstone.dev/schemas/tools-v0.json): Draft 2020-12 JSON Schema covering all 17 operations and signed manifest and contract definitions.
+- [GitHub Repository](https://github.com/IntentionalitySoftware/bedstone): Source code for `@bedstone/core`, `@bedstone/cloudflare`, and `@bedstone/cli` (MIT licensed).
 - [Security Policy & Threat Model (SECURITY.md)](https://github.com/IntentionalitySoftware/bedstone/blob/main/SECURITY.md): Formal threat model, cryptographic invariants, checkpoint anti-rollback guarantees, and security reporting.

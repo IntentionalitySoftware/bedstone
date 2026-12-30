@@ -4,7 +4,7 @@ import "@fontsource/geist-mono/400.css";
 import "@fontsource/geist-mono/500.css";
 import "@fontsource/geist-mono/600.css";
 import "../styles/base.css";
-import { FOOTER_NAV, GITHUB_URL, SITE_URL, TOP_NAV } from "../lib/nav";
+import { FOOTER_NAV, GITHUB_URL, SITE_URL, TOP_NAV, isTopNavActive } from "../lib/nav";
 
 interface Props {
   title: string;
@@ -48,7 +48,7 @@ const structuredData = {
       name: "Bedstone",
       url: `${SITE_URL}/`,
       description:
-        "Self-hosted, Fossil-inspired cryptographic artifact repository for Cloudflare Durable Objects SQLite and R2.",
+        "Versioned file repositories where agents stage proposals, humans or policies approve and promote them, and anyone can verify the history offline—locally or on Cloudflare Workers.",
       publisher: { "@id": `${SITE_URL}/#organization` },
     },
     {
@@ -109,7 +109,7 @@ const structuredData = {
         {TOP_NAV.map((item) => (
           <a
             href={item.href}
-            class={canonicalPath === item.href ? "active" : undefined}
+            class={isTopNavActive(item, canonicalPath) ? "active" : undefined}
           >
             {item.label}
           </a>
@@ -132,7 +132,7 @@ const structuredData = {
             {TOP_NAV.map((item) => (
               <a
                 href={item.href}
-                class={canonicalPath === item.href ? "active" : undefined}
+                class={isTopNavActive(item, canonicalPath) ? "active" : undefined}
               >
                 {item.label}
               </a>

@@ -11,6 +11,23 @@ const toc = [
   { id: "checkpoint-walkthrough", label: "Checkpoints & --pin-file" },
 ];
 
+const packageJson = `{
+  "name": "bedstone-host",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "@bedstone/cloudflare": "^0.2.0",
+    "@bedstone/core": "^0.2.0"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}`;
+
 const workerEntry = `// src/index.ts
 export { BedstoneDO, default } from "@bedstone/cloudflare/worker";`;
 
@@ -48,7 +65,8 @@ npx wrangler r2 bucket create bedstone-blobs
 npx wrangler queues create bedstone-events
 
 # 3. Set capability token signing/verification key (HMAC or Ed25519 public key)
-npx wrangler secret put BEDSTONE_TOKEN_HMAC_SECRET
+export HMAC_SECRET="$(openssl rand -hex 32)"
+printf "%s" "$HMAC_SECRET" | npx wrangler secret put BEDSTONE_TOKEN_HMAC_SECRET
 # Or for asymmetric Ed25519 capability tokens:
 # npx wrangler secret put BEDSTONE_TOKEN_ED25519_PUBLIC_KEY
 
@@ -68,9 +86,21 @@ bedstone init --dir ./bootstrap --rp-id your-app.example \
   --allowed-origin https://your-app.example --key-id founder
 export BEDSTONE_ID="$(bedstone inspect --dir ./bootstrap --json | node -e 'const d = JSON.parse(require("node:fs").readFileSync(0, "utf8")); process.stdout.write(d.bedstoneId);')"
 
-# 3. Mint a short-lived bst1 capability token bound to $BEDSTONE_ID
-#    via issueCapabilityTokenHs256 / issueCapabilityTokenEd25519 from @bedstone/cloudflare/tokens
-export BEDSTONE_TOKEN="bst1.<alg>.<payload>.<signature>"
+# 3. Mint a 1-hour bst1 capability token bound to $BEDSTONE_ID
+export BEDSTONE_TOKEN="$(node --input-type=module -e '
+  import { issueCapabilityTokenHs256 } from "@bedstone/cloudflare/tokens";
+  const res = await issueCapabilityTokenHs256(
+    {
+      bedstoneId: process.env.BEDSTONE_ID,
+      scopes: ["read", "stage", "append", "promote"],
+      keyId: "founder",
+      ttlMs: 3600_000,
+    },
+    process.env.HMAC_SECRET,
+  );
+  if (!res.ok) throw new Error(res.error.message);
+  process.stdout.write(res.value);
+')"
 export REPO_URL="https://bedstone-host.<subdomain>.workers.dev/repos/demo"
 
 # 4. Submit the signed inception artifact to initialize the remote BedstoneDO
@@ -130,6 +160,7 @@ bedstone verify demo-checkpointed.ndjson \
   <section class="guide-section" id="prerequisites">
     <h2>Prerequisites</h2>
     <ul>
+      <li><strong>Trying Bedstone locally first?</strong> Start with the <a href="/quickstart/">2-minute local quickstart</a>—no Cloudflare account is needed for local repositories.</li>
       <li>A Cloudflare account with Workers Paid (required for SQLite-backed Durable Objects) and R2 enabled.</li>
       <li>Node 24+ and Wrangler 4+ (<code>npm install -D wrangler</code>).</li>
       <li><code>@bedstone/cloudflare</code> (and optionally <code>@bedstone/cli</code> for remote administration and offline bundle verification).</li>
@@ -143,6 +174,7 @@ bedstone verify demo-checkpointed.ndjson \
       <code>@bedstone/cloudflare/worker</code>, and declare the Durable Object SQLite migration
       (<code>new_sqlite_classes = ["BedstoneDO"]</code>) plus the R2 bucket binding.
     </p>
+    <CodeBlock label="package.json" code={packageJson} />
     <CodeBlock label="src/index.ts" code={workerEntry} />
     <CodeBlock label="wrangler.toml" code={wranglerToml} />
   </section>
