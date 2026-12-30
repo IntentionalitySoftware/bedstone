@@ -8,9 +8,9 @@ Lightweight, open-source, Fossil-inspired **cryptographic artifact repository** 
 
 | Package | Status | Description |
 | --- | --- | --- |
-| `@bedstone/core` | Implemented | Zero-dependency TypeScript core: RFC 8785 JCS, standard WebCrypto (`SHA-256`, `Ed25519`, `ECDSA P-256` WebAuthn assertions), V0–V7 verification engine, 1-hop delegated issuers, scoped approval gates, GC-safe TUF-style checkpoints, pure reducer, deterministic tree diff, streaming NDJSON bundle codec, and `@bedstone/core/tools.json`. |
-| `@bedstone/cloudflare` | Implemented | `BedstoneDO` (SQLite + FTS5 + R2 spillover), partial-hydration HTTP endpoints with ETag/304, atomic checkpoint signing (`GET /checkpoint`), stage gate status (`GET /stages/:digest/gates`), scoped capability tokens, and transactional Claim-Check outbox event emitter. |
-| `@bedstone/cli` | Implemented | Offline-first Unix CLI with `--json` output for signing, inspecting, delegated certificates, scoped approvals, staging, promoting, policy management, exporting, and zero-network bundle + checkpoint pin verification. |
+| `@bedstone/core` | Implemented | Zero-dependency TypeScript core: RFC 8785 JCS, standard WebCrypto (`SHA-256`, `Ed25519`, `ECDSA P-256` WebAuthn assertions), V0–V7 verification engine, pure `explainArtifact`, 1-hop delegated issuers, scoped approval gates, GC-safe TUF-style checkpoints, pure reducer, deterministic tree diff, streaming NDJSON bundle codec, and `@bedstone/core/tools.json` (17 tools, 72 `$defs`). |
+| `@bedstone/cloudflare` | Implemented | `BedstoneDO` (SQLite + FTS5 + R2 spillover), configurable `BedstoneResourceLimits` with 4-band hysteresis and typed `413`/`429`/`507` capacity refusals, separately authorized `GET /telemetry/proposal-activity` (`telemetry` scope), partial-hydration HTTP endpoints with ETag/304, atomic checkpoint signing (`GET /checkpoint`), stage gate status (`GET /stages/:digest/gates`), scoped `bst1` capability tokens, and transactional Claim-Check outbox emitter. |
+| `@bedstone/cli` | Implemented | Offline-first Unix CLI with `--json` output for signing, inspecting, single-call `bedstone explain <digest-or-ref> --json`, delegated certificates, scoped approvals, bounded remote staging (`PUT /blobs`), promoting, policy management, exporting, and zero-network bundle + checkpoint pin verification. |
 
 ## Policy Separation
 
@@ -28,6 +28,8 @@ Bedstone enforces a strict separation between two kinds of policy:
 - **1-hop delegated issuers & monotonic emergency revocation** — designated issuers can mint attenuated, time-bounded Ed25519 delegation certificates (`delegated-ed25519`) for `stage`, `ticket_delta`, `note`, and `alert` without mutating repository policy; `emergencyRevocation` allows low-ceremony strictly monotonic revocation with anti-lockout guards.
 - **Per-repo scoped approval gates** — `policy.approvalGates` enforce per-scope, per-ref cryptographic approval quorums (with latest-decision-wins rejection semantics, optional WebAuthn `UV=1` / `BE=0`, and `distinctFromAuthor`) before fast-forward approval-backed promotion.
 - **GC-safe TUF-style checkpoints & optional per-ticket chaining** — `policy.checkpointPolicy` authorizes monotonic signed checkpoints over committed `refs` and permanent non-branch artifacts (`ticket_delta`, `note`, `alert`, `approval`), deliberately excluding GC-able unpromoted stages so `gcStages()` never breaks offline checkpoint verification. Consumers pin checkpoints locally (`bedstone verify --pin-file <path> --require-checkpoint`) to detect rollback, equivocation, and omission, and `ticket_delta` artifacts optionally chain via `prev_ticket_delta`.
+- **Deterministic `explain` & language-agnostic conformance suite (`conformance/v0.2/`)** — `bedstone explain <digest-or-ref> --json` (backed by pure `explainArtifact`) explains open stages, historical promotions/commits, and signed decisions (including GC'd targets) in one deterministic call. `conformance/v0.2/` ships 60 normative vectors across 35 fixtures so independent TypeScript, Rust, or Go implementations reach identical protocol conclusions.
+- **Host resource budgets & separately authorized observer telemetry (`@bedstone/cloudflare`)** — Configurable `BedstoneResourceLimits` protect busy Durable Objects with 4-band storage utilization hysteresis (`normal` / `elevated` / `constrained` / `critical` + `recoveryReserveBytes`), typed `413 PayloadTooLarge` / `429 RateLimited` / `507 CapacityExceeded` refusals distinct from protocol errors, indexed O(1) expiry alarms, and `SQLITE_FULL`-safe GC preserving replay tombstones. `GET /telemetry/proposal-activity` exposes bounded expiring time-bucket aggregates under a dedicated `telemetry` capability scope strictly outside signed history, bundles, checkpoints, and portable `explain`.
 
 ## Quickstart (Offline)
 
@@ -53,7 +55,7 @@ To bootstrap a remote `BedstoneDO` Worker, run `bedstone init` locally (it inten
 
 Measured on a fixed 10-file tree in Cloudflare `workerd` across **0**, **1,000**, and **10,000** prior permanent non-branch artifacts (`note`, `approval`, `alert`, `ticket_delta`):
 
-- **O(1) incremental verification & `stage` writes:** `verifyArtifactIncremental()` and `stage` writes stay O(1) in history length (**30 SQLite rows read**, **2–3 ms** `workerd` p50 across 0–10,000 prior permanent non-branch artifacts, checkpoint signing OFF or ON). Non-checkpointed `promote` stays **3–5 ms** `workerd` p50 (with a secondary FTS5 delete scan over indexed rows).
+- **O(1) incremental verification, `stage`, & non-checkpointed `promote` writes:** `verifyArtifactIncremental()` and `stage` writes stay O(1) in history length (**2–3 ms** `workerd` p50 across 0–10,000 prior permanent non-branch artifacts, checkpoint signing OFF or ON). Non-checkpointed `promote` uses O(1) `search_fts_keys` rowid cleanup (**63 SQLite rows read**, **3.0 ms** `workerd` p50 across 0–10,000 prior artifacts).
 - **O(N) permanent writes when host checkpoint signing is active:** When 1-of-1 host checkpoint signing is enabled, permanent writes (`promote`, `policy`, `commit`, `note`, `approval`, `alert`, `ticket_delta`) recompute `permanent_non_branch_digest` over the ordered permanent log (**4.0 ms** @ 0, **6.0 ms** @ 1k, **33.0 ms** @ 10k `workerd` p50). Run `pnpm bench:checkpoints` to reproduce.
 
 ## Development
@@ -65,6 +67,7 @@ pnpm build
 
 # Test & cross-runtime parity suites
 pnpm test              # Node 24 Vitest (core + CLI)
+pnpm test:conformance  # 60 language-agnostic protocol conformance vectors (conformance/v0.2/)
 pnpm test:cli          # CLI tests only
 pnpm test:cloudflare   # Cloudflare Workers (workerd) Durable Object suite
 pnpm test:bun          # Bun runtime tests + Node/Bun core & CLI byte-parity checks

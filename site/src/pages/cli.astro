@@ -9,6 +9,7 @@ const toc = [
   { id: "delegate", label: "delegate issue" },
   { id: "stage-approve-promote", label: "stage, approve & promote" },
   { id: "collaboration", label: "tickets, notes & alerts" },
+  { id: "explain", label: "explain (single-call summary)" },
   { id: "inspection", label: "inspect, log, diff & files" },
   { id: "export-verify", label: "export & offline verify" },
 ];
@@ -81,6 +82,16 @@ bedstone alerts add --severity high --code key-rotation --message "Rotate CI key
   --target <digest> --key founder
 bedstone alerts add --severity info --code key-rotation --message "Rotated" \
   --target <digest> --resolves <alert_digest> --key founder`;
+
+const explainCode = `# Explain an open stage, promoted ref, commit, or signed decision in one deterministic call
+bedstone explain <stage_digest> --json
+bedstone explain main --bundle release-bundle.ndjson --expected-id bedstone:<64-hex> --json
+
+# Fix evaluation timestamp and bound diff output for agent workflows
+bedstone explain <stage_digest> --bundle repo.ndjson --as-of 1798646613974 --max-changes 50 --json
+
+# Metadata-only explanation (skip file diffs when only provenance & gate status matter)
+bedstone explain <decision_digest> --bundle rejected-gc.ndjson --metadata-only --json`;
 
 const inspectVerifyCode = `# Inspect repository identity, committed refs/heads, active policy, and projection counts
 bedstone inspect --json
@@ -217,6 +228,27 @@ bedstone verify checkpointed-bundle.ndjson \
       commitments.
     </p>
     <CodeBlock label="Tickets, notes, and alerts" code={collabCode} />
+  </section>
+
+  <section class="guide-section" id="explain">
+    <h2><code>explain</code> — deterministic single-call change summary</h2>
+    <p>
+      <code>bedstone explain &lt;digest-or-ref&gt;</code> (backed by pure
+      <code>explainArtifact()</code> in <code>@bedstone/core</code> and exposed as
+      <code>bedstone_explain</code> in <code>tools.json</code>) answers both
+      <em>"what does this open stage need?"</em> and <em>"what authorized this promotion?"</em> in
+      one deterministic call across local directories, offline bundles (<code>--bundle</code>), or
+      live remotes (<code>--remote</code>). It resolves mutable refs once, distinguishes the
+      stage's pinned <code>stagePolicy</code> from the active <code>evaluatedPolicy</code>, returns
+      bounded RFC 6901 JSON Pointer diffs or unified text patches, reports structured
+      <code>gates</code>, <code>nextActions</code>, and <code>evidenceGaps</code> (including
+      <code>target_unavailable</code> for signed rejections whose target stage was garbage-collected),
+      and renders the human terminal view strictly from the same <code>schemaVersion: 1</code> JSON
+      contract. Live promotion failures with <code>QuorumNotMet</code> also carry structured
+      <code>stageDigest</code>, <code>evaluatedPolicy</code>, <code>unmetGates</code>, and
+      <code>nextActions</code> directly on the error.
+    </p>
+    <CodeBlock label="Single-call deterministic explain" code={explainCode} />
   </section>
 
   <section class="guide-section" id="inspection">

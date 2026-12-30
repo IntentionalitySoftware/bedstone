@@ -104,6 +104,24 @@ import {
   sqlBlobToUint8Array,
 } from "./schema.js";
 import {
+  classifyTelemetryRefusal,
+  computeTelemetryWindowBounds,
+  pruneExpiredTelemetrySync,
+  purgeTelemetrySync,
+  readProposalActivitySync,
+  recordTelemetryBlobBytesSync,
+  recordTelemetryNonStageExactRetrySync,
+  recordTelemetryRefusalSync,
+  recordTelemetryStageEventSync,
+  TelemetryThresholdTracker,
+  type GetProposalActivityRequest,
+  type ProposalActivityResponse,
+  type PurgeTelemetryResult,
+  type TelemetryProposalGroupIdentity,
+  type TelemetryRefusalCategory,
+  type TelemetryThresholdHook,
+} from "./telemetry.js";
+import {
   extractBearerToken,
   requiredScopeForArtifactKind,
   verifyCapabilityToken,
@@ -172,6 +190,7 @@ const MAX_SAFE_ALARM_MS = Date.UTC(2180, 0, 1);
 const REF_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$/;
 const HEX_PREFIX_RE = /^[0-9a-f]{6,63}$/;
 const STRICT_POS_INT_RE = /^[1-9]\d*$/;
+const STRICT_NON_NEG_INT_RE = /^(?:0|[1-9]\d*)$/;
 const RESERVED_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const ARTIFACT_KIND_SET = new Set<string>(ARTIFACT_KINDS);
 const HISTORY_DEFAULT_LIMIT = 50;
@@ -308,6 +327,29 @@ function parseStrictPosIntParam(
     return err({
       code: "InvalidManifest",
       message: `Query parameter "${paramName}" must be a positive safe integer`,
+      path: paramName,
+    });
+  }
+  return ok(n);
+}
+
+function parseStrictNonNegIntParam(
+  raw: string | null,
+  paramName: string,
+): Result<number | undefined, BedstoneError> {
+  if (raw === null) return ok(undefined);
+  if (!STRICT_NON_NEG_INT_RE.test(raw)) {
+    return err({
+      code: "InvalidManifest",
+      message: `Query parameter "${paramName}" must be a non-negative integer`,
+      path: paramName,
+    });
+  }
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 0) {
+    return err({
+      code: "InvalidManifest",
+      message: `Query parameter "${paramName}" must be a non-negative safe integer`,
       path: paramName,
     });
   }
@@ -826,6 +868,9 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
   private readonly r2UploadBytesWindow = new SlidingWindowCounter();
   private readonly signerWriteWindow = new BoundedKeyedSlidingWindow();
   private readonly issuerWriteWindow = new BoundedKeyedSlidingWindow();
+  private telemetryThresholdHook: TelemetryThresholdHook | null = null;
+  private readonly telemetryThresholds = new TelemetryThresholdTracker();
+  private readonly telemetryOverflowWindows = new Set<number>();
 
   constructor(ctx: DurableObjectState, env: BedstoneEnv) {
     super(ctx, env);
@@ -1069,7 +1114,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const bedstoneId = this.getInitializedBedstoneIdSync();
     const authRes = await this.authorize({
       token: req.token,
-      requiredScope: "read",
+      requiredScope: ["read", "telemetry"],
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -1147,6 +1192,384 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       inFlightBytes: this.reservations.inFlightBytes,
       nextAlarmAt,
     });
+  }
+
+  /** Registers an optional bounded threshold notification hook for observer telemetry (never writes to event_outbox or signed history). */
+  setTelemetryThresholdHook(hook: TelemetryThresholdHook | null): void {
+    this.telemetryThresholdHook = hook;
+  }
+
+  /** Alias for setTelemetryThresholdHook(). */
+  onTelemetryThreshold(hook: TelemetryThresholdHook | null): void {
+    this.telemetryThresholdHook = hook;
+  }
+
+  private markTelemetryOverflowWindow(windowStartMs: number): void {
+    this.telemetryOverflowWindows.add(windowStartMs);
+    const maxWindows = Math.max(1, this.resolvedLimits.maxTelemetryWindows);
+    if (this.telemetryOverflowWindows.size > maxWindows) {
+      const sorted = Array.from(this.telemetryOverflowWindows).sort(
+        (a, b) => a - b,
+      );
+      const excess = sorted.length - maxWindows;
+      for (let i = 0; i < excess; i++) {
+        this.telemetryOverflowWindows.delete(sorted[i]!);
+      }
+    }
+  }
+
+  private readLiveTelemetryStorageSnapshotSync(nowMs: number): {
+    readonly bedstoneId: string | null;
+    readonly capacityBand: CapacityBand;
+    readonly outboxPending: number;
+    readonly outboxDelivered: number;
+    readonly tombstoneCount: number;
+  } {
+    const bedstoneId = this.getInitializedBedstoneIdSync();
+    const bandState = this.refreshCapacityBandSync(nowMs);
+    const outboxPending = this.getPendingOutboxCountSync(true);
+    const outboxDelivered =
+      this.sql
+        .exec<{ cnt: number }>(
+          "SELECT COUNT(*) AS cnt FROM event_outbox WHERE delivered_at IS NOT NULL",
+        )
+        .toArray()[0]?.cnt ?? 0;
+    const tombstoneCount =
+      this.sql
+        .exec<{ cnt: number }>(
+          "SELECT COUNT(*) AS cnt FROM gc_stage_tombstones",
+        )
+        .toArray()[0]?.cnt ?? 0;
+    return {
+      bedstoneId,
+      capacityBand: bandState.band,
+      outboxPending,
+      outboxDelivered,
+      tombstoneCount,
+    };
+  }
+
+  private async maybeNotifyTelemetryThreshold(nowMs: number): Promise<void> {
+    const hook = this.telemetryThresholdHook;
+    if (hook === null) return;
+    let activity: ProposalActivityResponse;
+    try {
+      const snapshot = this.readLiveTelemetryStorageSnapshotSync(nowMs);
+      activity = readProposalActivitySync(this.sql, {
+        ...snapshot,
+        nowMs,
+        limits: this.resolvedLimits,
+        inMemoryPartialWindows: this.telemetryOverflowWindows,
+      });
+    } catch {
+      return;
+    }
+    const trigger = this.telemetryThresholds.evaluateAndClaim({
+      activity,
+      thresholds: hook.thresholds,
+      nowMs,
+      maxWindows: this.resolvedLimits.maxTelemetryWindows,
+    });
+    if (trigger === null) return;
+    try {
+      await hook.onTelemetryThreshold({
+        trigger,
+        windowStartMs: activity.windowStartMs,
+        windowEndMs: activity.windowEndMs,
+        activity,
+        triggeredAt: Math.trunc(nowMs),
+      });
+    } catch {
+      // Threshold notifications are strictly observational and must never fail writes or refusals.
+    }
+  }
+
+  private async recordTelemetryRefusalAndNotify(
+    nowMs: number,
+    category: TelemetryRefusalCategory,
+    preAuth: boolean,
+  ): Promise<void> {
+    const limits = this.resolvedLimits;
+    const capacityBand = this.readPersistedCapacityBandSync();
+    const bounds = computeTelemetryWindowBounds(
+      nowMs,
+      limits.telemetryWindowSeconds,
+    );
+    try {
+      const res = this.ctx.storage.transactionSync(() =>
+        recordTelemetryRefusalSync(this.sql, {
+          nowMs,
+          limits,
+          capacityBand,
+          category,
+          preAuth,
+        }),
+      );
+      if (res.skippedUnderCritical) {
+        this.markTelemetryOverflowWindow(res.windowStartMs);
+      }
+    } catch {
+      this.markTelemetryOverflowWindow(bounds.windowStartMs);
+    }
+    await this.maybeNotifyTelemetryThreshold(nowMs);
+  }
+
+  private async recordTelemetryStageAndNotify(params: {
+    readonly nowMs: number;
+    readonly verifiedSigners: readonly string[];
+    readonly issuerId?: string;
+    readonly bytesIngested: number;
+    readonly outcome: "admitted" | "exact_retry" | "refused";
+    readonly refusalCategory?: TelemetryRefusalCategory;
+    readonly group?: TelemetryProposalGroupIdentity;
+  }): Promise<void> {
+    const limits = this.resolvedLimits;
+    const capacityBand = this.readPersistedCapacityBandSync();
+    const bounds = computeTelemetryWindowBounds(
+      params.nowMs,
+      limits.telemetryWindowSeconds,
+    );
+    try {
+      const res = this.ctx.storage.transactionSync(() =>
+        recordTelemetryStageEventSync(this.sql, {
+          ...params,
+          limits,
+          capacityBand,
+        }),
+      );
+      if (res.skippedUnderCritical) {
+        this.markTelemetryOverflowWindow(res.windowStartMs);
+      }
+    } catch {
+      this.markTelemetryOverflowWindow(bounds.windowStartMs);
+    }
+    await this.maybeNotifyTelemetryThreshold(params.nowMs);
+  }
+
+  private async recordTelemetryBlobBytesAndNotify(
+    nowMs: number,
+    bytes: number,
+  ): Promise<void> {
+    const limits = this.resolvedLimits;
+    const capacityBand = this.readPersistedCapacityBandSync();
+    const bounds = computeTelemetryWindowBounds(
+      nowMs,
+      limits.telemetryWindowSeconds,
+    );
+    try {
+      const res = this.ctx.storage.transactionSync(() =>
+        recordTelemetryBlobBytesSync(this.sql, {
+          nowMs,
+          limits,
+          capacityBand,
+          bytes,
+        }),
+      );
+      if (res.skippedUnderCritical) {
+        this.markTelemetryOverflowWindow(res.windowStartMs);
+      }
+    } catch {
+      this.markTelemetryOverflowWindow(bounds.windowStartMs);
+    }
+  }
+
+  private async recordTelemetryNonStageExactRetryAndNotify(
+    nowMs: number,
+    bytesIngested: number,
+  ): Promise<void> {
+    const limits = this.resolvedLimits;
+    const capacityBand = this.readPersistedCapacityBandSync();
+    const bounds = computeTelemetryWindowBounds(
+      nowMs,
+      limits.telemetryWindowSeconds,
+    );
+    try {
+      const res = this.ctx.storage.transactionSync(() =>
+        recordTelemetryNonStageExactRetrySync(this.sql, {
+          nowMs,
+          limits,
+          capacityBand,
+          bytesIngested,
+        }),
+      );
+      if (res.skippedUnderCritical) {
+        this.markTelemetryOverflowWindow(res.windowStartMs);
+      }
+    } catch {
+      this.markTelemetryOverflowWindow(bounds.windowStartMs);
+    }
+  }
+
+  private async tryRecordExactRetryForDigest(
+    artifact: SignedArtifact,
+    artifactDigest: string,
+    canonicalJson: string,
+    ingressBytes: number,
+    nowMs: number,
+  ): Promise<boolean> {
+    let existingRawJson: string | undefined;
+    try {
+      existingRawJson = this.sql
+        .exec<{ raw_json: string }>(
+          "SELECT raw_json FROM artifacts WHERE digest = ? LIMIT 1",
+          artifactDigest,
+        )
+        .toArray()[0]?.raw_json;
+    } catch {
+      return false;
+    }
+    if (existingRawJson === undefined || existingRawJson !== canonicalJson) {
+      return false;
+    }
+    if (artifact.kind === "stage") {
+      let verifiedSigners: string[] = [];
+      let issuerId: string | undefined;
+      let targetRef: string | null = artifact.target_ref ?? null;
+      let baseCommit = artifact.base_commit;
+      let policyDigest = artifact.policy_ref;
+      let treeDigest = artifact.tree_digest;
+      try {
+        const stRow = this.sql
+          .exec<{
+            author_ids_json: string;
+            issuer_id: string | null;
+            target_ref: string | null;
+            base_commit: string;
+            policy_ref: string;
+            tree_digest: string;
+          }>(
+            "SELECT author_ids_json, issuer_id, target_ref, base_commit, policy_ref, tree_digest FROM stages WHERE digest = ? LIMIT 1",
+            artifactDigest,
+          )
+          .toArray()[0];
+        if (stRow !== undefined) {
+          try {
+            const parsed = JSON.parse(stRow.author_ids_json) as unknown;
+            if (Array.isArray(parsed)) {
+              verifiedSigners = parsed.filter(
+                (x): x is string => typeof x === "string",
+              );
+            }
+          } catch {
+            // fallback below
+          }
+          if (stRow.issuer_id !== null && stRow.issuer_id.length > 0) {
+            issuerId = stRow.issuer_id;
+          }
+          targetRef = stRow.target_ref;
+          baseCommit = stRow.base_commit;
+          policyDigest = stRow.policy_ref;
+          treeDigest = stRow.tree_digest;
+        }
+      } catch {
+        // ignore read error; still record retry
+      }
+      await this.recordTelemetryStageAndNotify({
+        nowMs,
+        verifiedSigners,
+        ...(issuerId !== undefined ? { issuerId } : {}),
+        bytesIngested: ingressBytes,
+        outcome: "exact_retry",
+        group: {
+          targetRef,
+          baseCommit,
+          policyDigest,
+          treeDigest,
+        },
+      });
+      return true;
+    }
+    await this.recordTelemetryNonStageExactRetryAndNotify(nowMs, ingressBytes);
+    return true;
+  }
+
+  /**
+   * Returns bounded observer telemetry (`proposal_activity`).
+   * Separately authorized under the `telemetry` capability scope; strictly outside signed history, bundles, checkpoints, and explain.
+   */
+  async getProposalActivity(
+    req: GetProposalActivityRequest = {},
+  ): Promise<Result<ProposalActivityResponse, BedstoneHostError>> {
+    const bedstoneId = this.getInitializedBedstoneIdSync();
+    const authRes = await this.authorize({
+      token: req.token,
+      requiredScope: "telemetry",
+      expectedBedstoneId: bedstoneId ?? undefined,
+      recordTelemetryOnFailure: false,
+    });
+    if (!authRes.ok) return authRes;
+
+    if (
+      req.windowSeconds !== undefined &&
+      (!Number.isSafeInteger(req.windowSeconds) || req.windowSeconds < 1)
+    ) {
+      return err({
+        code: "InvalidManifest",
+        message: "getProposalActivity windowSeconds must be a positive safe integer",
+        path: "windowSeconds",
+      });
+    }
+    if (
+      req.sinceMs !== undefined &&
+      (!Number.isSafeInteger(req.sinceMs) || req.sinceMs < 0)
+    ) {
+      return err({
+        code: "InvalidManifest",
+        message: "getProposalActivity sinceMs must be a non-negative safe integer",
+        path: "sinceMs",
+      });
+    }
+    if (
+      req.limit !== undefined &&
+      (!Number.isSafeInteger(req.limit) || req.limit < 1)
+    ) {
+      return err({
+        code: "InvalidManifest",
+        message: "getProposalActivity limit must be a positive safe integer",
+        path: "limit",
+      });
+    }
+
+    const nowMs = this.resolveNowMs(req.nowMs);
+    const snapshot = this.readLiveTelemetryStorageSnapshotSync(nowMs);
+    return ok(
+      readProposalActivitySync(this.sql, {
+        ...snapshot,
+        nowMs,
+        limits: this.resolvedLimits,
+        ...(req.windowSeconds !== undefined
+          ? { windowSeconds: req.windowSeconds }
+          : {}),
+        ...(req.sinceMs !== undefined ? { sinceMs: req.sinceMs } : {}),
+        ...(req.limit !== undefined ? { limit: req.limit } : {}),
+        inMemoryPartialWindows: this.telemetryOverflowWindows,
+      }),
+    );
+  }
+
+  /**
+   * Purges all bounded observer telemetry buckets.
+   * Separately authorized under the `telemetry` capability scope; leaves signed history, bundles, checkpoints, and explain 100% byte-identical.
+   */
+  async purgeTelemetry(
+    req: AdminRequest = {},
+  ): Promise<Result<PurgeTelemetryResult, BedstoneHostError>> {
+    const bedstoneId = this.getInitializedBedstoneIdSync();
+    const authRes = await this.authorize({
+      token: req.token,
+      requiredScope: "telemetry",
+      expectedBedstoneId: bedstoneId ?? undefined,
+      recordTelemetryOnFailure: false,
+    });
+    if (!authRes.ok) return authRes;
+
+    const nowMs = this.resolveNowMs(req.nowMs);
+    const purged = this.ctx.storage.transactionSync(() =>
+      purgeTelemetrySync(this.sql, nowMs),
+    );
+    this.telemetryThresholds.clear();
+    this.telemetryOverflowWindows.clear();
+    return ok(purged);
   }
 
   /** Plugs in a host callback emitter for draining `event_outbox` without needing `CF_API_TOKEN`. */
@@ -1259,12 +1682,24 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     readonly token?: string;
     readonly requiredScope: CapabilityScope | readonly CapabilityScope[];
     readonly expectedBedstoneId?: string;
+    readonly recordTelemetryOnFailure?: boolean;
+    readonly telemetryNowMs?: number;
   }): Promise<Result<void, BedstoneError>> {
+    const recordAuthFailure = async () => {
+      if (params.recordTelemetryOnFailure !== false) {
+        await this.recordTelemetryRefusalAndNotify(
+          params.telemetryNowMs ?? this.clockPort.now(),
+          "AuthFailed",
+          true,
+        );
+      }
+    };
     const required = this.isTokenRequired();
     if (!required && params.token === undefined) {
       return ok(undefined);
     }
     if (!params.token) {
+      await recordAuthFailure();
       return err({
         code: "InsufficientRole",
         message: "Missing scoped capability token",
@@ -1272,6 +1707,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     }
     const config = this.getTokenVerifierConfig();
     if (!config) {
+      await recordAuthFailure();
       return err({
         code: "BindingMismatch",
         message: "Capability token verification keys are not configured",
@@ -1284,7 +1720,10 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       requiredScope: params.requiredScope,
       nowMs: this.clockPort.now(),
     });
-    if (!res.ok) return res;
+    if (!res.ok) {
+      await recordAuthFailure();
+      return res;
+    }
     return ok(undefined);
   }
 
@@ -1793,8 +2232,121 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     req: SubmitArtifactRequest,
     externalReservation: InFlightReservation | undefined,
   ): Promise<Result<SubmitArtifactResponse, BedstoneHostError>> {
+    const trace: {
+      authPassed: boolean;
+      authFailedRecorded: boolean;
+      artifact?: SignedArtifact;
+      artifactDigest?: string;
+      canonicalJson?: string;
+      ingressBytes: number;
+      verifiedSigners?: readonly string[];
+      issuerId?: string;
+      policyDigest?: string;
+      treeDigest?: string;
+      nowMs: number;
+    } = {
+      authPassed: externalReservation !== undefined,
+      authFailedRecorded: false,
+      ingressBytes: 0,
+      nowMs: this.resolveNowMs(req.nowMs),
+    };
+
+    const result = await this.executeSubmitArtifact(
+      req,
+      externalReservation,
+      trace,
+    );
+
+    if (result.ok) {
+      if (
+        trace.artifact?.kind === "stage" &&
+        trace.verifiedSigners !== undefined &&
+        trace.policyDigest !== undefined
+      ) {
+        await this.recordTelemetryStageAndNotify({
+          nowMs: trace.nowMs,
+          verifiedSigners: trace.verifiedSigners,
+          ...(trace.issuerId !== undefined ? { issuerId: trace.issuerId } : {}),
+          bytesIngested: trace.ingressBytes,
+          outcome: "admitted",
+          group: {
+            targetRef: trace.artifact.target_ref ?? null,
+            baseCommit: trace.artifact.base_commit,
+            policyDigest: trace.policyDigest,
+            treeDigest: trace.treeDigest ?? trace.artifact.tree_digest,
+          },
+        });
+      }
+      return result;
+    }
+
+    if (trace.authFailedRecorded) {
+      return result;
+    }
+
+    if (
+      result.error.code === "BindingMismatch" &&
+      result.error.field === "digest" &&
+      trace.artifact !== undefined &&
+      trace.artifactDigest !== undefined &&
+      trace.canonicalJson !== undefined
+    ) {
+      const recordedRetry = await this.tryRecordExactRetryForDigest(
+        trace.artifact,
+        trace.artifactDigest,
+        trace.canonicalJson,
+        trace.ingressBytes,
+        trace.nowMs,
+      );
+      if (recordedRetry) {
+        return result;
+      }
+    }
+
+    const category = classifyTelemetryRefusal(result.error);
+    if (
+      trace.artifact?.kind === "stage" &&
+      trace.verifiedSigners !== undefined
+    ) {
+      await this.recordTelemetryStageAndNotify({
+        nowMs: trace.nowMs,
+        verifiedSigners: trace.verifiedSigners,
+        ...(trace.issuerId !== undefined ? { issuerId: trace.issuerId } : {}),
+        bytesIngested: 0,
+        outcome: "refused",
+        refusalCategory: category,
+      });
+    } else {
+      const preAuth = !trace.authPassed && this.isTokenRequired();
+      await this.recordTelemetryRefusalAndNotify(
+        trace.nowMs,
+        category,
+        preAuth,
+      );
+    }
+
+    return result;
+  }
+
+  private async executeSubmitArtifact(
+    req: SubmitArtifactRequest,
+    externalReservation: InFlightReservation | undefined,
+    trace: {
+      authPassed: boolean;
+      authFailedRecorded: boolean;
+      artifact?: SignedArtifact;
+      artifactDigest?: string;
+      canonicalJson?: string;
+      ingressBytes: number;
+      verifiedSigners?: readonly string[];
+      issuerId?: string;
+      policyDigest?: string;
+      treeDigest?: string;
+      nowMs: number;
+    },
+  ): Promise<Result<SubmitArtifactResponse, BedstoneHostError>> {
     const limits = this.resolvedLimits;
-    const preNowMs = this.resolveNowMs(req.nowMs);
+    const preNowMs = trace.nowMs;
     const currentBandHint = this.readPersistedCapacityBandSync();
 
     // Early direct-RPC / raw payload byte & map count bounds before parsing/hashing
@@ -1896,6 +2448,10 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     );
     if (!digestRes.ok) return digestRes;
     const artifactDigest = digestRes.value;
+    trace.artifact = artifact;
+    trace.artifactDigest = artifactDigest;
+    trace.canonicalJson = canonicalJson;
+    trace.ingressBytes = manifestBytes + reqBlobsTotalBytes;
 
     const existingBedstoneId = this.getInitializedBedstoneIdSync();
     const targetBedstoneId =
@@ -1930,8 +2486,13 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         token: req.token,
         requiredScope: requiredScopeForArtifactKind(artifact.kind),
         expectedBedstoneId: targetBedstoneId,
+        telemetryNowMs: preNowMs,
       });
-      if (!authRes.ok) return authRes;
+      if (!authRes.ok) {
+        trace.authFailedRecorded = true;
+        return authRes;
+      }
+      trace.authPassed = true;
 
       const bandState = this.refreshCapacityBandSync(preNowMs);
       const ingressBytes = manifestBytes + reqBlobsTotalBytes;
@@ -2245,6 +2806,10 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         resultingTree,
         resultingTreeDigest,
       } = verifyRes.value;
+      trace.verifiedSigners = entry.verifiedSigners;
+      trace.issuerId = entry.delegation?.issuerId;
+      trace.policyDigest = artifactPolicyDigest;
+      trace.treeDigest = resultingTreeDigest;
 
       const verifiedReferencedBlobs = collectArtifactTreeBlobHashes(artifact);
       if (resultingTree !== undefined) {
@@ -3303,6 +3868,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
 
       // Atomically committed: record verified signer/issuer rate usage and update pending outbox count cache
       const commitNowMs = clock.now();
+      trace.nowMs = commitNowMs;
       if (this.pendingOutboxCountCache !== null) {
         this.pendingOutboxCountCache += 1;
       }
@@ -3381,8 +3947,38 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     req: PutBlobRequest,
     externalReservation: InFlightReservation | undefined,
   ): Promise<Result<PutBlobResponse, BedstoneHostError>> {
-    const limits = this.resolvedLimits;
     const nowMs = this.resolveNowMs(req.nowMs);
+    const trace = {
+      authPassed: externalReservation !== undefined,
+      authFailedRecorded: false,
+    };
+    const result = await this.executePutBlob(
+      req,
+      externalReservation,
+      nowMs,
+      trace,
+    );
+    if (result.ok) {
+      await this.recordTelemetryBlobBytesAndNotify(nowMs, result.value.size);
+      return result;
+    }
+    if (!trace.authFailedRecorded) {
+      await this.recordTelemetryRefusalAndNotify(
+        nowMs,
+        classifyTelemetryRefusal(result.error),
+        !trace.authPassed && this.isTokenRequired(),
+      );
+    }
+    return result;
+  }
+
+  private async executePutBlob(
+    req: PutBlobRequest,
+    externalReservation: InFlightReservation | undefined,
+    nowMs: number,
+    trace: { authPassed: boolean; authFailedRecorded: boolean },
+  ): Promise<Result<PutBlobResponse, BedstoneHostError>> {
+    const limits = this.resolvedLimits;
     const existingBedstoneId = this.getInitializedBedstoneIdSync();
     if (existingBedstoneId === null) {
       return err({
@@ -3396,8 +3992,13 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       token: req.token,
       requiredScope: ["stage", "append", "promote"],
       expectedBedstoneId: targetBedstoneId,
+      telemetryNowMs: nowMs,
     });
-    if (!authRes.ok) return authRes;
+    if (!authRes.ok) {
+      trace.authFailedRecorded = true;
+      return authRes;
+    }
+    trace.authPassed = true;
 
     const bytes =
       req.bytes instanceof Uint8Array ? req.bytes : new Uint8Array(req.bytes);
@@ -5110,6 +5711,13 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     // plus expired orphan blobs and prunable delivered outbox rows.
     const bedstoneId = this.getInitializedBedstoneIdSync();
     if (!bedstoneId) {
+      try {
+        this.ctx.storage.transactionSync(() =>
+          pruneExpiredTelemetrySync(this.sql, nowMs, limits),
+        );
+      } catch {
+        // best-effort telemetry pruning
+      }
       return ok({
         deletedStages: [],
         deletedInlineBlobs: [],
@@ -5547,7 +6155,14 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           throw gcErr;
         }
         // Full-batch transaction rolled back atomically by SQLite (zero partial state, zero missing tombstones).
-        // Recovery Pass A: pure-DELETE transaction (ZERO inserts) to free delivered outbox & orphan inline blobs.
+        // Recovery Pass A: pure-DELETE transaction (ZERO inserts) to free expired telemetry, delivered outbox & orphan inline blobs.
+        try {
+          this.ctx.storage.transactionSync(() =>
+            pruneExpiredTelemetrySync(this.sql, nowMs, limits),
+          );
+        } catch {
+          // ignore
+        }
         try {
           const pureDeleteRes = executeAtomicGcBatchSync(
             [],
@@ -5673,6 +6288,14 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       nextAlarmAt = await this.scheduleNextStageAlarm(nowMs);
     } catch {
       nextAlarmAt = null;
+    }
+
+    try {
+      this.ctx.storage.transactionSync(() =>
+        pruneExpiredTelemetrySync(this.sql, nowMs, limits),
+      );
+    } catch {
+      // best-effort bounded telemetry pruning
     }
 
     try {
@@ -6281,6 +6904,40 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         return resultToHttpResponse(await this.getResourceStatus({ token }));
       }
 
+      if (method === "GET" && pathname === "/telemetry/proposal-activity") {
+        const windowSecondsRes = parseStrictPosIntParam(
+          url.searchParams.get("windowSeconds"),
+          "windowSeconds",
+        );
+        if (!windowSecondsRes.ok) return resultToHttpResponse(windowSecondsRes);
+        const sinceMsRes = parseStrictNonNegIntParam(
+          url.searchParams.get("sinceMs"),
+          "sinceMs",
+        );
+        if (!sinceMsRes.ok) return resultToHttpResponse(sinceMsRes);
+        const limitRes = parseStrictPosIntParam(
+          url.searchParams.get("limit"),
+          "limit",
+        );
+        if (!limitRes.ok) return resultToHttpResponse(limitRes);
+        return resultToHttpResponse(
+          await this.getProposalActivity({
+            ...(windowSecondsRes.value !== undefined
+              ? { windowSeconds: windowSecondsRes.value }
+              : {}),
+            ...(sinceMsRes.value !== undefined
+              ? { sinceMs: sinceMsRes.value }
+              : {}),
+            ...(limitRes.value !== undefined ? { limit: limitRes.value } : {}),
+            token,
+          }),
+        );
+      }
+
+      if (method === "DELETE" && pathname === "/telemetry/proposal-activity") {
+        return resultToHttpResponse(await this.purgeTelemetry({ token }));
+      }
+
       if (method === "POST" && pathname === "/inception") {
         const bandHint = this.readPersistedCapacityBandSync();
         const oversize = checkContentLengthHeader(
@@ -6289,7 +6946,14 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           "json_body",
           bandHint,
         );
-        if (oversize !== null) return oversize;
+        if (oversize !== null) {
+          await this.recordTelemetryRefusalAndNotify(
+            this.clockPort.now(),
+            "PayloadTooLarge",
+            true,
+          );
+          return oversize;
+        }
         const earlyAuth = await this.authorize({
           token,
           requiredScope: "promote",
@@ -6301,6 +6965,11 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         const resAcquire = this.reservations.acquire(0, limits, bandHint);
         if (!resAcquire.ok) {
           await drainAndDiscardBody(request, limits.maxJsonRequestBytes);
+          await this.recordTelemetryRefusalAndNotify(
+            this.clockPort.now(),
+            classifyTelemetryRefusal(resAcquire.error),
+            false,
+          );
           return resultToHttpResponse(resAcquire);
         }
         const reservation = resAcquire.value;
@@ -6315,11 +6984,25 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
               capacityBand: bandHint,
             },
           );
-          if (!bodyRes.ok) return bodyRes.error;
+          if (!bodyRes.ok) {
+            await this.recordTelemetryRefusalAndNotify(
+              this.clockPort.now(),
+              bodyRes.error.status === 413
+                ? "PayloadTooLarge"
+                : "CapacityExceeded",
+              false,
+            );
+            return bodyRes.error;
+          }
           const rawBody: unknown = JSON.parse(
             new TextDecoder().decode(bodyRes.value),
           );
           if (!isPlainJsonObject(rawBody)) {
+            await this.recordTelemetryRefusalAndNotify(
+              this.clockPort.now(),
+              "ProtocolRejected",
+              false,
+            );
             return resultToHttpResponse(
               err({
                 code: "InvalidManifest",
@@ -6333,7 +7016,14 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             limits.maxBlobMapEntries,
             bandHint,
           );
-          if (!blobs.ok) return resultToHttpResponse(blobs);
+          if (!blobs.ok) {
+            await this.recordTelemetryRefusalAndNotify(
+              this.clockPort.now(),
+              classifyTelemetryRefusal(blobs.error),
+              false,
+            );
+            return resultToHttpResponse(blobs);
+          }
           return resultToHttpResponse(
             await this.submitArtifactInternal(
               {
@@ -6362,7 +7052,14 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           "json_body",
           bandHint,
         );
-        if (oversize !== null) return oversize;
+        if (oversize !== null) {
+          await this.recordTelemetryRefusalAndNotify(
+            this.clockPort.now(),
+            "PayloadTooLarge",
+            true,
+          );
+          return oversize;
+        }
         const existingBedstoneId = this.getInitializedBedstoneIdSync();
         const earlyAuth = await this.authorize({
           token,
@@ -6376,6 +7073,11 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         const resAcquire = this.reservations.acquire(0, limits, bandHint);
         if (!resAcquire.ok) {
           await drainAndDiscardBody(request, limits.maxJsonRequestBytes);
+          await this.recordTelemetryRefusalAndNotify(
+            this.clockPort.now(),
+            classifyTelemetryRefusal(resAcquire.error),
+            false,
+          );
           return resultToHttpResponse(resAcquire);
         }
         const reservation = resAcquire.value;
@@ -6390,11 +7092,25 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
               capacityBand: bandHint,
             },
           );
-          if (!bodyRes.ok) return bodyRes.error;
+          if (!bodyRes.ok) {
+            await this.recordTelemetryRefusalAndNotify(
+              this.clockPort.now(),
+              bodyRes.error.status === 413
+                ? "PayloadTooLarge"
+                : "CapacityExceeded",
+              false,
+            );
+            return bodyRes.error;
+          }
           const rawBody: unknown = JSON.parse(
             new TextDecoder().decode(bodyRes.value),
           );
           if (!isPlainJsonObject(rawBody)) {
+            await this.recordTelemetryRefusalAndNotify(
+              this.clockPort.now(),
+              "ProtocolRejected",
+              false,
+            );
             return resultToHttpResponse(
               err({
                 code: "InvalidManifest",
@@ -6408,7 +7124,14 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             limits.maxBlobMapEntries,
             bandHint,
           );
-          if (!blobs.ok) return resultToHttpResponse(blobs);
+          if (!blobs.ok) {
+            await this.recordTelemetryRefusalAndNotify(
+              this.clockPort.now(),
+              classifyTelemetryRefusal(blobs.error),
+              false,
+            );
+            return resultToHttpResponse(blobs);
+          }
           // Never trust client-supplied enforceClockWindow, requireActivePolicyHead, or expectedPolicyRef on public HTTP ingress.
           return resultToHttpResponse(
             await this.submitArtifactInternal(
@@ -6440,7 +7163,14 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           "blob_body",
           bandHint,
         );
-        if (oversize !== null) return oversize;
+        if (oversize !== null) {
+          await this.recordTelemetryRefusalAndNotify(
+            this.clockPort.now(),
+            "PayloadTooLarge",
+            true,
+          );
+          return oversize;
+        }
         const existingBedstoneId = this.getInitializedBedstoneIdSync();
         if (existingBedstoneId === null) {
           await drainAndDiscardBody(request, limits.maxBlobRequestBytes);
@@ -6464,6 +7194,11 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         const resAcquire = this.reservations.acquire(0, limits, bandHint);
         if (!resAcquire.ok) {
           await drainAndDiscardBody(request, limits.maxBlobRequestBytes);
+          await this.recordTelemetryRefusalAndNotify(
+            this.clockPort.now(),
+            classifyTelemetryRefusal(resAcquire.error),
+            false,
+          );
           return resultToHttpResponse(resAcquire);
         }
         const reservation = resAcquire.value;
@@ -6478,7 +7213,16 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
               capacityBand: bandHint,
             },
           );
-          if (!bodyRes.ok) return bodyRes.error;
+          if (!bodyRes.ok) {
+            await this.recordTelemetryRefusalAndNotify(
+              this.clockPort.now(),
+              bodyRes.error.status === 413
+                ? "PayloadTooLarge"
+                : "CapacityExceeded",
+              false,
+            );
+            return bodyRes.error;
+          }
           const expectedSha256 = url.searchParams.get("sha256") ?? undefined;
           const bedstoneId = url.searchParams.get("bedstoneId") ?? undefined;
           return resultToHttpResponse(
@@ -6924,6 +7668,16 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       );
     } catch (e) {
       if (e instanceof SyntaxError) {
+        if (
+          method === "POST" &&
+          (pathname === "/artifacts" || pathname === "/inception")
+        ) {
+          await this.recordTelemetryRefusalAndNotify(
+            this.clockPort.now(),
+            "ProtocolRejected",
+            false,
+          );
+        }
         return jsonResponse(
           {
             ok: false,

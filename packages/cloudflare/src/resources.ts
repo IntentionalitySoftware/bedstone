@@ -75,6 +75,17 @@ export const DEFAULT_MAX_PENDING_OUTBOX_EVENTS = 50_000 as const;
 export const DEFAULT_BACKGROUND_CLEANUP_BATCH_SIZE = 16 as const;
 export const DEFAULT_BACKGROUND_CLEANUP_OUTBOX_BATCH_SIZE = 100 as const;
 
+/** Default fixed time-bucket duration for bounded observer telemetry: 900 seconds (15 minutes). */
+export const DEFAULT_TELEMETRY_WINDOW_SECONDS = 900 as const;
+/** Default maximum retained telemetry windows before oldest windows expire: 96 (24 hours at 15-minute buckets). */
+export const DEFAULT_MAX_TELEMETRY_WINDOWS = 96 as const;
+/** Default maximum distinct verified signers tracked per telemetry window before setting partial=true. */
+export const DEFAULT_MAX_TELEMETRY_SIGNERS_PER_WINDOW = 256 as const;
+/** Default maximum distinct verified delegating issuers tracked per telemetry window before setting partial=true. */
+export const DEFAULT_MAX_TELEMETRY_ISSUERS_PER_WINDOW = 128 as const;
+/** Default maximum distinct proposal groups tracked per telemetry window before setting partial=true. */
+export const DEFAULT_MAX_TELEMETRY_PROPOSAL_GROUPS_PER_WINDOW = 64 as const;
+
 export const DEFAULT_ELEVATED_ENTER_RATIO = 0.7 as const;
 export const DEFAULT_ELEVATED_EXIT_RATIO = 0.65 as const;
 export const DEFAULT_CONSTRAINED_ENTER_RATIO = 0.85 as const;
@@ -264,6 +275,17 @@ export interface BedstoneResourceLimits {
   readonly backgroundCleanupBatchSize?: number;
   /** Max expired delivered outbox rows pruned per bounded background cleanup pass (default: 100). */
   readonly backgroundCleanupOutboxBatchSize?: number;
+
+  /** Fixed bucket duration in seconds for bounded observer telemetry (default: 900 = 15 min). */
+  readonly telemetryWindowSeconds?: number;
+  /** Max retained telemetry time-bucket windows before oldest expire (default: 96 = 24h at 15m). */
+  readonly maxTelemetryWindows?: number;
+  /** Max distinct verified signers tracked per telemetry window before setting partial=true (default: 256). */
+  readonly maxTelemetrySignersPerWindow?: number;
+  /** Max distinct verified delegating issuers tracked per telemetry window before setting partial=true (default: 128). */
+  readonly maxTelemetryIssuersPerWindow?: number;
+  /** Max distinct proposal groups tracked per telemetry window before setting partial=true (default: 64). */
+  readonly maxTelemetryProposalGroupsPerWindow?: number;
 }
 
 export interface ResolvedBedstoneResourceLimits {
@@ -294,6 +316,11 @@ export interface ResolvedBedstoneResourceLimits {
   readonly maxPendingOutboxEvents: number;
   readonly backgroundCleanupBatchSize: number;
   readonly backgroundCleanupOutboxBatchSize: number;
+  readonly telemetryWindowSeconds: number;
+  readonly maxTelemetryWindows: number;
+  readonly maxTelemetrySignersPerWindow: number;
+  readonly maxTelemetryIssuersPerWindow: number;
+  readonly maxTelemetryProposalGroupsPerWindow: number;
 }
 
 export interface CapacityWarning {
@@ -547,6 +574,31 @@ export function resolveResourceLimits(
     backgroundCleanupOutboxBatchSize: posInt(
       merged.backgroundCleanupOutboxBatchSize,
       DEFAULT_BACKGROUND_CLEANUP_OUTBOX_BATCH_SIZE,
+      1,
+    ),
+    telemetryWindowSeconds: posInt(
+      merged.telemetryWindowSeconds,
+      DEFAULT_TELEMETRY_WINDOW_SECONDS,
+      1,
+    ),
+    maxTelemetryWindows: posInt(
+      merged.maxTelemetryWindows,
+      DEFAULT_MAX_TELEMETRY_WINDOWS,
+      1,
+    ),
+    maxTelemetrySignersPerWindow: posInt(
+      merged.maxTelemetrySignersPerWindow,
+      DEFAULT_MAX_TELEMETRY_SIGNERS_PER_WINDOW,
+      1,
+    ),
+    maxTelemetryIssuersPerWindow: posInt(
+      merged.maxTelemetryIssuersPerWindow,
+      DEFAULT_MAX_TELEMETRY_ISSUERS_PER_WINDOW,
+      1,
+    ),
+    maxTelemetryProposalGroupsPerWindow: posInt(
+      merged.maxTelemetryProposalGroupsPerWindow,
+      DEFAULT_MAX_TELEMETRY_PROPOSAL_GROUPS_PER_WINDOW,
       1,
     ),
   };

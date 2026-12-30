@@ -32,6 +32,11 @@ export {
   CF_MAX_OUTGOING_CONNECTIONS,
   DEFAULT_BACKGROUND_CLEANUP_BATCH_SIZE,
   DEFAULT_BACKGROUND_CLEANUP_OUTBOX_BATCH_SIZE,
+  DEFAULT_MAX_TELEMETRY_ISSUERS_PER_WINDOW,
+  DEFAULT_MAX_TELEMETRY_PROPOSAL_GROUPS_PER_WINDOW,
+  DEFAULT_MAX_TELEMETRY_SIGNERS_PER_WINDOW,
+  DEFAULT_MAX_TELEMETRY_WINDOWS,
+  DEFAULT_TELEMETRY_WINDOW_SECONDS,
   DEFAULT_CONSTRAINED_ENTER_RATIO,
   DEFAULT_CONSTRAINED_EXIT_RATIO,
   DEFAULT_CRITICAL_ENTER_RATIO,
@@ -106,7 +111,30 @@ export const DEFAULT_ORPHAN_BLOB_GRACE_MS = 60 * 60 * 1000;
 /** Default maximum delivery attempts before a failing outbox row is dead-lettered. */
 export const DEFAULT_OUTBOX_MAX_ATTEMPTS = 5 as const;
 
-export const CAPABILITY_SCOPES = ["read", "stage", "append", "promote"] as const;
+export {
+  TELEMETRY_REFUSAL_CATEGORIES,
+  TELEMETRY_THRESHOLD_TRIGGERS,
+  type GetProposalActivityRequest,
+  type ProposalActivityGroup,
+  type ProposalActivityResponse,
+  type PurgeTelemetryResult,
+  type TelemetryProposalGroupIdentity,
+  type TelemetryRefusalCategory,
+  type TelemetryThresholdCallback,
+  type TelemetryThresholdConfig,
+  type TelemetryThresholdHook,
+  type TelemetryThresholdNotification,
+  type TelemetryThresholdTrigger,
+  type TelemetryWindowBounds,
+} from "./telemetry.js";
+
+export const CAPABILITY_SCOPES = [
+  "read",
+  "stage",
+  "append",
+  "promote",
+  "telemetry",
+] as const;
 export type CapabilityScope = (typeof CAPABILITY_SCOPES)[number];
 
 export type CapabilityTokenAlgorithm = "ed25519" | "hs256";

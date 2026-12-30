@@ -7,6 +7,8 @@ const toc = [
   { id: "bedstone-do", label: "BedstoneDO SQLite + R2" },
   { id: "incremental-tx", label: "Incremental verification & tx seam" },
   { id: "capability-tokens", label: "bst1 capability tokens" },
+  { id: "resource-budgets", label: "Resource budgets & 4-band hysteresis" },
+  { id: "observer-telemetry", label: "Observer telemetry (proposal_activity)" },
   { id: "outbox", label: "Claim-Check outbox" },
   { id: "http-api", label: "HTTP API reference" },
   { id: "partial-hydration", label: "Partial hydration & streaming" },
@@ -25,6 +27,10 @@ const issued = await issueCapabilityTokenHs256(
 );
 // Returns compact bst1.hs256.<payload>.<sig> bearer token
 // (or use issueCapabilityTokenEd25519 for asymmetric Ed25519 tokens)`;
+
+const telemetrySnippet = `# Read bounded 15-minute proposal activity using a dedicated telemetry-scoped token
+curl -H "Authorization: Bearer $TELEMETRY_TOKEN" \\
+  "https://your-worker.example/repos/my-repo/telemetry/proposal-activity?windowSeconds=900&limit=20"`;
 
 const partialHydration = `# 1. Tiny metadata bootstrap (567 B typical) with ETag/304
 curl -H "Authorization: Bearer $TOKEN" \
@@ -127,23 +133,26 @@ curl -H "Authorization: Bearer $TOKEN" \
     <div class="guide-callout">
       <strong>Write complexity scope (verified in <code>workerd</code> at 0 / 1,000 / 10,000 prior permanent non-branch artifacts)</strong>
       <p>
-        Incremental V0–V6 DAG verification and <code>stage</code> writes are <strong>O(1)</strong>
-        in history length (30 SQLite rows read, 2–3 ms <code>workerd</code> p50 across 0–10,000
-        prior permanent non-branch artifacts whether checkpoint signing is OFF or ON). Non-checkpointed
-        <code>promote</code> stays 3–5 ms p50 across 0–10,000 prior artifacts (with a secondary
-        FTS5 delete scan over indexed rows). When <strong>host 1-of-1 checkpoint signing is
+        Incremental V0–V6 DAG verification, <code>stage</code> writes, and non-checkpointed
+        <code>promote</code> writes are <strong>O(1)</strong> in history length (<code>stage</code>:
+        2–3 ms <code>workerd</code> p50; non-checkpointed <code>promote</code>: 63 SQLite rows read
+        via O(1) <code>search_fts_keys</code> rowid cleanup, 3.0 ms p50 across 0–10,000 prior
+        permanent non-branch artifacts). When <strong>host 1-of-1 checkpoint signing is
         active</strong>, permanent writes (<code>promote</code>, <code>policy</code>,
         <code>commit</code>, <code>note</code>, <code>approval</code>, <code>alert</code>,
         <code>ticket_delta</code>) are <strong>O(N)</strong> in prior permanent non-branch
         artifacts because v1 checkpoints hash the ordered JCS array of all N permanent non-branch
-        digests (4.0 ms @ 0, 6.0 ms @ 1k, 33.0 ms @ 10k <code>workerd</code> p50).
+        digests (4.0 ms @ 0, 6.0 ms @ 1k, 30.0 ms @ 10k <code>workerd</code> p50).
       </p>
     </div>
     <p>
-      Alarm-driven <code>gcStages()</code> removes only expired, superseded, or canonically rejected
-      unpromoted stages and their unreferenced inline/R2 blobs, recording tombstones in
-      <code>gc_stage_tombstones</code> while keeping promoted stages and checkpoints permanently
-      intact.
+      Alarm-driven <code>gcStages()</code> uses an indexed O(1)
+      <code>stages(status, protected_count, expires_at)</code> alarm query, removes only expired,
+      superseded, or canonically rejected unpromoted stages, unreferenced inline/R2 blobs, expired
+      delivered outbox rows, and expired telemetry windows—freeing heavy rows before recording
+      compact replay tombstones in <code>gc_stage_tombstones</code> so cleanup remains
+      <code>SQLITE_FULL</code>-safe while keeping promoted stages, checkpoints, and undelivered
+      outbox events permanently intact.
     </p>
   </section>
 
@@ -153,7 +162,8 @@ curl -H "Authorization: Bearer $TOKEN" \
       <code>@bedstone/cloudflare/tokens</code> issues compact short-lived bearer tokens signed with
       <code>hs256</code> or <code>ed25519</code>. Tokens have <strong>no 60-second TTL floor</strong>,
       bind a single <code>bedstoneId</code>, <code>keyId</code>, and explicit scopes
-      (<code>read</code>, <code>stage</code>, <code>append</code>, <code>promote</code>), and accept
+      (<code>read</code>, <code>stage</code>, <code>append</code>, <code>promote</code>,
+      <code>telemetry</code>), and accept
       explicit algorithm allowlists to prevent cross-algorithm confusion.
     </p>
     <CodeBlock label="@bedstone/cloudflare/tokens" code={tokenSnippet} />
@@ -165,6 +175,78 @@ curl -H "Authorization: Bearer $TOKEN" \
         V0–V6 artifact signatures or bypass active policy quorums.
       </p>
     </div>
+  </section>
+
+  <section class="guide-section" id="resource-budgets">
+    <h2>Configurable resource budgets &amp; 4-band hysteresis</h2>
+    <p>
+      <code>@bedstone/cloudflare</code> enforces configurable <code>BedstoneResourceLimits</code>
+      (via <code>BEDSTONE_RESOURCE_LIMITS</code>, <code>createBedstoneWorker(&#123; resourceLimits &#125;)</code>,
+      or <code>setResourceLimits()</code>) strictly at the host layer so busy repositories stay
+      healthy without altering offline verification, signed bundles, checkpoints, or portable
+      <code>explain</code>.
+    </p>
+    <ul>
+      <li>
+        <strong>Typed host capacity refusals:</strong> Oversized bodies, manifests, SQLite rows, or
+        trees fail with <code>413 PayloadTooLarge</code>; Worker <code>BEDSTONE_RATE_LIMITER</code>,
+        in-flight concurrency, and per-repository / verified-signer / verified-issuer sliding-window
+        limits fail with <code>429 RateLimited</code> (with <code>retryAfterMs</code> &amp;
+        <code>Retry-After</code>); storage pressure, open-stage caps, R2 upload/orphan caps, and
+        outbox backpressure fail with <code>507 CapacityExceeded</code>. Host capacity refusals
+        carry <code>retryable</code> and <code>nextAction</code>, leave zero signed artifacts or
+        outbox events, and remain strictly distinct from protocol errors like
+        <code>HeadMismatch</code> or <code>QuorumNotMet</code>.
+      </li>
+      <li>
+        <strong>4-band storage utilization hysteresis:</strong> Evaluated against an operating
+        budget below the provider ceiling (default 8 GB decimal Paid / 800 MB Free preset) with an
+        explicit <code>recoveryReserveBytes</code> carve-out and persisted across DO restarts:
+        <code>normal</code> (&lt; 70% / resume &lt; 65%), <code>elevated</code> (70–85% / resume
+        &lt; 80%: warns and schedules bounded cleanup), <code>constrained</code> (85–95% / resume
+        &lt; 90%: pauses speculative <code>stage</code> and <code>PUT /blobs</code>), and
+        <code>critical</code> (&gt;= 95%: pauses discretionary writes while preserving room for
+        <code>approval</code>, <code>promote</code>, emergency revocation, and cleanup).
+      </li>
+    </ul>
+  </section>
+
+  <section class="guide-section" id="observer-telemetry">
+    <h2>Separately authorized observer telemetry (<code>proposal_activity</code>)</h2>
+    <p>
+      <code>GET /telemetry/proposal-activity</code> (and DO RPC <code>getProposalActivity()</code> /
+      <code>purgeTelemetry()</code>) exposes bounded, expiring time-bucket aggregates strictly
+      outside signed history, NDJSON bundles, checkpoints, derived projections, and portable
+      <code>explain</code>. Changing or purging telemetry leaves verified bundles, checkpoints,
+      <code>explainArtifact()</code>, and <code>POST /verify-and-rebuild</code> 100% unchanged.
+    </p>
+    <ul>
+      <li>
+        <strong>Separate <code>telemetry</code> scope:</strong> Standard <code>read</code>,
+        <code>stage</code>, <code>append</code>, and <code>promote</code> tokens receive
+        <code>403 InsufficientRole</code> on <code>/telemetry/proposal-activity</code>; a
+        <code>telemetry</code>-only token can inspect <code>/telemetry/proposal-activity</code> and
+        <code>/resources</code> while receiving <code>403</code> on <code>/files</code>,
+        <code>/bundle</code>, <code>/blobs</code>, and write routes.
+      </li>
+      <li>
+        <strong>Bounded cost &amp; clean separation:</strong> Fixed time windows
+        (<code>telemetryWindowSeconds</code> default 900s, <code>maxTelemetryWindows</code> default
+        96) cap distinct signer, issuer, and proposal-group cardinality per window and set
+        <code>partial: true</code> on overflow or critical-band pressure. Exact file proposals group
+        by <code>(targetRef, baseCommit, policyDigest, treeDigest)</code> without ever transferring
+        approvals across stage digests or storing raw manifests, file bodies, private comments, or
+        keys. Unauthenticated rejections increment <code>preAuthRefusals</code> separately from
+        <code>verifiedSubmissions</code>, <code>distinctSigners</code>, <code>distinctIssuers</code>,
+        and <code>exactRetries</code>.
+      </li>
+      <li>
+        <strong>Optional deduplicated threshold hook:</strong> <code>BedstoneDO</code> supports an
+        optional <code>onTelemetryThreshold</code> callback rate-limited per window independently of
+        accepting writes—never writing into <code>event_outbox</code> or signed history.
+      </li>
+    </ul>
+    <CodeBlock label="Observer telemetry endpoint" code={telemetrySnippet} />
   </section>
 
   <section class="guide-section" id="outbox">
@@ -286,6 +368,16 @@ curl -H "Authorization: Bearer $TOKEN" \
             <td><code>GET /outbox</code> / <code>POST /drain-outbox</code></td>
             <td><code>read</code> / <code>promote</code></td>
             <td>Inspect cursor-paginated pending Claim-Check events or trigger manual queue drain.</td>
+          </tr>
+          <tr>
+            <td><code>GET /resources</code> / <code>GET /health</code></td>
+            <td><code>read</code> | <code>telemetry</code></td>
+            <td>Live DO SQLite size, operating budget, hysteresis <code>capacityBand</code>, open stages, outbox &amp; tombstone counts.</td>
+          </tr>
+          <tr>
+            <td><code>GET</code> / <code>DELETE /telemetry/proposal-activity</code></td>
+            <td><code>telemetry</code></td>
+            <td>Bounded <code>proposal_activity</code> time-bucket aggregate (<code>?windowSeconds=&amp;sinceMs=&amp;limit=</code>) or full telemetry purge.</td>
           </tr>
         </tbody>
       </table>

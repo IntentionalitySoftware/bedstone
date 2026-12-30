@@ -12,6 +12,7 @@ const toc = [
   { id: "approval-gates", label: "Per-repo scoped approval gates" },
   { id: "checkpoints", label: "GC-safe TUF checkpoints" },
   { id: "ticket-chaining", label: "Optional ticket chaining" },
+  { id: "explain-conformance", label: "Deterministic explain & conformance/v0.2" },
 ];
 
 const delegationExample = `{
@@ -350,6 +351,35 @@ const checkpointExample = `{
       with <code>BindingMismatch</code>, and concurrent unchained updates in live mode fail CAS with
       <code>HeadMismatch</code>.
     </p>
+  </section>
+
+  <section class="guide-section" id="explain-conformance">
+    <h2>Deterministic <code>explain</code> &amp; <code>conformance/v0.2/</code></h2>
+    <p>
+      Bedstone is designed for <strong>independent implementability</strong>: two separate
+      implementations (TypeScript, Rust, Go, etc.) given identical repository history, protocol
+      version, trust anchors, verification mode, and evaluation inputs must reach identical
+      conclusions on artifact validity, identity/delegation boundaries, active policy, gate
+      readiness, repository state, and <code>explain</code> results.
+    </p>
+    <ul>
+      <li>
+        <strong>Portable <code>explainArtifact</code> (<code>schemaVersion: 1</code>):</strong>
+        Evaluates open stages against the snapshot's active policy at an explicit
+        <code>asOfMs</code> timestamp and evaluates historical promotions against the policy active
+        at promotion sequence—without wall clocks, network calls, or host-only telemetry. Host
+        capacity refusals (<code>413</code>/<code>429</code>/<code>507</code>) and observer
+        telemetry stay strictly outside signed history, bundles, checkpoints, and portable
+        <code>explain</code>.
+      </li>
+      <li>
+        <strong>Language-agnostic conformance suite (<code>conformance/v0.2/</code>):</strong>
+        Ships <strong>60 normative vectors</strong> across <strong>35 static NDJSON fixtures</strong>
+        covering <code>verify</code> (25), <code>gates</code> (6), <code>explain</code> (24),
+        <code>checkpoint</code> (4), and enriched <code>promote_error</code> (1), verified on every
+        CI run via <code>pnpm test:conformance</code> across Node 24+ and Bun.
+      </li>
+    </ul>
   </section>
 
   <div class="guide-next">

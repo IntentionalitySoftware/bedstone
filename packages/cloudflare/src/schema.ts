@@ -227,6 +227,68 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     updated_at INTEGER NOT NULL
   )`,
 
+  // Host-operational bounded observer telemetry tables (strictly outside signed history, bundles, checkpoints, projections, and explain)
+  `CREATE TABLE IF NOT EXISTS telemetry_windows (
+    window_start_ms INTEGER PRIMARY KEY,
+    window_end_ms INTEGER NOT NULL,
+    window_seconds INTEGER NOT NULL,
+    verified_submissions INTEGER NOT NULL DEFAULT 0,
+    admitted_stages INTEGER NOT NULL DEFAULT 0,
+    exact_retries INTEGER NOT NULL DEFAULT 0,
+    bytes_ingested INTEGER NOT NULL DEFAULT 0,
+    rate_limited INTEGER NOT NULL DEFAULT 0,
+    pre_auth_refusals INTEGER NOT NULL DEFAULT 0,
+    refusals_payload_too_large INTEGER NOT NULL DEFAULT 0,
+    refusals_rate_limited INTEGER NOT NULL DEFAULT 0,
+    refusals_capacity_exceeded INTEGER NOT NULL DEFAULT 0,
+    refusals_auth_failed INTEGER NOT NULL DEFAULT 0,
+    refusals_protocol_rejected INTEGER NOT NULL DEFAULT 0,
+    tracked_signers_count INTEGER NOT NULL DEFAULT 0,
+    tracked_issuers_count INTEGER NOT NULL DEFAULT 0,
+    tracked_groups_count INTEGER NOT NULL DEFAULT 0,
+    tracked_group_signers_count INTEGER NOT NULL DEFAULT 0,
+    tracked_group_issuers_count INTEGER NOT NULL DEFAULT 0,
+    partial INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS telemetry_window_signers (
+    window_start_ms INTEGER NOT NULL,
+    signer_id TEXT NOT NULL,
+    PRIMARY KEY (window_start_ms, signer_id)
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS telemetry_window_issuers (
+    window_start_ms INTEGER NOT NULL,
+    issuer_id TEXT NOT NULL,
+    PRIMARY KEY (window_start_ms, issuer_id)
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS telemetry_proposal_groups (
+    window_start_ms INTEGER NOT NULL,
+    group_key TEXT NOT NULL,
+    target_ref TEXT,
+    base_commit TEXT NOT NULL,
+    policy_digest TEXT NOT NULL,
+    tree_digest TEXT NOT NULL,
+    admitted_stages INTEGER NOT NULL DEFAULT 0,
+    distinct_signers_count INTEGER NOT NULL DEFAULT 0,
+    distinct_issuers_count INTEGER NOT NULL DEFAULT 0,
+    exact_retries INTEGER NOT NULL DEFAULT 0,
+    partial INTEGER NOT NULL DEFAULT 0,
+    first_seen_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    PRIMARY KEY (window_start_ms, group_key)
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS telemetry_group_actors (
+    window_start_ms INTEGER NOT NULL,
+    group_key TEXT NOT NULL,
+    actor_kind TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    PRIMARY KEY (window_start_ms, group_key, actor_kind, actor_id)
+  )`,
+
   // Explicit tombstones for garbage-collected stage digests (prevents replay of deleted stages)
   `CREATE TABLE IF NOT EXISTS gc_stage_tombstones (
     digest TEXT PRIMARY KEY,
