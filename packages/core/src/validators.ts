@@ -6,6 +6,7 @@ import {
   APPROVAL_SCOPE_RE,
   ARTIFACT_KINDS,
   DELEGATABLE_ARTIFACT_KINDS,
+  KIND_ROLES_ARTIFACT_KINDS,
   FORMAT_VERSION,
   KEY_ALGORITHMS,
   parseBedstoneId,
@@ -20,6 +21,7 @@ import {
   type CheckpointTimestampProof,
   type CheckpointUnsigned,
   type DelegatableArtifactKind,
+  type KindRolesArtifactKind,
   type DelegationAuthority,
   type DelegationCertificate,
   type DelegationCertificateUnsigned,
@@ -52,6 +54,7 @@ const RP_ID_RE = /^[a-zA-Z0-9.-]{1,253}$/;
 const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 const ROLE_SET = new Set<string>(ROLES);
 const KIND_SET = new Set<string>(ARTIFACT_KINDS);
+const KIND_ROLES_KIND_SET = new Set<string>(KIND_ROLES_ARTIFACT_KINDS);
 const DELEGATABLE_KIND_SET = new Set<string>(DELEGATABLE_ARTIFACT_KINDS);
 const ALG_SET = new Set<string>(KEY_ALGORITHMS);
 const TICKET_STATUS_SET = new Set<string>(TICKET_STATUSES);
@@ -1467,10 +1470,11 @@ export function validateCheckpointPolicy(
  * runtime-capable signers for an ApprovalGate under a policy (and optional timestamp).
  * Used across validatePolicy, verifyArtifactCore, isMonotonicEmergencyRevocation,
  * and evaluateSingleApprovalGate so validation, revocation, and runtime cannot drift.
+ * Without a scope, no signer needs approvalScopes.
  */
 export function getEligibleGateSignerFingerprints(
   policy: Policy,
-  gate: ApprovalGate,
+  gate: Omit<ApprovalGate, "scope" | "k"> & { readonly scope?: string },
   atTimestamp?: number,
 ): Set<string> {
   const gateRoles = gate.roles ?? ["approver", "promoter"];
@@ -1496,7 +1500,7 @@ export function getEligibleGateSignerFingerprints(
     }
     if (!s.roles.some((r) => gateRoles.includes(r))) continue;
     if (!s.roles.some((r) => approvalKindRoles.includes(r))) continue;
-    if (!s.approvalScopes || !s.approvalScopes.includes(gate.scope)) {
+    if (gate.scope !== undefined && !s.approvalScopes?.includes(gate.scope)) {
       continue;
     }
     if (needWebAuthn && s.algorithm !== "webauthn-es256") continue;
@@ -1661,19 +1665,22 @@ export function validatePolicy(
     pathRules = rules;
   }
 
-  let kindRoles: Readonly<Partial<Record<ArtifactKind, readonly Role[]>>> | undefined;
+  let kindRoles: Policy["kindRoles"];
   if (val["kindRoles"] !== undefined) {
     if (!isPlainObject(val["kindRoles"])) {
       return invalid("kindRoles must be a plain object", `${path}.kindRoles`);
     }
-    const kr: Partial<Record<ArtifactKind, readonly Role[]>> = {};
+    const kr: Partial<Record<KindRolesArtifactKind, readonly Role[]>> = {};
     for (const [kind, rolesVal] of Object.entries(val["kindRoles"])) {
-      if (!KIND_SET.has(kind)) {
-        return invalid(`Unknown artifact kind "${kind}"`, `${path}.kindRoles["${kind}"]`);
+      if (!KIND_ROLES_KIND_SET.has(kind)) {
+        return invalid(
+          `kindRoles cannot set roles for "${kind}" (allowed: ${KIND_ROLES_ARTIFACT_KINDS.join(", ")})`,
+          `${path}.kindRoles["${kind}"]`,
+        );
       }
       const rolesRes = requireRoleArray(rolesVal, `${path}.kindRoles["${kind}"]`, false);
       if (!rolesRes.ok) return rolesRes;
-      kr[kind as ArtifactKind] = rolesRes.value;
+      kr[kind as KindRolesArtifactKind] = rolesRes.value;
     }
     kindRoles = kr;
   }

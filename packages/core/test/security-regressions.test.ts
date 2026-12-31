@@ -2242,6 +2242,31 @@ describe("Security Review #3 Regressions (@bedstone/core, BEDS-17)", () => {
     const c1Digest = rPSeed.value.entry.digest;
 
     // (a) Exact BEDS-16 POC-M2-BOUNDARIES attack: empty-tree deletion-only merge using parents: [c1Digest, incDigest]
+    // A stage can be promoted once, so the attack needs an unpromoted stage of the same tree.
+    const sReseed = await signMultiEd(
+      {
+        format: 1,
+        kind: "stage",
+        bedstone_id: state.bedstoneId,
+        policy_ref: incDigest,
+        stage_id: "reseed",
+        base_commit: incDigest,
+        parents: [incDigest],
+        signed_at: T0 + 2250,
+        tree: seed.tree,
+        tree_digest: seed.treeDigest,
+        summary: "seed again",
+      },
+      ["agent", agent],
+    );
+    const rReseed = await verifyArtifact(
+      { artifact: sReseed, state },
+      { mode: "live", verifyBlobs: true, ports: { clock: createFixedClock(T0 + 2250), blobs } },
+    );
+    expect(rReseed.ok).toBe(true);
+    if (!rReseed.ok) return;
+    state = rReseed.value.state;
+
     const emptyDigest = await computeTreeDigest({});
     if (!emptyDigest.ok) throw new Error(emptyDigest.error.message);
     const emptyAttack = await signMultiEd(
@@ -2252,7 +2277,7 @@ describe("Security Review #3 Regressions (@bedstone/core, BEDS-17)", () => {
         ref: "main",
         parents: [c1Digest, incDigest],
         signed_at: T0 + 2500,
-        stage_digest: sSeedDigest,
+        stage_digest: rReseed.value.entry.digest,
         tree: {},
         tree_digest: emptyDigest.value,
         message: "empty deletion attack",

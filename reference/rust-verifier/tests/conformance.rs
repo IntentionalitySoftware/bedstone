@@ -53,7 +53,7 @@ fn run_suite(directory: &str) -> usize {
 
 #[test]
 fn all_vectors_pass() {
-    assert_eq!(run_suite("../../conformance/v0.2"), 60);
+    assert_eq!(run_suite("../../conformance/v0.2"), 83);
 }
 
 #[test]

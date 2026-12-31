@@ -501,7 +501,7 @@ describe("@bedstone/cli explain & refund acceptance tests", () => {
     expect((missingCp.json as { error: { code: string } }).error.code).toBe("BindingMismatch");
   });
 
-  it("passes the full versioned conformance/v0.2/ suite (60 vectors) cleanly", () => {
+  it("passes the full versioned conformance/v0.2/ suite (83 vectors) cleanly", () => {
     const proc = spawnSync(process.execPath, [resolve(REPO_ROOT, "scripts/run-conformance.mjs")], {
       cwd: REPO_ROOT,
       encoding: "utf8",

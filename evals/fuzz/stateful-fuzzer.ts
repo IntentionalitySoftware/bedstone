@@ -5,6 +5,7 @@ import {
   computeTreeDigest,
   digestManifest,
   formatBedstoneId,
+  isStageExpiredAt,
   sha256Hex,
   utf8Encode,
   type AlertManifestUnsigned,
@@ -439,7 +440,7 @@ async function runSingleStatefulHistory(params: {
     nowMs += prng.range(10, 500);
 
     const openPromotableStages = Array.from(stages.values()).filter(
-      (s) => s.status === "open" && s.baseCommit === mainHead,
+      (s) => s.status === "open" && s.baseCommit === mainHead && !isStageExpiredAt(s, nowMs),
     );
     const liveAgents = activeAgentsAt(nowMs);
 

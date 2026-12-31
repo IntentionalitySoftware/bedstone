@@ -252,8 +252,10 @@
       "expected": {
         "ok": true,
         "ready": true,
+        "rejected": false,
         "missingScopes": [],
-        "gates": []
+        "gates": [],
+        "ungatedRejectionDigests": []
       }
     },
     {
@@ -271,6 +273,7 @@
       "expected": {
         "ok": true,
         "ready": false,
+        "rejected": false,
         "missingScopes": [
           "finance"
         ],
@@ -286,7 +289,8 @@
             "approvalDigests": [],
             "rejectedBy": []
           }
-        ]
+        ],
+        "ungatedRejectionDigests": []
       }
     },
     {
@@ -304,6 +308,7 @@
       "expected": {
         "ok": true,
         "ready": true,
+        "rejected": false,
         "missingScopes": [],
         "gates": [
           {
@@ -319,7 +324,8 @@
             ],
             "rejectedBy": []
           }
-        ]
+        ],
+        "ungatedRejectionDigests": []
       }
     },
     {
@@ -337,6 +343,7 @@
       "expected": {
         "ok": true,
         "ready": false,
+        "rejected": true,
         "missingScopes": [
           "finance"
         ],
@@ -354,7 +361,8 @@
               "finance"
             ]
           }
-        ]
+        ],
+        "ungatedRejectionDigests": []
       }
     },
     {
@@ -372,6 +380,7 @@
       "expected": {
         "ok": true,
         "ready": true,
+        "rejected": false,
         "missingScopes": [],
         "gates": [
           {
@@ -387,7 +396,8 @@
             ],
             "rejectedBy": []
           }
-        ]
+        ],
+        "ungatedRejectionDigests": []
       }
     },
     {
@@ -405,6 +415,7 @@
       "expected": {
         "ok": true,
         "ready": false,
+        "rejected": true,
         "missingScopes": [
           "finance"
         ],
@@ -422,7 +433,8 @@
               "finance"
             ]
           }
-        ]
+        ],
+        "ungatedRejectionDigests": []
       }
     },
     {
@@ -2736,6 +2748,677 @@
             "scope": "finance"
           }
         ]
+      }
+    },
+    {
+      "id": "verify-promote-before-expiry",
+      "category": "verify",
+      "description": "A promotion signed 1 ms before stage signed_at + ttl_ms verifies",
+      "fixture": "fixtures/promote-before-expiry.ndjson",
+      "input": {
+        "expectedId": "bedstone:8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+        "mode": "offline"
+      },
+      "expected": {
+        "ok": true,
+        "bedstoneId": "bedstone:8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+        "artifactCount": 3,
+        "blobCount": 2,
+        "activePolicyDigest": "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+        "refs": {
+          "main": "f496301fde5bc4cef201765d72b072799f92feafecc39b0af43b519bdc0aac09"
+        }
+      }
+    },
+    {
+      "id": "neg-verify-promote-at-expiry",
+      "category": "verify",
+      "description": "A promotion signed exactly at stage signed_at + ttl_ms fails closed with BindingMismatch",
+      "fixture": "fixtures/neg-promote-at-expiry.ndjson",
+      "input": {
+        "mode": "offline"
+      },
+      "expected": {
+        "ok": false,
+        "errorCode": "BindingMismatch"
+      }
+    },
+    {
+      "id": "verify-restaged-promotions",
+      "category": "verify",
+      "description": "Promoting the same tree onto two refs verifies when each promotion has its own stage",
+      "fixture": "fixtures/restaged-promotions.ndjson",
+      "input": {
+        "expectedId": "bedstone:8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+        "mode": "offline"
+      },
+      "expected": {
+        "ok": true,
+        "bedstoneId": "bedstone:8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+        "artifactCount": 5,
+        "blobCount": 2,
+        "activePolicyDigest": "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+        "refs": {
+          "main": "1870ec7605d1f96491c3de59d8530561aa70cafc0dec7c9eb4f1a3b13cfdf06f",
+          "release": "7205445323ddf791c15c686fc0728456cdcceafcad737d36ced0388fdd924ff4"
+        }
+      }
+    },
+    {
+      "id": "neg-verify-promote-twice-other-ref",
+      "category": "verify",
+      "description": "A second promotion of a promoted stage onto another ref fails closed with BindingMismatch",
+      "fixture": "fixtures/neg-promote-twice-other-ref.ndjson",
+      "input": {
+        "mode": "offline"
+      },
+      "expected": {
+        "ok": false,
+        "errorCode": "BindingMismatch"
+      }
+    },
+    {
+      "id": "neg-verify-promote-twice-merge",
+      "category": "verify",
+      "description": "A merge promotion that reuses a promoted stage on the same ref fails closed with BindingMismatch",
+      "fixture": "fixtures/neg-promote-twice-merge.ndjson",
+      "input": {
+        "mode": "offline"
+      },
+      "expected": {
+        "ok": false,
+        "errorCode": "BindingMismatch"
+      }
+    },
+    {
+      "id": "verify-kind-roles-allowed",
+      "category": "verify",
+      "description": "kindRoles may set roles for stage, ticket_delta, note, alert, and approval",
+      "fixture": "fixtures/kind-roles-allowed.ndjson",
+      "input": {
+        "expectedId": "bedstone:06ab33946eac08afa4f7b69afd800c0ae2ace1e9ba14802cc53f05f6f632bcf9",
+        "mode": "offline"
+      },
+      "expected": {
+        "ok": true,
+        "bedstoneId": "bedstone:06ab33946eac08afa4f7b69afd800c0ae2ace1e9ba14802cc53f05f6f632bcf9",
+        "artifactCount": 1,
+        "blobCount": 1,
+        "activePolicyDigest": "06ab33946eac08afa4f7b69afd800c0ae2ace1e9ba14802cc53f05f6f632bcf9",
+        "refs": {
+          "main": "06ab33946eac08afa4f7b69afd800c0ae2ace1e9ba14802cc53f05f6f632bcf9"
+        }
+      }
+    },
+    {
+      "id": "neg-verify-kind-roles-inception",
+      "category": "verify",
+      "description": "An inception policy with a kindRoles entry for inception fails closed with InvalidManifest",
+      "fixture": "fixtures/neg-kind-roles-inception.ndjson",
+      "input": {
+        "mode": "offline"
+      },
+      "expected": {
+        "ok": false,
+        "errorCode": "InvalidManifest"
+      }
+    },
+    {
+      "id": "neg-verify-kind-roles-policy",
+      "category": "verify",
+      "description": "An inception policy with a kindRoles entry for policy fails closed with InvalidManifest",
+      "fixture": "fixtures/neg-kind-roles-policy.ndjson",
+      "input": {
+        "mode": "offline"
+      },
+      "expected": {
+        "ok": false,
+        "errorCode": "InvalidManifest"
+      }
+    },
+    {
+      "id": "neg-verify-kind-roles-promote",
+      "category": "verify",
+      "description": "An inception policy with a kindRoles entry for promote fails closed with InvalidManifest",
+      "fixture": "fixtures/neg-kind-roles-promote.ndjson",
+      "input": {
+        "mode": "offline"
+      },
+      "expected": {
+        "ok": false,
+        "errorCode": "InvalidManifest"
+      }
+    },
+    {
+      "id": "neg-verify-kind-roles-commit",
+      "category": "verify",
+      "description": "A policy update with a kindRoles entry for commit fails closed with InvalidManifest, even beside a permitted entry",
+      "fixture": "fixtures/neg-kind-roles-commit.ndjson",
+      "input": {
+        "mode": "offline"
+      },
+      "expected": {
+        "ok": false,
+        "errorCode": "InvalidManifest"
+      }
+    },
+    {
+      "id": "gates-ungated-rejection-approver-only",
+      "category": "gates",
+      "description": "On an ungated ref, a rejection by an approver without a promotion role has no effect: gate readiness",
+      "fixture": "fixtures/ungated-rejection-approver-only.ndjson",
+      "input": {
+        "expectedId": "bedstone:8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+        "mode": "offline",
+        "subject": "49dca15ccd84c243caacfad990ed8ea01a0cd225a422e023fd3d7fcb2a4d3520",
+        "targetRef": "main",
+        "asOfMs": 1798646605000
+      },
+      "expected": {
+        "ok": true,
+        "ready": true,
+        "rejected": false,
+        "missingScopes": [],
+        "gates": [],
+        "ungatedRejectionDigests": []
+      }
+    },
+    {
+      "id": "explain-ungated-rejection-approver-only",
+      "category": "explain",
+      "description": "On an ungated ref, a rejection by an approver without a promotion role has no effect: explain reports ready_to_promote",
+      "fixture": "fixtures/ungated-rejection-approver-only.ndjson",
+      "input": {
+        "expectedId": "bedstone:8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+        "mode": "offline",
+        "subject": "49dca15ccd84c243caacfad990ed8ea01a0cd225a422e023fd3d7fcb2a4d3520",
+        "asOfMs": 1798646605000,
+        "source": "bundle"
+      },
+      "expected": {
+        "ok": true,
+        "explain": {
+          "schemaVersion": 1,
+          "subject": {
+            "kind": "stage",
+            "digest": "49dca15ccd84c243caacfad990ed8ea01a0cd225a422e023fd3d7fcb2a4d3520",
+            "seq": 2,
+            "signedAt": 1798646601000,
+            "targetRef": "main",
+            "stageId": "raise-limit",
+            "authorIds": [
+              "agent"
+            ]
+          },
+          "basis": {
+            "source": "bundle",
+            "evaluation": "open_stage",
+            "asOfMs": 1798646605000,
+            "bedstoneId": "bedstone:8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+            "repositoryVerified": true,
+            "expectedIdMatched": true,
+            "checkpoint": "absent",
+            "freshness": "unknown",
+            "baseCommit": "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+            "headMatchesBase": true,
+            "stagePolicy": "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+            "evaluatedPolicy": "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+            "policySignerIds": [
+              "founder"
+            ],
+            "head": "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53"
+          },
+          "changes": [
+            {
+              "path": "limit.json",
+              "pointer": "/limit",
+              "before": 200,
+              "after": 500,
+              "beforeSha256": "7649cad7124c45928a1d16c40545d1ee00d36eab5b460f1f9b53a8416289b39c",
+              "afterSha256": "511308b730557b6b05f8ac6030f740e8699b38b01698cbd61acb14eb82be1d44"
+            }
+          ],
+          "status": "ready_to_promote",
+          "gates": [],
+          "nextActions": [
+            {
+              "kind": "promote",
+              "stageDigest": "49dca15ccd84c243caacfad990ed8ea01a0cd225a422e023fd3d7fcb2a4d3520"
+            }
+          ],
+          "evidenceGaps": [],
+          "truncated": false,
+          "extensions": {}
+        }
+      }
+    },
+    {
+      "id": "gates-ungated-rejection-scoped",
+      "category": "gates",
+      "description": "On an ungated ref, a promoter's scoped rejection has no effect: gate readiness",
+      "fixture": "fixtures/ungated-rejection-scoped.ndjson",
+      "input": {
+        "expectedId": "bedstone:8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+        "mode": "offline",
+        "subject": "49dca15ccd84c243caacfad990ed8ea01a0cd225a422e023fd3d7fcb2a4d3520",
+        "targetRef": "main",
+        "asOfMs": 1798646605000
+      },
+      "expected": {
+        "ok": true,
+        "ready": true,
+        "rejected": false,
+        "missingScopes": [],
+        "gates": [],
+        "ungatedRejectionDigests": []
+      }
+    },
+    {
+      "id": "explain-ungated-rejection-scoped",
+      "category": "explain",
+      "description": "On an ungated ref, a promoter's scoped rejection has no effect: explain reports ready_to_promote",
+      "fixture": "fixtures/ungated-rejection-scoped.ndjson",
+      "input": {
+        "expectedId": "bedstone:8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+        "mode": "offline",
+        "subject": "49dca15ccd84c243caacfad990ed8ea01a0cd225a422e023fd3d7fcb2a4d3520",
+        "asOfMs": 1798646605000,
+        "source": "bundle"
+      },
+      "expected": {
+        "ok": true,
+        "explain": {
+          "schemaVersion": 1,
+          "subject": {
+            "kind": "stage",
+            "digest": "49dca15ccd84c243caacfad990ed8ea01a0cd225a422e023fd3d7fcb2a4d3520",
+            "seq": 2,
+            "signedAt": 1798646601000,
+            "targetRef": "main",
+            "stageId": "raise-limit",
+            "authorIds": [
+              "agent"
+            ]
+          },
+          "basis": {
+            "source": "bundle",
+            "evaluation": "open_stage",
+            "asOfMs": 1798646605000,
+            "bedstoneId": "bedstone:8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+            "repositoryVerified": true,
+            "expectedIdMatched": true,
+            "checkpoint": "absent",
+            "freshness": "unknown",
+            "baseCommit": "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+            "headMatchesBase": true,
+            "stagePolicy": "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+            "evaluatedPolicy": "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+            "policySignerIds": [
+              "founder"
+            ],
+            "head": "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53"
+          },
+          "changes": [
+            {
+              "path": "limit.json",
+              "pointer": "/limit",
+              "before": 200,
+              "after": 500,
+              "beforeSha256": "7649cad7124c45928a1d16c40545d1ee00d36eab5b460f1f9b53a8416289b39c",
+              "afterSha256": "511308b730557b6b05f8ac6030f740e8699b38b01698cbd61acb14eb82be1d44"
+            }
+          ],
+          "status": "ready_to_promote",
+          "gates": [],
+          "nextActions": [
+            {
+              "kind": "promote",
+              "stageDigest": "49dca15ccd84c243caacfad990ed8ea01a0cd225a422e023fd3d7fcb2a4d3520"
+            }
+          ],
+          "evidenceGaps": [],
+          "truncated": false,
+          "extensions": {}
+        }
+      }
+    },
+    {
+      "id": "gates-ungated-rejection-backdated",
+      "category": "gates",
+      "description": "On an ungated ref, a promoter's unscoped rejection counts even when its signed_at is before the stage's: gate readiness",
+      "fixture": "fixtures/ungated-rejection-backdated.ndjson",
+      "input": {
+        "expectedId": "bedstone:8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+        "mode": "offline",
+        "subject": "49dca15ccd84c243caacfad990ed8ea01a0cd225a422e023fd3d7fcb2a4d3520",
+        "targetRef": "main",
+        "asOfMs": 1798646605000
+      },
+      "expected": {
+        "ok": true,
+        "ready": false,
+        "rejected": true,
+        "missingScopes": [],
+        "gates": [],
+        "ungatedRejectionDigests": [
+          "6cfd2f9f1ccbe25f1044c71103c89cdd79b4dff90996f09a62e30c357361734a"
+        ]
+      }
+    },
+    {
+      "id": "explain-ungated-rejection-backdated",
+      "category": "explain",
+      "description": "On an ungated ref, a promoter's unscoped rejection counts even when its signed_at is before the stage's: explain reports rejected",
+      "fixture": "fixtures/ungated-rejection-backdated.ndjson",
+      "input": {
+        "expectedId": "bedstone:8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+        "mode": "offline",
+        "subject": "49dca15ccd84c243caacfad990ed8ea01a0cd225a422e023fd3d7fcb2a4d3520",
+        "asOfMs": 1798646605000,
+        "source": "bundle"
+      },
+      "expected": {
+        "ok": true,
+        "explain": {
+          "schemaVersion": 1,
+          "subject": {
+            "kind": "stage",
+            "digest": "49dca15ccd84c243caacfad990ed8ea01a0cd225a422e023fd3d7fcb2a4d3520",
+            "seq": 2,
+            "signedAt": 1798646601000,
+            "targetRef": "main",
+            "stageId": "raise-limit",
+            "authorIds": [
+              "agent"
+            ]
+          },
+          "basis": {
+            "source": "bundle",
+            "evaluation": "open_stage",
+            "asOfMs": 1798646605000,
+            "bedstoneId": "bedstone:8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+            "repositoryVerified": true,
+            "expectedIdMatched": true,
+            "checkpoint": "absent",
+            "freshness": "unknown",
+            "baseCommit": "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+            "headMatchesBase": true,
+            "stagePolicy": "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+            "evaluatedPolicy": "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+            "policySignerIds": [
+              "founder"
+            ],
+            "head": "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53"
+          },
+          "changes": [
+            {
+              "path": "limit.json",
+              "pointer": "/limit",
+              "before": 200,
+              "after": 500,
+              "beforeSha256": "7649cad7124c45928a1d16c40545d1ee00d36eab5b460f1f9b53a8416289b39c",
+              "afterSha256": "511308b730557b6b05f8ac6030f740e8699b38b01698cbd61acb14eb82be1d44"
+            }
+          ],
+          "status": "rejected",
+          "gates": [],
+          "nextActions": [],
+          "evidenceGaps": [],
+          "truncated": false,
+          "extensions": {}
+        }
+      }
+    },
+    {
+      "id": "gates-ungated-rejection-reapproved",
+      "category": "gates",
+      "description": "On an ungated ref, a later unscoped approval by the same promoter clears their rejection: gate readiness",
+      "fixture": "fixtures/ungated-rejection-reapproved.ndjson",
+      "input": {
+        "expectedId": "bedstone:8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+        "mode": "offline",
+        "subject": "49dca15ccd84c243caacfad990ed8ea01a0cd225a422e023fd3d7fcb2a4d3520",
+        "targetRef": "main",
+        "asOfMs": 1798646605000
+      },
+      "expected": {
+        "ok": true,
+        "ready": true,
+        "rejected": false,
+        "missingScopes": [],
+        "gates": [],
+        "ungatedRejectionDigests": []
+      }
+    },
+    {
+      "id": "explain-ungated-rejection-reapproved",
+      "category": "explain",
+      "description": "On an ungated ref, a later unscoped approval by the same promoter clears their rejection: explain reports ready_to_promote",
+      "fixture": "fixtures/ungated-rejection-reapproved.ndjson",
+      "input": {
+        "expectedId": "bedstone:8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+        "mode": "offline",
+        "subject": "49dca15ccd84c243caacfad990ed8ea01a0cd225a422e023fd3d7fcb2a4d3520",
+        "asOfMs": 1798646605000,
+        "source": "bundle"
+      },
+      "expected": {
+        "ok": true,
+        "explain": {
+          "schemaVersion": 1,
+          "subject": {
+            "kind": "stage",
+            "digest": "49dca15ccd84c243caacfad990ed8ea01a0cd225a422e023fd3d7fcb2a4d3520",
+            "seq": 2,
+            "signedAt": 1798646601000,
+            "targetRef": "main",
+            "stageId": "raise-limit",
+            "authorIds": [
+              "agent"
+            ]
+          },
+          "basis": {
+            "source": "bundle",
+            "evaluation": "open_stage",
+            "asOfMs": 1798646605000,
+            "bedstoneId": "bedstone:8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+            "repositoryVerified": true,
+            "expectedIdMatched": true,
+            "checkpoint": "absent",
+            "freshness": "unknown",
+            "baseCommit": "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+            "headMatchesBase": true,
+            "stagePolicy": "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+            "evaluatedPolicy": "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+            "policySignerIds": [
+              "founder"
+            ],
+            "head": "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53"
+          },
+          "changes": [
+            {
+              "path": "limit.json",
+              "pointer": "/limit",
+              "before": 200,
+              "after": 500,
+              "beforeSha256": "7649cad7124c45928a1d16c40545d1ee00d36eab5b460f1f9b53a8416289b39c",
+              "afterSha256": "511308b730557b6b05f8ac6030f740e8699b38b01698cbd61acb14eb82be1d44"
+            }
+          ],
+          "status": "ready_to_promote",
+          "gates": [],
+          "nextActions": [
+            {
+              "kind": "promote",
+              "stageDigest": "49dca15ccd84c243caacfad990ed8ea01a0cd225a422e023fd3d7fcb2a4d3520"
+            }
+          ],
+          "evidenceGaps": [],
+          "truncated": false,
+          "extensions": {}
+        }
+      }
+    },
+    {
+      "id": "gates-ungated-rejection-new-ref",
+      "category": "gates",
+      "description": "A promoter's unscoped rejection applies to a stage whose target ref does not exist yet: gate readiness",
+      "fixture": "fixtures/ungated-rejection-new-ref.ndjson",
+      "input": {
+        "expectedId": "bedstone:8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+        "mode": "offline",
+        "subject": "54ed7d91c8c4a2ef5bbd83e625102aaa6aff3e9641ec78c4a38610bdcff6760b",
+        "targetRef": "release",
+        "asOfMs": 1798646605000
+      },
+      "expected": {
+        "ok": true,
+        "ready": false,
+        "rejected": true,
+        "missingScopes": [],
+        "gates": [],
+        "ungatedRejectionDigests": [
+          "9ab14176b5601ecd2464b7b3600b0152bb7f75bf9fac56ba94436c76c27dfb07"
+        ]
+      }
+    },
+    {
+      "id": "explain-ungated-rejection-new-ref",
+      "category": "explain",
+      "description": "A promoter's unscoped rejection applies to a stage whose target ref does not exist yet: explain reports rejected",
+      "fixture": "fixtures/ungated-rejection-new-ref.ndjson",
+      "input": {
+        "expectedId": "bedstone:8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+        "mode": "offline",
+        "subject": "54ed7d91c8c4a2ef5bbd83e625102aaa6aff3e9641ec78c4a38610bdcff6760b",
+        "asOfMs": 1798646605000,
+        "source": "bundle"
+      },
+      "expected": {
+        "ok": true,
+        "explain": {
+          "schemaVersion": 1,
+          "subject": {
+            "kind": "stage",
+            "digest": "54ed7d91c8c4a2ef5bbd83e625102aaa6aff3e9641ec78c4a38610bdcff6760b",
+            "seq": 2,
+            "signedAt": 1798646601000,
+            "targetRef": "release",
+            "stageId": "raise-limit",
+            "authorIds": [
+              "agent"
+            ]
+          },
+          "basis": {
+            "source": "bundle",
+            "evaluation": "open_stage",
+            "asOfMs": 1798646605000,
+            "bedstoneId": "bedstone:8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+            "repositoryVerified": true,
+            "expectedIdMatched": true,
+            "checkpoint": "absent",
+            "freshness": "unknown",
+            "baseCommit": "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+            "headMatchesBase": false,
+            "stagePolicy": "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+            "evaluatedPolicy": "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+            "policySignerIds": [
+              "founder"
+            ]
+          },
+          "changes": [
+            {
+              "path": "limit.json",
+              "pointer": "/limit",
+              "before": 200,
+              "after": 500,
+              "beforeSha256": "7649cad7124c45928a1d16c40545d1ee00d36eab5b460f1f9b53a8416289b39c",
+              "afterSha256": "511308b730557b6b05f8ac6030f740e8699b38b01698cbd61acb14eb82be1d44"
+            }
+          ],
+          "status": "rejected",
+          "gates": [],
+          "nextActions": [],
+          "evidenceGaps": [],
+          "truncated": false,
+          "extensions": {}
+        }
+      }
+    },
+    {
+      "id": "verify-promote-ignored-rejections",
+      "category": "verify",
+      "description": "Approver-only and scoped rejections do not block promotion onto an ungated ref",
+      "fixture": "fixtures/promote-ignored-rejections.ndjson",
+      "input": {
+        "expectedId": "bedstone:8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+        "mode": "offline"
+      },
+      "expected": {
+        "ok": true,
+        "bedstoneId": "bedstone:8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+        "artifactCount": 5,
+        "blobCount": 2,
+        "activePolicyDigest": "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+        "refs": {
+          "main": "5145a50b9a6216b7f113e055184e73387cf710ac302e41a0dd7b4da9f3186c95"
+        }
+      }
+    },
+    {
+      "id": "neg-verify-promote-rejected-stage",
+      "category": "verify",
+      "description": "Promoting an ungated stage over an active rejection fails closed with QuorumNotMet",
+      "fixture": "fixtures/neg-promote-rejected-stage.ndjson",
+      "input": {
+        "mode": "offline"
+      },
+      "expected": {
+        "ok": false,
+        "errorCode": "QuorumNotMet",
+        "stageDigest": "49dca15ccd84c243caacfad990ed8ea01a0cd225a422e023fd3d7fcb2a4d3520",
+        "evaluatedPolicy": "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+        "unmetGates": [],
+        "nextActions": []
+      }
+    },
+    {
+      "id": "promote-error-ungated-rejection",
+      "category": "promote_error",
+      "description": "Promotion over an active ungated rejection fails with QuorumNotMet, no unmet gates, and no next actions",
+      "fixture": "fixtures/ungated-rejection-backdated.ndjson",
+      "input": {
+        "expectedId": "bedstone:8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+        "mode": "offline",
+        "asOfMs": 1798646603000,
+        "candidateArtifact": {
+          "format": 1,
+          "bedstone_id": "bedstone:8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+          "policy_ref": "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+          "kind": "promote",
+          "ref": "main",
+          "parents": [
+            "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53"
+          ],
+          "signed_at": 1798646603000,
+          "stage_digest": "49dca15ccd84c243caacfad990ed8ea01a0cd225a422e023fd3d7fcb2a4d3520",
+          "tree_digest": "a506bb9d4f10a93896cfa4c4e36ba8c4a1a17c0e8c9e0db12a2f6a9074fc4711",
+          "signatures": [
+            {
+              "algorithm": "ed25519",
+              "signer_id": "founder",
+              "signature": "vmTiKvsdCdVZ-W-_AoZTfU9LLwzlA3agR7Wm97GlcjCHUCvQ5raK_rKmFTIiuuzzywJkkOtrRKD6Ew3p7kJBBQ"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "ok": false,
+        "errorCode": "QuorumNotMet",
+        "stageDigest": "49dca15ccd84c243caacfad990ed8ea01a0cd225a422e023fd3d7fcb2a4d3520",
+        "evaluatedPolicy": "8db9999d7ea02d8e1b0ed86a1bfac0e41323e5f25709861abc0e85e328a97a53",
+        "unmetGates": [],
+        "nextActions": []
       }
     }
   ]

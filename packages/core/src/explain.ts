@@ -15,7 +15,7 @@ import type {
   VerifiedDelegationAttribution,
   VerifiedRepoState,
 } from "./types.js";
-import { evaluateStageGatesDetailed } from "./verifier.js";
+import { evaluateStageGatesDetailed, isStageExpiredAt } from "./verifier.js";
 
 export const EXPLAIN_SCHEMA_VERSION = 1 as const;
 export const DEFAULT_EXPLAIN_MAX_CHANGES = 256 as const;
@@ -1325,9 +1325,7 @@ export async function explainArtifact(
       );
       if (!changesRes.ok) return changesRes;
 
-      const isExpired =
-        stageProj.ttlMs !== undefined &&
-        stageProj.signedAt + stageProj.ttlMs <= asOfMs;
+      const isExpired = isStageExpiredAt(stageProj, asOfMs);
 
       let status: ExplainStatus;
       let nextActions: ExplainNextAction[];

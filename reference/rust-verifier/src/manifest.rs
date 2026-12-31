@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 
 use crate::error::{Code, Error, Result, ensure, err};
 use crate::keys::{PublicKey, decode_b64u};
+use crate::state::approval_roles;
 
 pub const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 const MAX_TTL_MS: u64 = 31_536_000_000;
@@ -298,8 +299,8 @@ pub struct Gate {
     pub require_webauthn: bool,
     #[serde(default)]
     pub device_bound_only: bool,
-    #[serde(default)]
-    pub distinct_from_author: bool,
+    /// Defaults to the promotion quorum's setting.
+    pub distinct_from_author: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -322,6 +323,9 @@ pub struct Signer {
     #[serde(rename = "approvalScopes")]
     pub approval_scopes: Option<Vec<String>>,
 }
+
+/// Kinds whose signer roles `kindRoles` may set. Every other kind has its own policy fields.
+const KIND_ROLES_KINDS: [&str; 5] = ["stage", "ticket_delta", "note", "alert", "approval"];
 
 /// Roles that may satisfy a gate that names none.
 pub fn default_gate_roles() -> [String; 2] {
@@ -959,7 +963,11 @@ impl Policy {
                 "invalid pathRules role",
             )?;
         }
-        for roles in self.kind_roles.iter().flat_map(BTreeMap::values) {
+        for (kind, roles) in self.kind_roles.iter().flatten() {
+            check(
+                KIND_ROLES_KINDS.contains(&kind.as_str()),
+                format!("kindRoles cannot set roles for {kind:?}"),
+            )?;
             check(
                 !roles.is_empty() && roles.iter().all(|r| is_role(r)),
                 "invalid kindRoles role",
@@ -1020,7 +1028,10 @@ impl Policy {
         for (i, gate) in self.approval_gates.iter().enumerate() {
             let overlaps = |other: &Gate| match (&gate.refs, &other.refs) {
                 (Some(a), Some(b)) => a.iter().any(|r| b.contains(r)),
-                _ => true,
+                (Some(refs), None) | (None, Some(refs)) => {
+                    refs.iter().any(|r| self.is_protected(r))
+                }
+                (None, None) => true,
             };
             check(
                 !self.approval_gates[..i]
@@ -1033,6 +1044,7 @@ impl Policy {
             let eligible = self.signers.values().filter(|s| {
                 active(s)
                     && s.has_role(roles)
+                    && s.has_role(&approval_roles(self))
                     && s.may_approve(&gate.scope)
                     && (!self.gate_requires_webauthn(gate) || s.algorithm == "webauthn-es256")
             });

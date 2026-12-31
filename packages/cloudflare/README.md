@@ -20,6 +20,8 @@ pnpm add @bedstone/cloudflare @bedstone/core
   - Partial-hydration HTTP endpoints with `ETag` / `304 Not Modified`: `GET /refs`, `GET /files`, `GET /files/:path`, `GET /history`, `GET /diff`, `GET /search`, `GET /stages/:digest/gates`, `GET /checkpoint`, `GET /bundle`, authenticated `GET /resources` / `GET /health`, and separately authorized `GET /telemetry/proposal-activity` (`DELETE /telemetry/proposal-activity`).
   - `verifyAndRebuild()` verifies the authoritative artifact log and blobs via `@bedstone/core`, reports projection divergence, and atomically rebuilds all derived tables and FTS5 (using O(1) `search_fts_keys` rowid cleanup).
   - Alarm-driven, indexed O(1) `stages(status, protected_count, expires_at)` and `SQLITE_FULL`-safe `gcStages()` removes only unpromoted `stage` artifacts that are expired, rejected, superseded, or have no TTL and a revoked author (freeing heavy rows before recording replay-blocking tombstones), unreferenced blobs, and expired delivered outbox rows while preserving promoted stages permanently.
+  - Stage expiry in GC is `min(signed_at, ingested_at) + ttl_ms`, which stops an author from extending a stage's life with a future `signed_at`. The portable rule that verification and `explain` use is `signed_at + ttl_ms`. The host can therefore collect a future-dated stage before `explain` reports it as `expired`.
+  - Whether a stage is rejected comes from the same `@bedstone/core` evaluator that promotion, `GET /stages/:digest/gates`, and `explain` use.
   - Configurable host resource management & admission control (`BedstoneResourceLimits`, 4-band hysteresis storage protection with `recoveryReserveBytes`, per-repo/signer/issuer rate & open-stage fairness quotas, streaming ingress body bounds, R2 upload/orphan budgets, outbox retention bounds, and optional Worker `BEDSTONE_RATE_LIMITER`) returning typed `PayloadTooLarge` (413), `RateLimited` (429), and `CapacityExceeded` (507, or 408 for a stalled request body and 503 for an R2 outage) errors strictly distinct from protocol verification failures.
   - Bounded, separately authorized observer telemetry (`GET /telemetry/proposal-activity`, `getProposalActivity()`, `purgeTelemetry()`, and optional deduplicated `onTelemetryThreshold` hook): expiring time buckets (`telemetryWindowSeconds`, `maxTelemetryWindows`), capped per-window cardinality setting `partial: true`, grouping by `(targetRef, baseCommit, policyDigest, treeDigest)`, strict separation of `preAuthRefusals` from verified activity, and zero sensitive content—strictly outside signed history, bundles, checkpoints, projections, and portable `explain`.
   - `exportBundle()` produces a deterministic NDJSON bundle verifiable completely offline.
@@ -143,7 +145,7 @@ const bearerToken = tokenRes.value;
 
 ## Independent Verification
 
-Exported bundles do not depend on this package or on TypeScript. [`reference/rust-verifier/`](https://github.com/IntentionalitySoftware/bedstone/tree/main/reference/rust-verifier) is a separate Rust implementation that shares no code with `@bedstone/core` and passes all 60 `conformance/v0.2/` vectors in CI.
+Exported bundles do not depend on this package or on TypeScript. [`reference/rust-verifier/`](https://github.com/IntentionalitySoftware/bedstone/tree/main/reference/rust-verifier) is a separate Rust implementation that shares no code with `@bedstone/core` and passes all 83 `conformance/v0.2/` vectors in CI.
 
 ## Links
 

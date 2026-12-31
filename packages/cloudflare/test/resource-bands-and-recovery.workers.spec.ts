@@ -21,6 +21,9 @@ import {
   mustSignEd25519,
 } from "./helpers.js";
 
+/** Ahead of the real clock, so expiry alarms, which run on real time, never fire mid-test. */
+const FUTURE_T0 = Date.now() + 86_400_000;
+
 const RP_ID = "bedstone.dev";
 const ORIGIN = "https://bedstone.dev";
 
@@ -630,7 +633,7 @@ describe("Wave 3 (@bedstone/cloudflare workerd): 4-Band Hysteresis, DO Restarts,
   });
 
   it("SQLITE_FULL-safe gcStages: frees heavy rows BEFORE tombstone insert, recovers via pure-delete + reverse-topological micro-batches, and fails closed without partial state on persistent SQLITE_FULL", async () => {
-    const t0 = 1_798_650_000_000;
+    const t0 = FUTURE_T0;
     const repo = await setupGovernanceRepo(
       `w3-sqlite-full-${crypto.randomUUID()}`,
       t0,
@@ -935,7 +938,7 @@ describe("Wave 3 (@bedstone/cloudflare workerd): 4-Band Hysteresis, DO Restarts,
   });
 
   it("enforces outbox retention bounds (maxPendingOutboxEvents backpressure + deliveredOutboxRetentionMs pruning without ever discarding pending retries)", async () => {
-    const t0 = 1_798_660_000_000;
+    const t0 = FUTURE_T0;
     const repo = await setupGovernanceRepo(
       `w3-outbox-bounds-${crypto.randomUUID()}`,
       t0,

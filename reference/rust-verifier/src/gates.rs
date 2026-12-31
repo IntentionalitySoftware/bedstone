@@ -1,10 +1,12 @@
 //! Scoped approval gates under log-order, latest-decision-wins semantics.
 
+use std::collections::BTreeSet;
+
 use serde_json::{Value, json};
 
 use crate::error::{Code, Result, ensure, err};
-use crate::manifest::{Gate, Kind, Policy, default_gate_roles, is_ref_name};
-use crate::state::{Entry, State, VerifiedSignature};
+use crate::manifest::{Gate, Kind, Policy, Signer, default_gate_roles, is_ref_name};
+use crate::state::{Entry, State, VerifiedSignature, approval_roles, promoter_roles};
 
 /// One signer's approval counted toward a gate.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,11 +92,43 @@ impl GateStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GateEvaluation {
     pub gates: Vec<GateStatus>,
+    /// Set only when no gate applies.
+    pub ungated: Option<UngatedStatus>,
+}
+
+/// Decisions on a stage that no gate applies to, judged as one implicit unscoped gate.
+///
+/// Unlike a real gate it needs no approvals. It only blocks promotion while a rejection is active.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UngatedStatus {
+    pub required: u64,
+    pub achieved: u64,
+    pub rejections: Vec<Rejection>,
+}
+
+impl UngatedStatus {
+    pub fn rejected(&self) -> bool {
+        self.achieved < self.required && !self.rejections.is_empty()
+    }
 }
 
 impl GateEvaluation {
+    /// Whether every gate is satisfied and the stage is not rejected.
     pub fn ready(&self) -> bool {
-        self.gates.iter().all(GateStatus::satisfied)
+        self.gates.iter().all(GateStatus::satisfied) && !self.rejected()
+    }
+
+    /// Whether an unsatisfied gate, or a stage no gate applies to, has an active rejection.
+    pub fn rejected(&self) -> bool {
+        self.gates
+            .iter()
+            .any(|gate| !gate.satisfied() && !gate.rejections.is_empty())
+            || self.ungated.as_ref().is_some_and(UngatedStatus::rejected)
+    }
+
+    pub fn ungated_rejection_digests(&self) -> Vec<&str> {
+        let rejections = self.ungated.iter().flat_map(|status| &status.rejections);
+        unique(rejections.map(|r| &r.digest))
     }
 
     /// Unsatisfied scopes in policy gate order.
@@ -109,9 +143,11 @@ impl GateEvaluation {
 
 /// The eligibility rules a decision must meet to count.
 pub(crate) struct DecisionRule<'a> {
-    /// `None` counts unscoped approvals, and rejections of any scope.
+    /// `None` counts unscoped decisions only. An unscoped rejection counts under every rule.
     pub scope: Option<&'a str>,
     pub roles: &'a [String],
+    /// When set, a signer also needs one of these roles.
+    pub approval_roles: Option<&'a [String]>,
     pub require_webauthn: bool,
     pub device_bound_only: bool,
     pub distinct_from_author: bool,
@@ -123,6 +159,8 @@ pub(crate) struct Evidence<'a> {
     pub stage: &'a Entry,
     /// Signers must be active at every one of these times.
     pub times: &'a [u64],
+    /// When the evaluated policy was signed.
+    pub policy_signed_at: u64,
     /// Decisions at or after this log position are ignored.
     pub before_seq: u64,
     /// When set, only these approvals count. Rejections always count.
@@ -130,17 +168,21 @@ pub(crate) struct Evidence<'a> {
 }
 
 impl<'a> Evidence<'a> {
-    /// Everything logged so far about an open stage.
-    pub fn open(stage: &'a Entry, times: &'a [u64]) -> Self {
+    /// Everything logged so far about a stage, under the active policy.
+    pub fn open(state: &State, stage: &'a Entry, times: &'a [u64]) -> Self {
+        let policy = state
+            .get(&state.active_policy_digest)
+            .expect("the active policy is logged");
         Self {
             stage,
             times,
+            policy_signed_at: policy.manifest.signed_at,
             before_seq: u64::MAX,
             cited: None,
         }
     }
 
-    /// What a promotion of `stage` may rely on.
+    /// What the promotion at `before_seq` relied on. Its policy was signed no later than it was.
     pub fn promotion(
         stage: &'a Entry,
         times: &'a [u64],
@@ -150,6 +192,7 @@ impl<'a> Evidence<'a> {
         Self {
             stage,
             times,
+            policy_signed_at: 0,
             before_seq,
             cited: Some(cited.map_or(&[], Vec::as_slice)),
         }
@@ -203,7 +246,7 @@ pub fn evaluate_stage_gates(
         state,
         state.active_policy(),
         reference,
-        &Evidence::open(stage, &[as_of_ms]),
+        &Evidence::open(state, stage, &[as_of_ms]),
     ))
 }
 
@@ -214,11 +257,41 @@ pub(crate) fn evaluate(
     reference: &str,
     evidence: &Evidence<'_>,
 ) -> GateEvaluation {
-    let gates = policy.gates_on(reference);
-    GateEvaluation {
-        gates: gates
-            .map(|gate| evaluate_gate(state, policy, gate, evidence))
-            .collect(),
+    let gates: Vec<_> = policy
+        .gates_on(reference)
+        .map(|gate| evaluate_gate(state, policy, gate, evidence))
+        .collect();
+    let ungated = gates
+        .is_empty()
+        .then(|| evaluate_ungated(state, policy, evidence));
+    GateEvaluation { gates, ungated }
+}
+
+/// Judges a stage that no gate applies to by `promotionQuorum`'s `k`, `roles`, and
+/// `distinctFromAuthor`, and by every logged decision, cited or not.
+pub(crate) fn evaluate_ungated(
+    state: &State,
+    policy: &Policy,
+    evidence: &Evidence<'_>,
+) -> UngatedStatus {
+    let quorum = &policy.promotion_quorum;
+    let rule = DecisionRule {
+        scope: None,
+        roles: &promoter_roles(policy),
+        approval_roles: Some(&approval_roles(policy)),
+        require_webauthn: policy.device_bound_only,
+        device_bound_only: policy.device_bound_only,
+        distinct_from_author: quorum.distinct_from_author,
+    };
+    let evidence = Evidence {
+        cited: None,
+        ..*evidence
+    };
+    let decisions = effective_decisions(state, policy, &rule, &evidence);
+    UngatedStatus {
+        required: quorum.k,
+        achieved: decisions.approvals.len() as u64,
+        rejections: decisions.rejections,
     }
 }
 
@@ -232,10 +305,12 @@ fn evaluate_gate(
     let rule = DecisionRule {
         scope: Some(&gate.scope),
         roles: gate.roles.as_deref().unwrap_or(&default_roles),
+        approval_roles: Some(&approval_roles(policy)),
         require_webauthn: policy.gate_requires_webauthn(gate),
         device_bound_only: policy.gate_requires_device_bound(gate),
-        distinct_from_author: gate.distinct_from_author
-            || policy.promotion_quorum.distinct_from_author,
+        distinct_from_author: gate
+            .distinct_from_author
+            .unwrap_or(policy.promotion_quorum.distinct_from_author),
     };
     let decisions = effective_decisions(state, policy, &rule, evidence);
     GateStatus {
@@ -250,16 +325,37 @@ fn evaluate_gate(
     }
 }
 
-/// Whether `signature` is by an author of `stage` or by the issuer that delegated one.
-pub(crate) fn is_author(stage: &Entry, signature: &VerifiedSignature) -> bool {
-    stage.signatures.iter().any(|author| {
-        author.fingerprint == signature.fingerprint
-            || author.signer_id == signature.signer_id
-            || author
-                .delegation
-                .as_ref()
-                .is_some_and(|d| d.issuer_id == signature.signer_id)
-    })
+/// Everyone who counts as an author of a stage: its signers, the issuers that delegated them, and
+/// every key registered to one of those ids in the stage's policy or the evaluated one.
+pub(crate) struct Authors<'a> {
+    ids: BTreeSet<&'a str>,
+    keys: BTreeSet<Vec<u8>>,
+}
+
+impl<'a> Authors<'a> {
+    pub fn of(state: &State, policy: &Policy, stage: &'a Entry) -> Self {
+        let mut ids = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+        for author in &stage.signatures {
+            ids.insert(author.signer_id.as_str());
+            ids.extend(author.delegation.as_ref().map(|d| d.issuer_id.as_str()));
+            keys.insert(author.fingerprint.clone());
+        }
+        for policy in state
+            .policy(&stage.governing_policy)
+            .into_iter()
+            .chain([policy])
+        {
+            let registered = ids.iter().filter_map(|id| policy.signers.get(*id));
+            keys.extend(registered.filter_map(|s| s.key().ok().map(|key| key.fingerprint())));
+        }
+        Self { ids, keys }
+    }
+
+    pub fn include(&self, signature: &VerifiedSignature) -> bool {
+        self.ids.contains(signature.signer_id.as_str())
+            || self.keys.contains(&signature.fingerprint)
+    }
 }
 
 /// Replays decisions in log order. A key's later decision supersedes its earlier ones.
@@ -272,10 +368,28 @@ pub(crate) fn effective_decisions(
     let Evidence {
         stage,
         times,
+        policy_signed_at,
         before_seq,
         cited,
     } = *evidence;
-    let mut decisions = Decisions::default();
+    let authors = Authors::of(state, policy, stage);
+    let excluded = |signature| rule.distinct_from_author && authors.include(signature);
+    let permitted = |signer: &Signer| {
+        signer.has_role(rule.roles)
+            && rule
+                .approval_roles
+                .is_none_or(|roles| signer.has_role(roles))
+            && rule.scope.is_none_or(|scope| signer.may_approve(scope))
+            && signer.active_at(times)
+            && (!rule.require_webauthn || signer.algorithm == "webauthn-es256")
+    };
+    let holds = |signer: &Signer, signature: &VerifiedSignature| {
+        signer
+            .key()
+            .is_ok_and(|key| key.fingerprint() == signature.fingerprint)
+    };
+
+    let mut synced_key = false;
     let mut approvals: Vec<(&[u8], Approval)> = Vec::new();
     let mut rejections: Vec<(&[u8], Rejection)> = Vec::new();
     for entry in state.entries().iter().filter(|e| e.seq < before_seq) {
@@ -285,54 +399,60 @@ pub(crate) fn effective_decisions(
         {
             continue;
         }
-        let approved = decision.decision.as_deref() == Some("approved");
         let scope = decision.scope.as_deref();
-        // An unscoped rejection vetoes every scope, but an unscoped approval satisfies none.
-        let in_scope =
-            scope == rule.scope || (!approved && (scope.is_none() || rule.scope.is_none()));
-        if !in_scope {
+        if decision.decision.as_deref() != Some("approved") {
+            // An unscoped rejection vetoes every scope.
+            if scope.is_some() && scope != rule.scope {
+                continue;
+            }
+            for signature in &entry.signatures {
+                let key = signature.fingerprint.as_slice();
+                approvals.retain(|(other, _)| *other != key);
+                let counts = policy
+                    .signers
+                    .values()
+                    .any(|signer| permitted(signer) && holds(signer, signature));
+                if counts && !excluded(signature) {
+                    let (digest, signer_id) = (entry.digest.clone(), signature.signer_id.clone());
+                    rejections.push((key, Rejection { digest, signer_id }));
+                }
+            }
             continue;
         }
+        // An unscoped approval satisfies no scope, and no approval predates the stage it reviews.
+        if scope != rule.scope
+            || decision.signed_at < stage.manifest.signed_at
+            || cited.is_some_and(|cited| !cited.contains(&entry.digest))
+        {
+            continue;
+        }
+        let revoked_by_policy = |signer: &Signer| {
+            policy_signed_at >= decision.signed_at && signer.revoked_as_of(policy_signed_at)
+        };
         for signature in &entry.signatures {
-            let Some(signer) = policy.signers.get(&signature.signer_id) else {
+            let counts = policy.signers.get(&signature.signer_id).is_some_and(|s| {
+                permitted(s)
+                    && holds(s, signature)
+                    && s.active_at(&[decision.signed_at])
+                    && !revoked_by_policy(s)
+            });
+            if !counts || excluded(signature) {
                 continue;
-            };
-            let eligible = signer
-                .key()
-                .is_ok_and(|key| key.fingerprint() == signature.fingerprint)
-                && signer.has_role(rule.roles)
-                && rule.scope.is_none_or(|scope| signer.may_approve(scope))
-                && signer.active_at(times)
-                && (!rule.require_webauthn || signature.algorithm == "webauthn-es256")
-                && !(rule.distinct_from_author && is_author(stage, signature));
-            if !eligible {
+            }
+            if rule.device_bound_only && !signature.device_bound {
+                synced_key = true;
                 continue;
             }
             let key = signature.fingerprint.as_slice();
             let (digest, signer_id) = (entry.digest.clone(), signature.signer_id.clone());
-            if !approved {
-                approvals.retain(|(other, _)| *other != key);
-                rejections.push((key, Rejection { digest, signer_id }));
-                continue;
-            }
-            if rule.device_bound_only && !signature.device_bound {
-                decisions.synced_key |= cited.is_none_or(|cited| cited.contains(&digest));
-                continue;
-            }
             rejections.retain(|(other, _)| *other != key);
-            if cited.is_none_or(|cited| cited.contains(&digest)) {
-                approvals.retain(|(other, _)| *other != key);
-                approvals.push((key, Approval { digest, signer_id }));
-            }
+            approvals.retain(|(other, _)| *other != key);
+            approvals.push((key, Approval { digest, signer_id }));
         }
     }
-    decisions.approvals = approvals
-        .into_iter()
-        .map(|(_, approval)| approval)
-        .collect();
-    decisions.rejections = rejections
-        .into_iter()
-        .map(|(_, rejection)| rejection)
-        .collect();
-    decisions
+    Decisions {
+        approvals: approvals.into_iter().map(|(_, a)| a).collect(),
+        rejections: rejections.into_iter().map(|(_, r)| r).collect(),
+        synced_key,
+    }
 }

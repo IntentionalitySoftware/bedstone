@@ -14,8 +14,8 @@ Two independent implementations (TypeScript, Rust, Go, etc.) given identical rep
 
 ## Directory Layout
 
-- `vectors.json` — Machine-readable manifest (`schemaVersion: 1`, `protocolVersion: "0.2"`) listing all 60 conformance vectors with fixed inputs and exact expected JSON conclusions.
-- `fixtures/*.ndjson` — 36 static, self-contained canonical NDJSON bundles, including all 11 official refund & checkpoint fixtures (`base`, `staged`, `gated`, `blocked`, `blocked-gc`, `approved`, `promoted`, `promoted-gc`, `rejected`, `rejected-gc`, `checkpointed`) plus fixed positive and negative security/lifecycle fixtures.
+- `vectors.json` — Machine-readable manifest (`schemaVersion: 1`, `protocolVersion: "0.2"`) listing all 83 conformance vectors with fixed inputs and exact expected JSON conclusions.
+- `fixtures/*.ndjson` — 53 static, self-contained canonical NDJSON bundles, including all 11 official refund & checkpoint fixtures (`base`, `staged`, `gated`, `blocked`, `blocked-gc`, `approved`, `promoted`, `promoted-gc`, `rejected`, `rejected-gc`, `checkpointed`) plus fixed positive and negative security/lifecycle fixtures.
 
 ## Vector Evaluation Specification
 
@@ -42,6 +42,7 @@ Each entry in `vectors.json` has:
 
 2. **Gate Evaluation (`category: "gates"`):**
    - After verifying the bundle, evaluate all applicable `ApprovalGate` rules from the repository's `activePolicy` for `input.subject` (stage digest) targeting `input.targetRef` at explicit `input.asOfMs`.
+   - When no gate applies, `gates` is empty and the ungated rejection rule under "Approvals and promotions" decides `rejected` and `ungatedRejectionDigests`. `ready` is `true` only when every applicable gate is satisfied and the stage is not rejected. It does not consider expiry or the ref head.
    - Preserve policy gate order. Count at most one effective approval per distinct canonical public key fingerprint; invalidate any approval followed in log order (`seq`) by a matching-scope or unscoped rejection from the same key; a later approval (`seq > rej.seq`) supersedes an earlier rejection.
 
 3. **Checkpoint Verification (`category: "checkpoint"`):**
@@ -56,7 +57,7 @@ Each entry in `vectors.json` has:
      2. `superseded` -> `nextActions: [{ kind: "restage", ref, head }]`
      3. `expired` (`stage.ttlMs !== undefined && stage.signedAt + stage.ttlMs <= asOfMs`) -> `nextActions: [{ kind: "restage", ref, head }]`
      4. `head_advanced` (the target ref exists and `head !== stage.baseCommit`) -> `nextActions: [{ kind: "restage", ref, head }]`
-     5. `rejected` (unsatisfied gate with active rejection, or ungated stage with active rejection and insufficient approvals) -> `nextActions: []`
+     5. `rejected` (unsatisfied gate with active rejection, or ungated stage that the ungated rejection rule below rejects) -> `nextActions: []`
      6. `awaiting_approval` (one or more unsatisfied applicable gates) -> `nextActions: missingScopes.map(scope => ({ kind: "request_approval", scope }))`
      7. `ready_to_promote` -> `nextActions: [{ kind: "promote", stageDigest }]`
    - **Historical promotion & commit immutability:** Always evaluate against `policyAtArtifact[digest]` and `maxSeq = entry.seq` with `basis.head = entry.digest`. Later policy updates or commits MUST NOT alter any field of a historical promotion's `ExplainResult`.
@@ -78,7 +79,7 @@ Each entry in `vectors.json` has:
 
 ## Implementation Details
 
-These rules settle points that the sections above leave open. They were found by building the independent verifier in [`reference/rust-verifier`](../../reference/rust-verifier/README.md) and confirmed against `@bedstone/core`. The 60 vectors do not exercise all of them.
+These rules settle points that the sections above leave open. They were found by building the independent verifier in [`reference/rust-verifier`](../../reference/rust-verifier/README.md) and confirmed against `@bedstone/core`. The 83 vectors do not exercise all of them.
 
 ### Digests and signed bytes
 
@@ -128,7 +129,7 @@ These rules settle points that the sections above leave open. They were found by
 | `approval`, and approvals that count toward a gate | `approver`, `promoter` |
 
 - `policyQuorum` defaults to `promotionQuorum`. `checkpointPolicy.k` defaults to 1.
-- `kindRoles` overrides the defaults only for `stage`, `note`, `ticket_delta`, `alert`, and `approval`. Entries for `commit`, `policy`, and `promote` have no effect.
+- `kindRoles` overrides the defaults for `stage`, `note`, `ticket_delta`, `alert`, and `approval`. A policy with an entry for `inception`, `policy`, `promote`, `commit`, or any other name fails with `InvalidManifest`.
 - `promotionQuorum.roles` and `policyQuorum.roles` override the default for promotions and policy updates. Direct commits use `commitRolesByRef` instead. A direct commit to a gated ref fails with `InsufficientRole`.
 - Path prefixes match whole segments: `a` covers `a` and `a/b`, but not `a.json`. In `pathRules`, the prefix `a/` does not cover a file named `a`. In delegation prefixes the trailing slash is ignored, so it does.
 - An emergency revocation needs every signer to hold a role from `emergencyRevocation.roles` or the policy quorum. It passes when either group alone reaches its own `k`. The two groups are not added together.
@@ -140,13 +141,29 @@ These rules settle points that the sections above leave open. They were found by
 - An unscoped rejection vetoes every scope. An unscoped approval satisfies no gate, but can count toward `promotionQuorum`.
 - A decision counts only if its signer is eligible for the gate. For example, an Ed25519 rejection has no effect on a gate that requires WebAuthn.
 - A promotion is judged only on the approvals listed in its `approval_digests`. Matching rejections in the log always count. Signer eligibility is evaluated at the promotion's `signed_at`.
-- A gated promotion that satisfies its gates needs one eligible executor instead of `promotionQuorum.k`.
+- A gated promotion that satisfies its gates still needs `promotionQuorum`, counted from its own signatures. If the policy sets `approvalGateExecutorRoles`, one signer with such a role is enough instead.
 - A gate without `refs` applies to every protected ref.
-- Verification does not enforce `ttl_ms`. A promotion signed at or after expiry still verifies, although `explain` reports the open stage as `expired`.
+- A stage with `ttl_ms` expires at `stage.signed_at + stage.ttl_ms`. A promotion whose `signed_at` is at or after that time fails with `BindingMismatch`, offline and live. The host clock plays no part, so a promotion signed in time stays valid forever.
+- A stage can be promoted once. A second `promote` of the same `stage_digest` fails with `BindingMismatch`, whatever its ref or parents. To land the same tree on another ref, sign another stage.
+- When a ref has moved, `HeadMismatch` takes precedence over both of these failures.
+
+#### Ungated rejections
+
+When no gate applies to the target ref, a stage has one implicit unscoped gate that uses the `k`, `roles`, and `distinctFromAuthor` of `promotionQuorum`. `verify`, `gates`, and `explain` must all use it:
+
+- A signer counts only if they hold both a promotion role (`promotionQuorum.roles`) and an approval role (`kindRoles.approval` or its default), and are eligible at the evaluation time. An approver without a promotion role cannot reject.
+- Scoped decisions are ignored.
+- Each key's latest decision in log order wins. `signed_at` does not order decisions, and a rejection signed before the stage counts. An approval signed before the stage does not.
+- The stage is rejected while at least one rejection is active and fewer than `k` eligible signers approve. Every logged approval counts here, including those the promotion does not cite.
+- Promoting a rejected stage fails with `QuorumNotMet`, with empty `unmetGates` and `nextActions`. A stage with no active rejection needs no approvals under this rule.
+
+#### Host expiry
+
+A host may discard an unpromoted stage before its portable expiry. `@bedstone/cloudflare` collects one at `min(signed_at, ingested_at) + ttl_ms`, so an author cannot extend a stage's life with a future `signed_at`. This is a storage decision, not a protocol conclusion. `verify` and `explain` always use `signed_at + ttl_ms`.
 
 ### Live mode
 
-All 60 vectors run in `offline` mode. `live` mode adds these checks against the host clock:
+All 83 vectors run in `offline` mode. `live` mode adds these checks against the host clock:
 
 - An artifact signed more than 300,000 ms ahead of the clock fails with `BindingMismatch`.
 - Signers and delegation certificates must be valid both at the signing time and now. This includes approvers whose decisions a promotion relies on.
@@ -198,9 +215,9 @@ corepack pnpm test:conformance
 bun scripts/run-conformance.mjs
 ```
 
-Both runtimes execute all 60 vectors against `@bedstone/core`, `@bedstone/cli` (`--json`), and the pure terminal renderer, verifying exact cross-layer and cross-runtime parity.
+Both runtimes execute all 83 vectors against `@bedstone/core`, `@bedstone/cli` (`--json`), and the pure terminal renderer, verifying exact cross-layer and cross-runtime parity.
 
-The Rust verifier runs the same 60 vectors without using any TypeScript code:
+The Rust verifier runs the same 83 vectors without using any TypeScript code:
 
 ```sh
 cargo test --manifest-path reference/rust-verifier/Cargo.toml

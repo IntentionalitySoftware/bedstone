@@ -26,6 +26,9 @@ import {
   mustSignEd25519,
 } from "./helpers.js";
 
+/** Ahead of the real clock, so expiry alarms, which run on real time, never fire mid-test. */
+const FUTURE_T0 = Date.now() + 86_400_000;
+
 const RP_ID = "bedstone.dev";
 const ORIGIN = "https://bedstone.dev";
 
@@ -72,7 +75,7 @@ async function buildRefundStage(params: {
 
 describe("Wave 3 (@bedstone/cloudflare workerd): 100-Agent Scenario, Fair Quotas & Boundary Invariant", () => {
   it("reproduces the 100-agent $200 -> $500 scenario with controls OFF (exact row counts + replay tombstones + zero drift)", async () => {
-    const t0 = 1_798_600_000_000;
+    const t0 = FUTURE_T0;
     const founder = await generateEd25519KeyPair();
     const agents = await Promise.all(
       Array.from({ length: 100 }, () => generateEd25519KeyPair()),
@@ -242,7 +245,7 @@ describe("Wave 3 (@bedstone/cloudflare workerd): 100-Agent Scenario, Fair Quotas
   }, 30_000);
 
   it("enforces atomic concurrency quotas, fair per-signer access, issuer isolation across delegates, and unverified-attribution immunity", async () => {
-    const t0 = 1_798_610_000_000;
+    const t0 = FUTURE_T0;
     const founder = await generateEd25519KeyPair();
     const issuerA = await generateEd25519KeyPair();
     const issuerB = await generateEd25519KeyPair();
@@ -600,7 +603,7 @@ describe("Wave 3 (@bedstone/cloudflare workerd): 100-Agent Scenario, Fair Quotas
   });
 
   it("handles retries of a single signed artifact vs. unique trees cleanly", async () => {
-    const t0 = 1_798_620_000_000;
+    const t0 = FUTURE_T0;
     const founder = await generateEd25519KeyPair();
     const agent = await generateEd25519KeyPair();
     const init = await makeTreeWithBlobs({ "refunds.json": REFUND_200 });
@@ -784,7 +787,7 @@ describe("Wave 3 (@bedstone/cloudflare workerd): 100-Agent Scenario, Fair Quotas
   });
 
   it("Boundary Invariant: host quotas and capacity refusals leave offline verifyRepository, verifyCheckpoint, and explainArtifact 100% identical", async () => {
-    const t0 = 1_798_630_000_000;
+    const t0 = FUTURE_T0;
     const founder = await generateEd25519KeyPair();
     const finance = await generateEd25519KeyPair();
     const agent = await generateEd25519KeyPair();

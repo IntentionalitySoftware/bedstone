@@ -141,6 +141,7 @@ try {
         assert.equal(gRes.ok, true, `[${vec.id}] core evaluateStageGates failed`);
         const actualGates = {
           ready: gRes.value.ready,
+          rejected: gRes.value.rejected,
           missingScopes: gRes.value.missingScopes,
           gates: gRes.value.gates.map((g) => ({
             scope: g.scope,
@@ -153,13 +154,16 @@ try {
             approvalDigests: g.approvals.map((a) => a.digest),
             rejectedBy: g.rejectedBy,
           })),
+          ungatedRejectionDigests: gRes.value.ungatedRejectionDigests,
         };
         assert.deepEqual(
           actualGates,
           {
             ready: vec.expected.ready,
+            rejected: vec.expected.rejected,
             missingScopes: vec.expected.missingScopes,
             gates: vec.expected.gates,
+            ungatedRejectionDigests: vec.expected.ungatedRejectionDigests,
           },
           `[${vec.id}] core gates mismatch`,
         );

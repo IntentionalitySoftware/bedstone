@@ -24,6 +24,9 @@ import {
   mustSignEd25519,
 } from "./helpers.js";
 
+/** Ahead of the real clock, so expiry alarms, which run on real time, never fire mid-test. */
+const FUTURE_T0 = Date.now() + 86_400_000;
+
 const RP_ID = "bedstone.dev";
 const ORIGIN = "https://bedstone.dev";
 
@@ -414,7 +417,7 @@ describe("Wave 3 (@bedstone/cloudflare workerd): Indexed O(1) Expiry Alarms, O(1
   });
 
   it("executes FTS5 DELETE in O(1) rowsRead via search_fts_keys across promote, ticket_delta, and gcStages, and repairs tampered search_fts_keys on verifyAndRebuild", async () => {
-    const t0 = 1_798_700_000_000;
+    const t0 = FUTURE_T0;
     const repo = await setupSimpleRepo(`w3-fts5-o1-${crypto.randomUUID()}`, t0);
 
     // Create a ticket, a promoted file, and an expired stage so all 3 FTS5 delete paths run
@@ -626,7 +629,7 @@ describe("Wave 3 (@bedstone/cloudflare workerd): Indexed O(1) Expiry Alarms, O(1
   });
 
   it("enforces optional Worker BEDSTONE_RATE_LIMITER, streaming body bounds (chunked & spoofed Content-Length), interrupted upload release, SQLite row/tree/path limits, R2 budgets, and HTTP/RPC parity", async () => {
-    const t0 = 1_798_750_000_000;
+    const t0 = FUTURE_T0;
     const repoName = `w3-ingress-${crypto.randomUUID()}`;
     const repo = await setupSimpleRepo(repoName, t0);
     const worker = createBedstoneWorker();

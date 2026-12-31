@@ -1,6 +1,6 @@
 # Bedstone reference verifier (Rust)
 
-A standalone Rust implementation of Bedstone v0.2 verification. It shares no code with `@bedstone/core` and exists to show that the protocol can be implemented from its published rules. It passes all 60 vectors in [`conformance/v0.2`](../../conformance/v0.2/README.md).
+A standalone Rust implementation of Bedstone v0.2 verification. It shares no code with `@bedstone/core` and exists to show that the protocol can be implemented from its published rules. It passes all 83 vectors in [`conformance/v0.2`](../../conformance/v0.2/README.md).
 
 It verifies and explains repositories. It does not sign, store, or serve them.
 
@@ -40,9 +40,7 @@ The conformance test reads `vectors.json` directly and compares each complete re
 
 ## Known differences
 
-If a stage is promoted twice, `explain` describes the first promotion here and the latest one in `@bedstone/core`. The protocol does not yet say whether a second promotion is allowed.
-
-An artifact with more than one fault can also fail with a different error code, because the order of some checks is unspecified.
+An artifact with more than one fault can fail with a different error code here than in `@bedstone/core`, because the order of some checks is unspecified. Both always reject it.
 
 ## Library use
 

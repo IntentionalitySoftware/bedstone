@@ -40,6 +40,9 @@ function formatStageGateEvaluationHuman(ev: StageGateEvaluation): string {
   ];
   if (ev.gates.length === 0) {
     lines.push("  gates:          (none configured for ref)");
+    if (ev.rejected) {
+      lines.push(`  ! rejected by:  ${ev.ungatedRejectionDigests.join(", ")}`);
+    }
   } else {
     lines.push(`  gates (${ev.gates.length}):`);
     for (const g of ev.gates) {

@@ -24,6 +24,17 @@ export const DELEGATABLE_ARTIFACT_KINDS = [
 export type DelegatableArtifactKind =
   (typeof DELEGATABLE_ARTIFACT_KINDS)[number];
 
+/** Kinds whose allowed signer roles `Policy.kindRoles` may set. Every other kind has its own policy fields. */
+export const KIND_ROLES_ARTIFACT_KINDS = [
+  "stage",
+  "ticket_delta",
+  "note",
+  "alert",
+  "approval",
+] as const;
+
+export type KindRolesArtifactKind = (typeof KIND_ROLES_ARTIFACT_KINDS)[number];
+
 export interface DelegationAuthority {
   readonly allowedKinds: readonly DelegatableArtifactKind[];
   readonly maxTtlMs: number;
@@ -170,7 +181,7 @@ export interface Policy {
   readonly protectedRefs?: readonly string[];
   readonly commitRolesByRef?: Readonly<Record<string, readonly Role[]>>;
   readonly pathRules?: readonly PathRule[];
-  readonly kindRoles?: Readonly<Partial<Record<ArtifactKind, readonly Role[]>>>;
+  readonly kindRoles?: Readonly<Partial<Record<KindRolesArtifactKind, readonly Role[]>>>;
   readonly deviceBoundOnly?: boolean;
   readonly approvalGates?: readonly ApprovalGate[];
   readonly approvalGateExecutorRoles?: readonly Role[];
@@ -516,11 +527,16 @@ export interface StageGateStatus {
 
 export interface StageGateEvaluation {
   readonly bedstoneId: string;
+  /** Every applicable gate is satisfied and the stage is not rejected. Says nothing about expiry or the ref head. */
   readonly ready: boolean;
+  /** An unsatisfied gate, or a stage no gate applies to, has an active rejection. */
+  readonly rejected: boolean;
   readonly stageDigest: string;
   readonly targetRef: string;
   readonly missingScopes: readonly string[];
   readonly gates: readonly StageGateStatus[];
+  /** Active rejections of a stage no gate applies to, in log order. Empty when gates apply. */
+  readonly ungatedRejectionDigests: readonly string[];
 }
 
 export interface UnmetGateDetail {

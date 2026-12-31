@@ -310,7 +310,17 @@ const checkpointExample = `{
       <li><strong>Log-order (<code>seq</code>) latest-decision-wins:</strong> Each signer's effective decision (<code>approved</code> vs. <code>rejected</code>) for a <code>(stage, scope)</code> is ordered strictly by append-only artifact log sequence—immune to backdated <code>signed_at</code> timestamps or clock skew.</li>
       <li><strong>Hardware floor:</strong> Repo-wide <code>policy.deviceBoundOnly: true</code> acts as an unbypassable floor across every gate, requiring <code>webauthn-es256</code> with <code>UV = 1</code> and <code>BE = 0</code>.</li>
       <li><strong><code>distinctFromAuthor</code>:</strong> Excludes both the stage author (including delegated keys) and the delegating issuer from counting toward approval quorum.</li>
-      <li><strong>Executor separation:</strong> Once all gates pass, any signer holding a role in <code>approvalGateExecutorRoles</code> (or <code>promotionQuorum.roles</code>) can submit the fast-forward <code>promote</code> referencing explicit <code>approval_digests</code>.</li>
+      <li><strong>Executor separation:</strong> Once all gates pass, one signer holding a role in <code>approvalGateExecutorRoles</code> (or signers who meet <code>promotionQuorum</code>) can submit the fast-forward <code>promote</code> referencing explicit <code>approval_digests</code>.</li>
+    </ul>
+  </section>
+
+  <section class="guide-section" id="stage-lifetime">
+    <h2>Stage expiry, single use &amp; ungated rejections</h2>
+    <ul>
+      <li><strong>Portable expiry:</strong> A stage with <code>ttl_ms</code> expires at <code>stage.signed_at + stage.ttl_ms</code>. A <code>promote</code> signed at or after that time fails with <code>BindingMismatch</code>, offline and live.</li>
+      <li><strong>Host expiry:</strong> Cloudflare hosts garbage-collect unpromoted stages at <code>min(signed_at, ingested_at) + ttl_ms</code>, so an author cannot extend a stage's life with a future <code>signed_at</code>. This only decides when the host frees storage. Verification and <code>explain</code> use the portable rule.</li>
+      <li><strong>Single use:</strong> Each stage can be promoted once. A second <code>promote</code> of the same <code>stage_digest</code> fails with <code>BindingMismatch</code>, even onto another ref.</li>
+      <li><strong>Rejections without a gate:</strong> When no approval gate applies, an unscoped rejection blocks promotion (<code>QuorumNotMet</code>) if its signer holds both a promotion role and an approval role. Scoped rejections are ignored, and each signer's latest decision in log order wins. The block lifts once no rejection is active or <code>promotionQuorum.k</code> such signers approve.</li>
     </ul>
   </section>
 
@@ -375,16 +385,16 @@ const checkpointExample = `{
       </li>
       <li>
         <strong>Language-agnostic conformance suite (<code>conformance/v0.2/</code>):</strong>
-        Ships <strong>60 normative vectors</strong> across <strong>36 static NDJSON fixtures</strong>
-        covering <code>verify</code> (25), <code>gates</code> (6), <code>explain</code> (24),
-        <code>checkpoint</code> (4), and enriched <code>promote_error</code> (1), verified on every
+        Ships <strong>83 normative vectors</strong> across <strong>53 static NDJSON fixtures</strong>
+        covering <code>verify</code> (37), <code>gates</code> (11), <code>explain</code> (29),
+        <code>checkpoint</code> (4), and enriched <code>promote_error</code> (2), verified on every
         CI run via <code>pnpm test:conformance</code> across Node 24+ and Bun, and by the independent
         Rust verifier.
       </li>
       <li>
         <strong>Independent Rust verifier (<a href="https://github.com/IntentionalitySoftware/bedstone/tree/main/reference/rust-verifier"><code>reference/rust-verifier/</code></a>):</strong>
         Implements verification, gates, checkpoints, and <code>explain</code> without sharing any
-        code with <code>@bedstone/core</code>, and passes all 60 vectors. It verifies and explains
+        code with <code>@bedstone/core</code>, and passes all 83 vectors. It verifies and explains
         repositories; it does not sign, store, or serve them.
       </li>
     </ul>

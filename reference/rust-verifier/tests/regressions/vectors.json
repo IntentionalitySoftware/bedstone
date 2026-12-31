@@ -915,9 +915,9 @@
       }
     },
     {
-      "id": "new-ref-rejected",
+      "id": "new-ref-approver-rejection",
       "category": "explain",
-      "description": "A rejection still applies to a stage that targets a new ref",
+      "description": "An approver without a promotion role cannot reject an ungated stage, even on a new ref",
       "fixture": "fixtures/new-ref.ndjson",
       "input": {
         "mode": "offline",
@@ -965,9 +965,14 @@
               "patch": "@@ -1,1 +1,1 @@\n-v0\n+v1"
             }
           ],
-          "status": "rejected",
+          "status": "ready_to_promote",
           "gates": [],
-          "nextActions": [],
+          "nextActions": [
+            {
+              "kind": "promote",
+              "stageDigest": "d39bfaeb21a88a47a321cdcaa6bdb6c7187074bc811c45e0e87c6a771c4a2e52"
+            }
+          ],
           "evidenceGaps": [],
           "truncated": false,
           "extensions": {}
@@ -1027,7 +1032,12 @@
           ],
           "status": "rejected",
           "gates": [],
-          "nextActions": [],
+          "nextActions": [
+            {
+              "kind": "promote",
+              "stageDigest": "d39bfaeb21a88a47a321cdcaa6bdb6c7187074bc811c45e0e87c6a771c4a2e52"
+            }
+          ],
           "evidenceGaps": [],
           "truncated": false,
           "extensions": {},
@@ -1036,7 +1046,7 @@
             "targetDigest": "d39bfaeb21a88a47a321cdcaa6bdb6c7187074bc811c45e0e87c6a771c4a2e52",
             "targetPresent": true,
             "targetKind": "stage",
-            "targetStatus": "rejected",
+            "targetStatus": "ready_to_promote",
             "approverIds": [
               "finance"
             ],

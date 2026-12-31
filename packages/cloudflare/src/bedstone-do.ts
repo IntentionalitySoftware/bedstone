@@ -4,7 +4,6 @@ import {
   base64UrlToBytes,
   bytesToHex,
   canonicalizeJcs,
-  canonicalPublicKeyFingerprint,
   computeCheckpointDigest,
   computePermanentNonBranchDigest,
   createFixedClock,
@@ -17,7 +16,6 @@ import {
   evaluateStageGatesWithContext,
   FORMAT_VERSION,
   formatBedstoneId,
-  getApplicableApprovalGates,
   isValidSha256Hex,
   ok,
   parseStrictCanonicalJson,
@@ -6199,118 +6197,18 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const sqlCtx = sqlCtxRes.ok ? sqlCtxRes.value : null;
     const activePolicy = sqlCtx?.activePolicy;
 
+    const targetsWithRejections = new Set(
+      this.sql
+        .exec<{ target_digest: string }>(
+          "SELECT DISTINCT target_digest FROM approvals WHERE decision = 'rejected'",
+        )
+        .toArray()
+        .map((r) => r.target_digest),
+    );
+
     const eligibleStageDigests = new Set<string>();
     const stageGcReason = new Map<string, string>();
     const stageTargetRefByDigest = new Map<string, string | null>();
-
-    const isUngatedStageRejected = (s: {
-      readonly digest: string;
-      readonly author_ids_json: string;
-    }): boolean => {
-      if (!activePolicy || !sqlCtx) return false;
-      const promoRoles = activePolicy.promotionQuorum.roles ?? ["promoter"];
-      const approvalKindRoles = activePolicy.kindRoles?.approval ?? [
-        "approver",
-        "promoter",
-      ];
-      const distinctFromAuthor =
-        activePolicy.promotionQuorum.distinctFromAuthor === true;
-
-      const excludedIds = new Set<string>();
-      const excludedFps = new Set<string>();
-      if (distinctFromAuthor) {
-        try {
-          const authors = JSON.parse(s.author_ids_json) as string[];
-          for (const aid of authors) excludedIds.add(aid);
-        } catch {
-          // ignore
-        }
-        const stageProj = sqlCtx.getStage(s.digest);
-        if (stageProj?.delegation !== undefined) {
-          excludedIds.add(stageProj.delegation.delegateId);
-          excludedIds.add(stageProj.delegation.issuerId);
-        }
-        for (const aid of excludedIds) {
-          if (Object.hasOwn(activePolicy.signers, aid)) {
-            const as = activePolicy.signers[aid]!;
-            const fp = canonicalPublicKeyFingerprint(as.algorithm, as.public_key);
-            if (fp.ok) excludedFps.add(fp.value);
-          }
-        }
-      }
-
-      const rows = this.sql
-        .exec<{
-          digest: string;
-          policy_ref: string;
-          decision: string;
-          scope: string | null;
-          approver_ids_json: string;
-          seq: number;
-        }>(
-          "SELECT ap.digest, ap.policy_ref, ap.decision, ap.scope, ap.approver_ids_json, a.seq FROM approvals ap JOIN artifacts a ON a.digest = ap.digest WHERE ap.target_digest = ? ORDER BY a.seq ASC",
-          s.digest,
-        )
-        .toArray();
-
-      const latestByFp = new Map<
-        string,
-        { readonly decision: string; readonly seq: number }
-      >();
-      for (const row of rows) {
-        // Only unscoped decisions apply to ungated promotionQuorum
-        if (row.scope !== null) continue;
-        let signers: string[];
-        try {
-          signers = JSON.parse(row.approver_ids_json) as string[];
-        } catch {
-          continue;
-        }
-        const appPolicy = sqlCtx.getPolicyAtArtifact(row.policy_ref);
-        for (const signerId of signers) {
-          if (!Object.hasOwn(activePolicy.signers, signerId)) continue;
-          const signer = activePolicy.signers[signerId]!;
-          if (signer.revoked === true) continue;
-          if (signer.revokedAt !== undefined && nowMs >= signer.revokedAt) continue;
-          if (signer.notBefore !== undefined && nowMs < signer.notBefore) continue;
-          if (signer.notAfter !== undefined && nowMs > signer.notAfter) continue;
-          if (!signer.roles.some((r) => promoRoles.includes(r))) continue;
-          if (!signer.roles.some((r) => approvalKindRoles.includes(r))) continue;
-          const fpRes = canonicalPublicKeyFingerprint(
-            signer.algorithm,
-            signer.public_key,
-          );
-          if (!fpRes.ok) continue;
-          const keyFp = fpRes.value;
-          if (appPolicy && Object.hasOwn(appPolicy.signers, signerId)) {
-            const appSigner = appPolicy.signers[signerId]!;
-            const appFp = canonicalPublicKeyFingerprint(
-              appSigner.algorithm,
-              appSigner.public_key,
-            );
-            if (!appFp.ok || appFp.value !== keyFp) continue;
-          }
-          if (
-            distinctFromAuthor &&
-            (excludedIds.has(signerId) || excludedFps.has(keyFp))
-          ) {
-            continue;
-          }
-          const prev = latestByFp.get(keyFp);
-          if (!prev || row.seq > prev.seq) {
-            latestByFp.set(keyFp, { decision: row.decision, seq: row.seq });
-          }
-        }
-      }
-
-      let approvedCount = 0;
-      let rejectedCount = 0;
-      for (const dec of latestByFp.values()) {
-        if (dec.decision === "approved") approvedCount++;
-        else if (dec.decision === "rejected") rejectedCount++;
-      }
-      return rejectedCount > 0 && approvedCount < activePolicy.promotionQuorum.k;
-    };
 
     // A stage without a TTL never expires, so nobody else could free the quota its revoked author still holds.
     const isAuthoredByRevokedSigners = (s: {
@@ -6358,33 +6256,16 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         s.status === "open" &&
         !isExpired &&
         !isAuthorRevoked &&
-        activePolicy &&
-        sqlCtx
+        sqlCtx &&
+        targetsWithRejections.has(s.digest)
       ) {
-        const targetRef = s.target_ref ?? "main";
-        const applicableGates = getApplicableApprovalGates(
-          targetRef,
-          activePolicy,
+        const evalRes = evaluateStageGatesWithContext(
+          sqlCtx,
+          s.digest,
+          s.target_ref ?? "main",
+          nowMs,
         );
-        if (applicableGates.length > 0) {
-          const evalRes = evaluateStageGatesWithContext(
-            sqlCtx,
-            s.digest,
-            targetRef,
-            nowMs,
-          );
-          if (
-            evalRes.ok &&
-            evalRes.value.ready === false &&
-            evalRes.value.gates.some(
-              (g) => !g.satisfied && g.rejectedBy.length > 0,
-            )
-          ) {
-            isRejected = true;
-          }
-        } else {
-          isRejected = isUngatedStageRejected(s);
-        }
+        isRejected = evalRes.ok && evalRes.value.rejected;
       }
       if (isSuperseded || isExpired || isAuthorRevoked || isRejected) {
         eligibleStageDigests.add(s.digest);

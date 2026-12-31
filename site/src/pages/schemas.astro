@@ -221,15 +221,15 @@ const pinJson = `// PinnedCheckpoint (stored locally by offline consumers, e.g. 
         <tbody>
           <tr><td><code>SelfAuthorization</code></td><td>A <code>policy</code> artifact relies on a key it introduces, unrevokes, or elevates (V2).</td></tr>
           <tr><td><code>InsufficientRole</code></td><td>Signer lacks the role, delegation scope, or <code>pathRules</code> clearance required for the artifact kind.</td></tr>
-          <tr><td><code>BindingMismatch</code></td><td>Mismatched <code>bedstone_id</code>, <code>ref</code>, <code>parents</code>, <code>policy_ref</code>, <code>target_digest</code>, delegate impersonation, or checkpoint equivocation (V3).</td></tr>
+          <tr><td><code>BindingMismatch</code></td><td>Mismatched <code>bedstone_id</code>, <code>ref</code>, <code>parents</code>, <code>policy_ref</code>, <code>target_digest</code>, delegate impersonation, checkpoint equivocation, or a <code>promote</code> of an expired or already promoted stage (V3).</td></tr>
           <tr><td><code>UserVerificationRequired</code></td><td>WebAuthn assertion missing <code>UP = 1</code> or <code>UV = 1</code> (V5).</td></tr>
           <tr><td><code>DeviceBoundKeyRequired</code></td><td>WebAuthn assertion has <code>BE = 1</code> when repo policy or a gate requires <code>deviceBoundOnly: true</code> (V5).</td></tr>
           <tr><td><code>KeyExpired</code></td><td>Timestamp falls outside <code>[notBefore, notAfter]</code> or delegation widens issuer window (V4).</td></tr>
           <tr><td><code>KeyRevoked</code></td><td>Signer is revoked under the governing policy at evaluation time (V4).</td></tr>
-          <tr><td><code>QuorumNotMet</code></td><td>Fewer than <code>k</code> distinct signer fingerprints, unsatisfied <code>approvalGates</code>, or failed <code>distinctFromAuthor</code> (V6).</td></tr>
+          <tr><td><code>QuorumNotMet</code></td><td>Fewer than <code>k</code> distinct signer fingerprints, unsatisfied <code>approvalGates</code>, an active rejection, or failed <code>distinctFromAuthor</code> (V6).</td></tr>
           <tr><td><code>HeadMismatch</code></td><td>CAS parent head mismatch, checkpoint version/policy/ref rollback, or permanent log truncation.</td></tr>
           <tr><td><code>DigestMismatch</code></td><td>Blob bytes, JCS manifest hash, <code>tree_digest</code>, or ordered permanent log digest does not match.</td></tr>
-          <tr><td><code>InvalidManifest</code></td><td>Malformed JSON, schema violation, invalid SPKI/Ed25519 torsion point, or unknown route/flag.</td></tr>
+          <tr><td><code>InvalidManifest</code></td><td>Malformed JSON, schema violation, invalid SPKI/Ed25519 torsion point, a <code>kindRoles</code> entry for a kind it cannot set, or unknown route/flag.</td></tr>
           <tr><td><code>CorruptProjection</code></td><td>Claimed or cached derived projection diverges from deterministic replay of the verified DAG (V7).</td></tr>
         </tbody>
       </table>

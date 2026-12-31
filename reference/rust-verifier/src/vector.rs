@@ -116,8 +116,10 @@ fn run(root: &Path, vector: &Value) -> Result<Value> {
             Ok(json!({
                 "ok": true,
                 "ready": evaluation.ready(),
+                "rejected": evaluation.rejected(),
                 "missingScopes": evaluation.missing_scopes(),
                 "gates": evaluation.gates.iter().map(|gate| gate.to_json()).collect::<Vec<_>>(),
+                "ungatedRejectionDigests": evaluation.ungated_rejection_digests(),
             }))
         }
         "checkpoint" => {

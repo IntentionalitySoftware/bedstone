@@ -13,6 +13,7 @@ import {
   decodeBundle,
   digestManifest,
   evaluateStageGates,
+  isStageExpiredAt,
   FORMAT_VERSION,
   formatBedstoneId,
   hexToBytes,
@@ -264,6 +265,8 @@ async function signRawWithDelegation(
 function gateEvaluationsEqual(a: StageGateEvaluation, b: StageGateEvaluation): boolean {
   if (
     a.ready !== b.ready ||
+    a.rejected !== b.rejected ||
+    a.ungatedRejectionDigests.join() !== b.ungatedRejectionDigests.join() ||
     a.stageDigest !== b.stageDigest ||
     a.targetRef !== b.targetRef ||
     a.missingScopes.length !== b.missingScopes.length ||
@@ -1326,8 +1329,9 @@ export async function runV02StatefulFuzz(opts?: {
           }
           gateInvariantChecks++;
           const evalRes = doGatesRpc.data.value;
+          const expired = isStageExpiredAt(stg, simNow);
 
-          if (evalRes.ready) {
+          if (evalRes.ready && !expired) {
             // Collect exact eligible approval_digests returned by evaluateStageGates
             const eligibleDigests = Array.from(
               new Set(evalRes.gates.flatMap((g) => g.approvals.map((a) => a.digest))),
@@ -1390,7 +1394,7 @@ export async function runV02StatefulFuzz(opts?: {
               }
             }
           } else {
-            // Negative invariant: whenever ready === false, fast-forward promote MUST FAIL!
+            // Negative invariant: an expired stage, or one with ready === false, MUST NOT promote!
             const promUnsigned: PromoteManifestUnsigned = {
               format: FORMAT_VERSION,
               kind: "promote",
@@ -1409,10 +1413,12 @@ export async function runV02StatefulFuzz(opts?: {
             const execSig = await mustSignEd25519(executor1, "executor1", promUnsigned);
             await submitAdversarial(
               step,
-              "gate_not_ready_promote",
+              expired ? "expired_stage_promote" : "gate_not_ready_promote",
               { ...promUnsigned, signatures: [execSig] },
               undefined,
-              ["QuorumNotMet", "DeviceBoundKeyRequired", "UserVerificationRequired"],
+              expired
+                ? ["BindingMismatch"]
+                : ["QuorumNotMet", "DeviceBoundKeyRequired", "UserVerificationRequired"],
             );
           }
         } else if (action === "chained_ticket_delta") {

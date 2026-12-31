@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::bundle::Blobs;
 use crate::digest::{json_digest, sha256_hex, unsigned_digest};
 use crate::error::{Code, Error, PromotionBlock, Result, UnmetGate, ensure, err};
-use crate::gates::{self, DecisionRule, Evidence};
+use crate::gates::{self, Authors, DecisionRule, Evidence};
 use crate::keys::PublicKey;
 use crate::manifest::{
     Certificate, DelegationAuthority, FileEntry, Kind, Manifest, Policy, Quorum, Signature, Signer,
@@ -71,6 +71,13 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Whether `at` is at or past this stage's `signed_at + ttl_ms`.
+    pub fn expired_at(&self, at: u64) -> bool {
+        self.manifest
+            .ttl_ms
+            .is_some_and(|ttl| self.manifest.signed_at.saturating_add(ttl) <= at)
+    }
+
     /// Whether this artifact is part of committed ref history.
     pub fn is_committed(&self) -> bool {
         self.manifest.kind == Kind::Inception || self.manifest.kind.is_branch()
@@ -196,9 +203,7 @@ impl State {
             self.refs.insert(reference.clone(), digest.clone());
         }
         if let (Kind::Promote, Some(stage)) = (entry.manifest.kind, &entry.manifest.stage_digest) {
-            self.promotions
-                .entry(stage.clone())
-                .or_insert_with(|| digest.clone());
+            self.promotions.insert(stage.clone(), digest.clone());
         }
         self.index.insert(digest, self.entries.len());
         self.entries.push(entry);
@@ -502,21 +507,35 @@ impl State {
                 .is_none_or(|target| target == reference),
             "stage targets another ref",
         )?;
-        // `ttl_ms` is advisory here: the reference verifier accepts promotions of expired stages.
         binding(
             manifest.signed_at >= proposal.signed_at,
             "promotion predates its stage",
         )?;
+        binding(
+            self.promotion_of(stage_digest).is_none(),
+            "stage was already promoted",
+        )?;
+        binding(
+            !stage.expired_at(manifest.signed_at),
+            "promotion was signed at or after the stage expired",
+        )?;
 
         let merge = manifest.parents.len() > 1;
         let gated = policy.gates_on(reference).next().is_some();
-        ensure(
-            !(merge && gated),
-            Code::HeadMismatch,
-            "gated promotions must fast-forward",
+        binding(
+            !merge || (!gated && manifest.approval_digests.is_none()),
+            "gated or approval-backed promotions must fast-forward",
         )?;
         let stage_tree = stage.tree.as_ref().expect("stages carry a tree");
         let tree = if merge {
+            ensure(
+                proposal
+                    .base_commit
+                    .as_ref()
+                    .is_some_and(|base| manifest.parents.contains(base)),
+                Code::HeadMismatch,
+                "stage base_commit is not a parent of the merge",
+            )?;
             let Some(tree) = &manifest.tree else {
                 return err(
                     Code::BindingMismatch,
@@ -582,7 +601,7 @@ impl State {
         require_direct_role(policy, signatures, &executors)?;
         check_path_rules(policy, signatures, &changed)?;
         if merge && policy.promotion_quorum.distinct_from_author {
-            self.check_merge_is_reviewed(manifest, stage_tree, tree)?;
+            self.check_merge_is_reviewed(manifest, stage, tree)?;
         }
 
         // Live hosts also refuse approvals whose signers have since expired or been revoked.
@@ -591,6 +610,8 @@ impl State {
             Evidence::promotion(stage, &times, u64::MAX, manifest.approval_digests.as_ref());
         if gated {
             self.require_gates(policy, reference, &evidence)?;
+        } else {
+            self.refuse_rejected(policy, &evidence)?;
         }
         self.require_promotion_quorum(policy, reference, signatures, &evidence, &changed)?;
         Ok(tree.clone())
@@ -640,7 +661,31 @@ impl State {
         })
     }
 
-    /// Counts distinct executors, plus cited unscoped approvals by promoters who satisfy `pathRules`.
+    /// An active rejection blocks a stage that no gate applies to.
+    fn refuse_rejected(&self, policy: &Policy, evidence: &Evidence<'_>) -> Result<()> {
+        let status = gates::evaluate_ungated(self, policy, evidence);
+        if !status.rejected() {
+            return Ok(());
+        }
+        Err(Error {
+            code: Code::QuorumNotMet,
+            message: format!(
+                "stage has an active rejection and {} of {} approvals that would override it",
+                status.achieved, status.required
+            ),
+            promotion: Some(Box::new(PromotionBlock {
+                stage_digest: evidence.stage.digest.clone(),
+                evaluated_policy: self.active_policy_digest.clone(),
+                unmet_gates: Vec::new(),
+                next_actions: Vec::new(),
+            })),
+        })
+    }
+
+    /// Counts distinct promoters, plus cited unscoped approvals by promoters who satisfy `pathRules`.
+    ///
+    /// On a gated ref, one signer with an `approvalGateExecutorRoles` role is enough, and approvals
+    /// count only toward the gates.
     fn require_promotion_quorum(
         &self,
         policy: &Policy,
@@ -650,23 +695,41 @@ impl State {
         changed: &BTreeSet<&str>,
     ) -> Result<()> {
         let quorum = &policy.promotion_quorum;
-        // Satisfied gates stand in for the quorum, leaving one eligible executor to find.
+        let k = quorum.k;
         let gated = policy.gates_on(reference).next().is_some();
-        let k = if gated { 1 } else { quorum.k };
         let roles = promoter_roles(policy);
+        let holds = |signature: &VerifiedSignature, roles: &[String]| {
+            let signer = policy.signers.get(&signature.signer_id);
+            signer.is_some_and(|signer| signer.has_role(roles))
+        };
+        let executors = policy
+            .approval_gate_executor_roles
+            .as_deref()
+            .filter(|_| gated);
+        if executors.is_some_and(|roles| signatures.iter().any(|s| holds(s, roles))) {
+            return Ok(());
+        }
+        let authors = Authors::of(self, policy, evidence.stage);
         let mut counted: BTreeSet<&[u8]> = signatures
             .iter()
-            .filter(|s| !(quorum.distinct_from_author && gates::is_author(evidence.stage, s)))
+            .filter(|s| holds(s, &roles))
+            .filter(|s| !(quorum.distinct_from_author && authors.include(s)))
             .map(|s| s.fingerprint.as_slice())
             .collect();
         let rule = DecisionRule {
             scope: None,
             roles: &roles,
+            approval_roles: None,
             require_webauthn: policy.device_bound_only,
             device_bound_only: policy.device_bound_only,
             distinct_from_author: quorum.distinct_from_author,
         };
-        for approval in &gates::effective_decisions(self, policy, &rule, evidence).approvals {
+        let approvals = if gated {
+            Vec::new()
+        } else {
+            gates::effective_decisions(self, policy, &rule, evidence).approvals
+        };
+        for approval in &approvals {
             let signed = self
                 .get(&approval.digest)
                 .into_iter()
@@ -701,15 +764,13 @@ impl State {
     fn check_merge_is_reviewed(
         &self,
         manifest: &Manifest,
-        stage: &Tree,
+        stage: &Entry,
         merged: &Tree,
     ) -> Result<()> {
-        let parents = manifest
-            .parents
-            .iter()
-            .filter_map(|p| self.get(p))
-            .filter_map(|e| e.tree.as_ref());
-        let sources: Vec<&Tree> = parents.chain([stage]).collect();
+        let tree_of = |digest: &String| self.get(digest).and_then(|e| e.tree.as_ref());
+        let staged = stage.tree.as_ref().expect("stages carry a tree");
+        let parents = manifest.parents.iter().filter_map(tree_of);
+        let sources: Vec<&Tree> = parents.chain([staged]).collect();
         let novel = merged
             .iter()
             .find(|(path, entry)| !sources.iter().any(|tree| tree.get(*path) == Some(*entry)));
@@ -717,6 +778,32 @@ impl State {
             novel.is_none(),
             Code::BindingMismatch,
             "merge introduces an unreviewed file entry",
+        )?;
+
+        let base_commit = stage.manifest.base_commit.as_ref();
+        let base = base_commit.and_then(tree_of);
+        let others: Vec<&Tree> = manifest
+            .parents
+            .iter()
+            .filter(|parent| Some(*parent) != base_commit)
+            .filter_map(tree_of)
+            .collect();
+        let head = manifest.parents.first().and_then(tree_of);
+        let dropped = head
+            .into_iter()
+            .chain([staged])
+            .flat_map(BTreeMap::keys)
+            .filter(|path| !merged.contains_key(*path))
+            .find(|path| {
+                let in_base = base.is_some_and(|tree| tree.contains_key(*path));
+                let deleted = !staged.contains_key(*path)
+                    || others.iter().any(|tree| !tree.contains_key(*path));
+                !(in_base && deleted)
+            });
+        ensure(
+            dropped.is_none(),
+            Code::BindingMismatch,
+            "merge deletes a file that neither the stage nor a merged parent deleted",
         )
     }
 
@@ -727,12 +814,16 @@ impl State {
         signatures: &[VerifiedSignature],
         mode: Mode,
     ) -> Result<()> {
-        let fallback: &[&str] = match manifest.kind {
-            Kind::Approval => &["approver", "promoter"],
-            Kind::Alert => &["observer", "steward", "promoter"],
-            _ => &["contributor", "steward", "promoter"],
+        let roles = match manifest.kind {
+            Kind::Approval => approval_roles(policy),
+            kind => kind_roles(policy, kind).unwrap_or_else(|| {
+                default_roles(if kind == Kind::Alert {
+                    &["observer", "steward", "promoter"]
+                } else {
+                    &["contributor", "steward", "promoter"]
+                })
+            }),
         };
-        let roles = kind_roles(policy, manifest.kind).unwrap_or_else(|| default_roles(fallback));
         require_direct_role(policy, signatures, &roles)?;
         match manifest.kind {
             Kind::Alert => {
@@ -1158,6 +1249,11 @@ pub(crate) fn promoter_roles(policy: &Policy) -> Vec<String> {
         .roles
         .clone()
         .unwrap_or_else(|| default_roles(&["promoter"]))
+}
+
+/// Roles that may sign approvals.
+pub(crate) fn approval_roles(policy: &Policy) -> Vec<String> {
+    kind_roles(policy, Kind::Approval).unwrap_or_else(|| default_roles(&["approver", "promoter"]))
 }
 
 fn policy_quorum(policy: &Policy) -> ResolvedQuorum {

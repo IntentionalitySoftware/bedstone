@@ -120,32 +120,22 @@ export async function runPromoteCommand(
         }
       }
     } else {
-      // Ungated ref: auto-select currently valid approved digests targeting this stage
-      const rejectedBySigner = new Map<string, number>();
-      for (const ap of state.approvals) {
-        if (ap.targetDigest !== stageDigest) continue;
-        if (ap.signedAt > promoteSignedAt) continue;
-        if (ap.decision === "rejected") {
-          for (const sid of ap.approverIds) {
-            const prev = rejectedBySigner.get(sid);
-            if (prev === undefined || ap.signedAt > prev) {
-              rejectedBySigner.set(sid, ap.signedAt);
-            }
-          }
-        }
-      }
-      for (const ap of state.approvals) {
-        if (ap.targetDigest !== stageDigest) continue;
-        if (ap.decision !== "approved") continue;
-        if (ap.signedAt < stage.signedAt || ap.signedAt > promoteSignedAt) continue;
-        const hasEligible = ap.approverIds.some((sid) => {
-          const rejAt = rejectedBySigner.get(sid);
-          return rejAt === undefined || ap.signedAt > rejAt;
-        });
-        if (hasEligible) {
+      // Ungated ref: cite approvals that have a signer who did not reject the stage later in the log
+      state.approvals.forEach((ap, index) => {
+        if (ap.targetDigest !== stageDigest || ap.decision !== "approved") return;
+        if (ap.signedAt < stage.signedAt || ap.signedAt > promoteSignedAt) return;
+        const later = state.approvals
+          .slice(index + 1)
+          .filter(
+            (r) =>
+              r.targetDigest === stageDigest &&
+              r.decision === "rejected" &&
+              r.scope === undefined,
+          );
+        if (ap.approverIds.some((id) => !later.some((r) => r.approverIds.includes(id)))) {
           approvalDigestSet.add(ap.digest);
         }
-      }
+      });
     }
   }
   const approvalDigests = Array.from(approvalDigestSet);

@@ -6,9 +6,9 @@ use crate::bundle::Blobs;
 use crate::checkpoint::VerifiedCheckpoint;
 use crate::diff::{Bounds, Content, Diff, diff_trees, load, path_order};
 use crate::error::{Code, Result, ensure, err};
-use crate::gates::{self, DecisionRule, Evidence, GateEvaluation, target_ref, unique};
-use crate::manifest::{Kind, Policy};
-use crate::state::{Attribution, Entry, State, promoter_roles};
+use crate::gates::{self, Evidence, target_ref, unique};
+use crate::manifest::Kind;
+use crate::state::{Attribution, Entry, State};
 
 pub struct ExplainInput<'a> {
     pub subject: &'a str,
@@ -256,7 +256,6 @@ impl Explainer<'_> {
 
     fn open_stage(&self, stage: &Entry) -> Result<Body> {
         let (state, as_of) = (self.state, self.input.as_of_ms);
-        let policy = state.active_policy();
         let reference = target_ref(stage);
         let base = stage
             .manifest
@@ -264,13 +263,10 @@ impl Explainer<'_> {
             .as_deref()
             .expect("stages carry base_commit");
         let head = state.refs.get(reference).map(String::as_str);
-        let evaluation =
-            gates::evaluate(state, policy, reference, &Evidence::open(stage, &[as_of]));
+        let times = [as_of];
+        let evidence = Evidence::open(state, stage, &times);
+        let evaluation = gates::evaluate(state, state.active_policy(), reference, &evidence);
 
-        let expired = stage
-            .manifest
-            .ttl_ms
-            .is_some_and(|ttl| stage.manifest.signed_at.saturating_add(ttl) <= as_of);
         let restage = || {
             head.map(|head| json!({"kind": "restage", "ref": reference, "head": head}))
                 .into_iter()
@@ -278,11 +274,11 @@ impl Explainer<'_> {
         };
         let (status, next_actions) = if superseded(state, stage) {
             ("superseded", restage())
-        } else if expired {
+        } else if stage.expired_at(as_of) {
             ("expired", restage())
         } else if head.is_some_and(|head| head != base) {
             ("head_advanced", restage())
-        } else if self.rejected(policy, stage, &evaluation) {
+        } else if evaluation.rejected() {
             ("rejected", Vec::new())
         } else if !evaluation.ready() {
             let request = |scope: &&str| json!({"kind": "request_approval", "scope": scope});
@@ -317,29 +313,6 @@ impl Explainer<'_> {
             diff: self.diff_from(Some(base), stage)?,
             extra: Object::default(),
         })
-    }
-
-    fn rejected(&self, policy: &Policy, stage: &Entry, evaluation: &GateEvaluation) -> bool {
-        if !evaluation.gates.is_empty() {
-            return evaluation
-                .gates
-                .iter()
-                .any(|gate| !gate.satisfied() && !gate.rejections.is_empty());
-        }
-        let quorum = &policy.promotion_quorum;
-        let mut roles = promoter_roles(policy);
-        roles.push("approver".to_owned());
-        let rule = DecisionRule {
-            scope: None,
-            roles: &roles,
-            require_webauthn: policy.device_bound_only,
-            device_bound_only: policy.device_bound_only,
-            distinct_from_author: quorum.distinct_from_author,
-        };
-        let times = [self.input.as_of_ms];
-        let evidence = Evidence::open(stage, &times);
-        let decisions = gates::effective_decisions(self.state, policy, &rule, &evidence);
-        !decisions.rejections.is_empty() && (decisions.approvals.len() as u64) < quorum.k
     }
 
     fn promotion(&self, promote: &Entry) -> Result<Body> {
@@ -459,7 +432,8 @@ impl Explainer<'_> {
             // Gaps in surviving files are reported only when they are the sole evidence left.
             body.diff.evidence_gaps.truncate(known_gaps);
         }
-        let signature = &approval.signatures[0];
+        let signatures = &approval.signatures;
+        let webauthn = signatures.iter().all(|s| s.algorithm == "webauthn-es256");
         let mut decision = Object::default();
         decision
             .set("verdict", verdict)
@@ -470,8 +444,15 @@ impl Explainer<'_> {
             .maybe("targetStatus", target_status)
             .maybe("comment", manifest.comment.as_deref())
             .set("approverIds", author_ids(approval))
-            .set("algorithm", signature.algorithm.as_str())
-            .set("deviceBound", signature.device_bound)
+            .set(
+                "algorithm",
+                if webauthn {
+                    "webauthn-es256"
+                } else {
+                    "ed25519"
+                },
+            )
+            .set("deviceBound", signatures.iter().all(|s| s.device_bound))
             .maybe("survivingRef", surviving);
         body.extra.set("decision", decision.0);
         Ok(body)

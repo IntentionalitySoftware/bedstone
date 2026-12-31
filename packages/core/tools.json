@@ -448,11 +448,43 @@
         },
         "kindRoles": {
           "type": "object",
-          "additionalProperties": {
-            "type": "array",
-            "minItems": 1,
-            "items": {
-              "$ref": "#/$defs/Role"
+          "description": "Roles allowed to sign each of these kinds. Inception, policy, commit, and promote have their own policy fields and are refused here.",
+          "additionalProperties": false,
+          "properties": {
+            "stage": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/Role"
+              }
+            },
+            "ticket_delta": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/Role"
+              }
+            },
+            "note": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/Role"
+              }
+            },
+            "alert": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/Role"
+              }
+            },
+            "approval": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/Role"
+              }
             }
           }
         },
@@ -1299,6 +1331,7 @@
         },
         "ttl_ms": {
           "type": "integer",
+          "description": "The stage expires at signed_at + ttl_ms. A promote signed at or after that time fails with BindingMismatch.",
           "minimum": 1
         },
         "target_ref": {
@@ -1899,17 +1932,24 @@
       "required": [
         "bedstoneId",
         "ready",
+        "rejected",
         "stageDigest",
         "targetRef",
         "missingScopes",
-        "gates"
+        "gates",
+        "ungatedRejectionDigests"
       ],
       "properties": {
         "bedstoneId": {
           "$ref": "#/$defs/BedstoneId"
         },
         "ready": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "Every applicable gate is satisfied and the stage is not rejected. Says nothing about expiry or the ref head."
+        },
+        "rejected": {
+          "type": "boolean",
+          "description": "An unsatisfied gate, or a stage no gate applies to, has an active rejection."
         },
         "stageDigest": {
           "$ref": "#/$defs/Sha256Hex"
@@ -1927,6 +1967,13 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/StageGateStatus"
+          }
+        },
+        "ungatedRejectionDigests": {
+          "type": "array",
+          "description": "Active rejections of a stage no gate applies to, in log order. Empty when gates apply.",
+          "items": {
+            "$ref": "#/$defs/Sha256Hex"
           }
         }
       }
@@ -2936,6 +2983,7 @@
           },
           "ttl_ms": {
             "type": "integer",
+            "description": "The stage expires at signed_at + ttl_ms. A promote signed at or after that time fails with BindingMismatch.",
             "minimum": 1
           },
           "target_ref": {
@@ -2978,7 +3026,7 @@
     },
     {
       "name": "bedstone_promote_stage",
-      "description": "Promote a verified stage_digest onto a committed ref with parent-head CAS, causal monotonicity (promote.signed_at >= stage.signed_at), optional explicit approval_digests for scoped approval gates or approval-backed quorum, and promoter/executor authorization.",
+      "description": "Promote a verified stage_digest onto a committed ref with parent-head CAS, causal monotonicity (promote.signed_at >= stage.signed_at), optional explicit approval_digests for scoped approval gates or approval-backed quorum, and promoter/executor authorization. Each stage can be promoted once, before signed_at + ttl_ms; otherwise the promote fails with BindingMismatch. An active rejection fails with QuorumNotMet.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
