@@ -23,6 +23,6 @@ Bedstone v0.2.0 is MIT-licensed, written in plain strict ESM TypeScript for Node
 ## Machine-Readable Schemas & Source
 
 - [Bedstone v0.2.0 Tool Catalog JSON Schema](https://bedstone.dev/schemas/tools-v0.json): Draft 2020-12 JSON Schema covering all 17 operations and 72 signed manifest and contract definitions.
-- [Language-Agnostic Conformance Suite (conformance/v0.2/)](https://github.com/IntentionalitySoftware/bedstone/tree/main/conformance/v0.2): 60 normative protocol vectors across 35 static NDJSON fixtures for independent TypeScript, Rust, or Go implementations.
+- [Language-Agnostic Conformance Suite (conformance/v0.2/)](https://github.com/IntentionalitySoftware/bedstone/tree/main/conformance/v0.2): 60 normative protocol vectors across 36 static NDJSON fixtures for independent TypeScript, Rust, or Go implementations.
 - [GitHub Repository](https://github.com/IntentionalitySoftware/bedstone): Source code for `@bedstone/core`, `@bedstone/cloudflare`, and `@bedstone/cli` (MIT licensed).
 - [Security Policy & Threat Model (SECURITY.md)](https://github.com/IntentionalitySoftware/bedstone/blob/main/SECURITY.md): Formal threat model, cryptographic invariants, checkpoint anti-rollback guarantees, and security reporting.

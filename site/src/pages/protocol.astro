@@ -169,7 +169,8 @@ const checkpointExample = `{
       </li>
       <li>
         <strong><code>webauthn-es256</code>:</strong> Verifies ECDSA P-256 WebAuthn assertions
-        (both DER and IEEE P1363 encodings) bound to the repository's <code>rp_id</code>,
+        (strict ASN.1 DER signatures only; raw IEEE P1363 signatures are rejected with
+        <code>InvalidManifest</code>) bound to the repository's <code>rp_id</code>,
         <code>allowed_origins</code>, and exact <code>artifact_digest</code> challenge. Always
         enforces <code>UP = 1</code> and <code>UV = 1</code> (user presence &amp; biometric/PIN user
         verification; otherwise <code>UserVerificationRequired</code>), and enforces
@@ -374,10 +375,11 @@ const checkpointExample = `{
       </li>
       <li>
         <strong>Language-agnostic conformance suite (<code>conformance/v0.2/</code>):</strong>
-        Ships <strong>60 normative vectors</strong> across <strong>35 static NDJSON fixtures</strong>
+        Ships <strong>60 normative vectors</strong> across <strong>36 static NDJSON fixtures</strong>
         covering <code>verify</code> (25), <code>gates</code> (6), <code>explain</code> (24),
         <code>checkpoint</code> (4), and enriched <code>promote_error</code> (1), verified on every
-        CI run via <code>pnpm test:conformance</code> across Node 24+ and Bun.
+        CI run via <code>pnpm test:conformance</code> across Node 24+ and Bun, and by the independent Rust
+        verifier.
       </li>
     </ul>
   </section>

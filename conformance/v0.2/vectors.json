@@ -1699,14 +1699,14 @@
     {
       "id": "neg-emergency-revocation-gate-lockout",
       "category": "verify",
-      "description": "Steward emergency revocation locking out an active approval gate fails closed",
+      "description": "Steward emergency revocation of a gate's only approver fails closed when it drops the gate to keep the policy valid",
       "fixture": "fixtures/neg-emergency-revocation-gate-lockout.ndjson",
       "input": {
         "mode": "offline"
       },
       "expected": {
         "ok": false,
-        "errorCode": "InvalidManifest"
+        "errorCode": "InsufficientRole"
       }
     },
     {

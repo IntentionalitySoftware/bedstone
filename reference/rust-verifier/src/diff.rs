@@ -8,11 +8,16 @@ use crate::bundle::Blobs;
 use crate::digest::sha256_hex;
 use crate::error::{Code, Result, ensure};
 use crate::jcs::{canonicalize, sorted_keys, utf16_cmp};
+use crate::json_inspect::inspect_json;
 use crate::manifest::{FileEntry, Tree};
 use crate::state::changed_paths;
 
 const MAX_JSON_DEPTH: usize = 32;
+/// Arrays longer than this are reported as one change instead of index by index.
+const MAX_INDEXED_ARRAY: usize = 64;
 const CONTEXT_LINES: usize = 3;
+/// An absent side counts as this mode, so only other modes on added or removed files are reported.
+const REGULAR_FILE_MODE: &str = "100644";
 
 #[derive(Clone, Copy, Debug)]
 pub struct Bounds {
@@ -63,23 +68,17 @@ pub fn load(
         if entry.size > bounds.max_json_bytes {
             return Ok(Content::Omitted("oversized"));
         }
-        if let Ok(value) = serde_json::from_str::<Value>(text) {
-            if depth(&value) > MAX_JSON_DEPTH {
+        if let Some(inspection) = inspect_json(text) {
+            if inspection.depth > MAX_JSON_DEPTH {
                 return Ok(Content::Omitted("oversized"));
             }
-            return Ok(Content::Json(normalize(value), text.to_owned()));
+            if inspection.lossless {
+                let value = serde_json::from_str(text).expect("lossless JSON parses");
+                return Ok(Content::Json(normalize(value), text.to_owned()));
+            }
         }
     }
     Ok(Content::Text(text.to_owned()))
-}
-
-/// Depth of the deepest value, counting the root as 0.
-fn depth(value: &Value) -> usize {
-    match value {
-        Value::Array(items) => items.iter().map(|v| 1 + depth(v)).max().unwrap_or(0),
-        Value::Object(map) => map.values().map(|v| 1 + depth(v)).max().unwrap_or(0),
-        _ => 0,
-    }
 }
 
 /// Reduces every number to its canonical double, so `1.0` and `1` compare equal.
@@ -121,9 +120,6 @@ pub fn diff_trees(
         }
         let old = before.and_then(|t| t.get(path));
         let new = after.and_then(|t| t.get(path));
-        let old_content = old.map(|e| load(path, e, blobs, bounds)).transpose()?;
-        let new_content = new.map(|e| load(path, e, blobs, bounds)).transpose()?;
-
         let mut base = Map::from_iter([("path".to_owned(), json!(path))]);
         if let Some(entry) = old {
             base.insert("beforeSha256".to_owned(), json!(entry.sha256));
@@ -131,6 +127,25 @@ pub fn diff_trees(
         if let Some(entry) = new {
             base.insert("afterSha256".to_owned(), json!(entry.sha256));
         }
+        let mode = |entry: Option<&FileEntry>| {
+            entry.map_or(REGULAR_FILE_MODE.to_owned(), |e| e.mode.clone())
+        };
+        if mode(old) != mode(new) {
+            for (name, entry) in [("beforeMode", old), ("afterMode", new)] {
+                if let Some(entry) = entry {
+                    base.insert(name.to_owned(), json!(entry.mode));
+                }
+            }
+        }
+        if let (Some(old), Some(new)) = (old, new)
+            && (&old.sha256, old.size) == (&new.sha256, new.size)
+        {
+            diff.changes.push(Value::Object(base));
+            continue;
+        }
+        let old_content = old.map(|e| load(path, e, blobs, bounds)).transpose()?;
+        let new_content = new.map(|e| load(path, e, blobs, bounds)).transpose()?;
+
         let mut emit = |members: Vec<(&str, Value)>| {
             if diff.changes.len() >= bounds.max_changes {
                 diff.truncated = true;
@@ -160,8 +175,7 @@ pub fn diff_trees(
                     "path": path,
                     "sha256": entry.sha256,
                     "message": format!(
-                        "Blob content for {} was omitted in metadata-only view; only file hashes are reported.",
-                        json!(path)
+                        "Blob content for \"{path}\" was omitted in metadata-only view; only file hashes are reported."
                     ),
                 }));
             }
@@ -191,9 +205,15 @@ pub fn diff_trees(
                     _ => String::new(),
                 };
                 let patch = text_patch(&text(&old_content), &text(&new_content));
+                // JSON files with equal values are limited only by the patch and `max_json_bytes`.
+                let both_json = matches!(
+                    (&old_content, &new_content),
+                    (Some(Content::Json(..)), Some(Content::Json(..)))
+                );
                 let largest = [old, new]
                     .into_iter()
                     .flatten()
+                    .filter(|_| !both_json)
                     .map(|e| e.size)
                     .max()
                     .unwrap_or(0);
@@ -239,7 +259,9 @@ fn diff_json(
                 );
             }
         }
-        (Some(Value::Array(old)), Some(Value::Array(new))) => {
+        (Some(Value::Array(old)), Some(Value::Array(new)))
+            if old.len().max(new.len()) <= MAX_INDEXED_ARRAY =>
+        {
             for i in 0..old.len().max(new.len()) {
                 diff_json(old.get(i), new.get(i), format!("{pointer}/{i}"), out);
             }

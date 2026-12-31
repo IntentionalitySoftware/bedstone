@@ -24,6 +24,7 @@ import {
   type CliIo,
   type CliRunResult,
 } from "./io.js";
+import { escapeTerminalText } from "./terminal.js";
 
 export const CLI_VERSION = "0.2.0";
 
@@ -217,7 +218,7 @@ export async function runCli(
     if (rawStdout !== undefined) {
       io.writeStdout(rawStdout);
     } else {
-      io.writeStdout(human + "\n");
+      io.writeStdout(escapeTerminalText(human) + "\n");
     }
     return {
       exitCode: 0,

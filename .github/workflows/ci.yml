@@ -70,3 +70,33 @@ jobs:
 
       - name: Typecheck evals & run bounded fuzz smoke suite (<5s)
         run: pnpm evals:typecheck && pnpm fuzz:smoke
+
+  rust:
+    name: Rust Reference Verifier
+    runs-on: ubuntu-latest
+    env:
+      RUST_TOOLCHAIN: "1.99.0"
+      MANIFEST: reference/rust-verifier/Cargo.toml
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Cache Cargo dependencies and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            reference/rust-verifier/target
+          key: cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('reference/rust-verifier/Cargo.lock') }}
+
+      - name: Test (including all conformance/v0.2 vectors)
+        run: cargo test --locked --manifest-path "$MANIFEST"
+
+      - name: Clippy
+        run: cargo clippy --locked --manifest-path "$MANIFEST" --all-targets -- -D warnings

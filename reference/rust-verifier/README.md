@@ -21,6 +21,8 @@ cargo run --manifest-path reference/rust-verifier/Cargo.toml -- conformance/v0.2
 
 The conformance test reads `vectors.json` directly and compares each complete result, including digests, error codes, and `explain` payloads. It skips only `terminalMustContain`, which checks the TypeScript CLI's terminal rendering.
 
+`tests/regressions` holds more vectors in the same format. `packages/core/test/explain-regressions.test.ts` runs them against `@bedstone/core`, so both implementations must give the same answers.
+
 ## Layout
 
 | Module | Responsibility |
@@ -32,17 +34,13 @@ The conformance test reads `vectors.json` directly and compares each complete re
 | `state` | Log replay and rules V0–V6, including delegation and emergency revocation |
 | `gates` | Approval gate evaluation |
 | `checkpoint` | Signed checkpoints and client pins |
+| `json_inspect` | Detects JSON that parsing would alter |
 | `diff`, `explain` | Bounded diffs and `explain` results |
 | `vector` | Maps conformance vectors onto the API |
 
 ## Known differences
 
-Two kinds of JSON file produce a different `explain` diff here than in `@bedstone/core`. Neither affects whether a repository verifies.
-
-- A number too large for a double, such as `1e999`: core reports it as `null`.
-- An unpaired surrogate escape, such as `"\ud800"`: core copies it into the result, which strict JSON parsers then reject.
-
-This verifier shows a text patch in both cases.
+If a stage is promoted twice, `explain` describes the first promotion here and the latest one in `@bedstone/core`. The protocol does not yet say whether a second promotion is allowed.
 
 An artifact with more than one fault can also fail with a different error code, because the order of some checks is unspecified.
 

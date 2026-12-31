@@ -12,6 +12,7 @@ import type {
   VerifiedRepoState,
 } from "@bedstone/core";
 import { canonicalizeJcs, sha256Hex, utf8Encode } from "@bedstone/core";
+import { escapeTerminalLine } from "./terminal.js";
 
 export interface CliIo {
   readonly cwd: string;
@@ -217,7 +218,7 @@ export function formatBedstoneErrorHuman(error: BedstoneError): string {
       }
     }
   }
-  return parts.join("\n");
+  return parts.map(escapeTerminalLine).join("\n");
 }
 
 export function getTreeAtArtifact(

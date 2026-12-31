@@ -8,6 +8,7 @@ pub mod error;
 pub mod explain;
 pub mod gates;
 pub mod jcs;
+mod json_inspect;
 pub mod keys;
 pub mod manifest;
 pub mod signature;

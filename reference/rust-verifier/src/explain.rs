@@ -118,44 +118,50 @@ pub fn explain(state: &State, input: &ExplainInput<'_>) -> Result<Value> {
 }
 
 /// Resolves an exact digest, then an exact ref, then an unambiguous digest prefix.
+/// A ref name that is also a prefix of another artifact's digest is ambiguous, and a full-length
+/// digest never names a ref.
 fn resolve<'a>(state: &'a State, subject: &'a str) -> Result<(&'a Entry, Option<&'a str>)> {
     ensure(
-        !subject.is_empty(),
+        !subject.trim().is_empty(),
         Code::InvalidManifest,
         "subject is empty",
     )?;
     if let Some(entry) = state.get(subject) {
         return Ok((entry, None));
     }
-    if let Some(head) = state.refs.get(subject) {
+    let is_hex = subject
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let mut matches = state
+        .entries()
+        .iter()
+        .filter(|e| is_hex && (4..=63).contains(&subject.len()) && e.digest.starts_with(subject));
+    let reference = state
+        .refs
+        .get(subject)
+        .filter(|_| !(is_hex && subject.len() == 64));
+    if let Some(head) = reference {
+        ensure(
+            !matches.any(|e| e.digest != *head),
+            Code::InvalidManifest,
+            format!("{subject} is both a ref name and a prefix of another digest"),
+        )?;
         return Ok((
             state.get(head).expect("refs name logged artifacts"),
             Some(subject),
         ));
     }
-    let is_prefix =
-        (4..=63).contains(&subject.len()) && subject.bytes().all(|b| b.is_ascii_hexdigit());
-    if is_prefix {
-        let prefix = subject.to_ascii_lowercase();
-        let mut matches = state
-            .entries()
-            .iter()
-            .filter(|e| e.digest.starts_with(&prefix));
-        match (matches.next(), matches.next()) {
-            (Some(entry), None) => return Ok((entry, None)),
-            (Some(_), Some(_)) => {
-                return err(
-                    Code::InvalidManifest,
-                    format!("digest prefix {subject} is ambiguous"),
-                );
-            }
-            _ => {}
-        }
+    match (matches.next(), matches.next()) {
+        (Some(entry), None) => Ok((entry, None)),
+        (Some(_), Some(_)) => err(
+            Code::InvalidManifest,
+            format!("digest prefix {subject} is ambiguous"),
+        ),
+        _ => err(
+            Code::BindingMismatch,
+            format!("{subject} is not in verified history"),
+        ),
     }
-    err(
-        Code::BindingMismatch,
-        format!("{subject} is not in verified history"),
-    )
 }
 
 fn author_ids(entry: &Entry) -> Vec<&str> {
@@ -274,7 +280,7 @@ impl Explainer<'_> {
             ("superseded", restage())
         } else if expired {
             ("expired", restage())
-        } else if head != Some(base) {
+        } else if head.is_some_and(|head| head != base) {
             ("head_advanced", restage())
         } else if self.rejected(policy, stage, &evaluation) {
             ("rejected", Vec::new())
@@ -471,11 +477,16 @@ impl Explainer<'_> {
         Ok(body)
     }
 
-    /// Shows the files that remain at the head of `reference`, noting any gaps in `diff`.
+    /// Shows the files that remain at the head of `reference`, or of `main` if it does not exist,
+    /// noting any gaps in `diff`.
     fn surviving_ref(&self, reference: &str, diff: &mut Diff) -> Result<Option<Value>> {
-        let Some(head) = self
-            .state
-            .refs
+        let refs = &self.state.refs;
+        let reference = if refs.contains_key(reference) {
+            reference
+        } else {
+            "main"
+        };
+        let Some(head) = refs
             .get(reference)
             .and_then(|digest| self.state.get(digest))
         else {
@@ -506,9 +517,7 @@ impl Explainer<'_> {
                             "path": path,
                             "sha256": entry.sha256,
                             "message": format!(
-                                "Surviving file {} on ref {} was omitted in metadata-only view; only its hash is reported.",
-                                json!(path),
-                                json!(reference)
+                                "Surviving file \"{path}\" on ref \"{reference}\" was omitted in metadata-only view; only its hash is reported."
                             ),
                         }));
                     }
@@ -552,7 +561,8 @@ impl Explainer<'_> {
                 body.diff = self.diff_from(None, entry)?;
                 details
                     .maybe("rpId", manifest.rp_id.as_deref())
-                    .maybe("allowedOrigins", manifest.allowed_origins.clone());
+                    .maybe("allowedOrigins", manifest.allowed_origins.clone())
+                    .maybe("metadata", manifest.metadata.as_ref().map(|m| json!(m)));
                 self.policy_details(entry, &mut details);
             }
             _ => {
@@ -562,7 +572,7 @@ impl Explainer<'_> {
                 let revoked: Vec<&str> = policy
                     .signers
                     .values()
-                    .filter(|s| s.revoked)
+                    .filter(|s| s.revoked || s.revoked_at.is_some())
                     .map(|s| s.id.as_str())
                     .collect();
                 details
@@ -571,6 +581,9 @@ impl Explainer<'_> {
                     .maybe("reason", manifest.reason.as_deref())
                     .set("revokedSignerIds", revoked);
                 self.policy_details(entry, &mut details);
+                for name in ["approvalGateExecutorRoles", "checkpointPolicy"] {
+                    details.maybe(name, entry.raw_policy.get(name).cloned());
+                }
             }
         }
         body.extra.set("details", details.0);
@@ -595,8 +608,7 @@ impl Explainer<'_> {
                 raw.get("approvalGates")
                     .cloned()
                     .unwrap_or_else(|| json!([])),
-            )
-            .maybe("checkpointPolicy", raw.get("checkpointPolicy").cloned());
+            );
     }
 
     fn record(&self, entry: &Entry) -> Body {
@@ -615,7 +627,7 @@ impl Explainer<'_> {
             Kind::Alert => {
                 let resolves =
                     |e: &&Entry| e.manifest.resolves_alert.as_deref() == Some(&entry.digest);
-                let resolution = self.state.entries().iter().find(resolves);
+                let resolution = self.state.entries().iter().rev().find(resolves);
                 status = if resolution.is_some() {
                     "resolved"
                 } else {
@@ -670,11 +682,13 @@ impl Explainer<'_> {
     }
 }
 
-/// Whether a later stage reuses this stage's `stage_id`.
+/// Whether a competing stage was promoted from the same base onto a ref this stage could land on.
 fn superseded(state: &State, stage: &Entry) -> bool {
+    let target = &stage.manifest.target_ref;
     state.entries().iter().any(|other| {
         other.seq > stage.seq
-            && other.manifest.kind == Kind::Stage
-            && other.manifest.stage_id == stage.manifest.stage_id
+            && other.manifest.kind == Kind::Promote
+            && other.manifest.parents.first() == stage.manifest.base_commit.as_ref()
+            && (target.is_none() || *target == other.manifest.reference)
     })
 }

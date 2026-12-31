@@ -1,6 +1,7 @@
 import { extractApprovalAssurance } from "./crypto.js";
 import { diffTrees } from "./diff.js";
 import { compareUtf16CodeUnits, sha256Hex, utf8Decode, utf8Encode } from "./jcs.js";
+import { inspectJson } from "./json-inspect.js";
 import { createWebCryptoPort, type BlobStorePort, type CryptoPort } from "./ports.js";
 import { err, ok, type BedstoneError, type Result } from "./result.js";
 import type {
@@ -23,6 +24,8 @@ export const DEFAULT_EXPLAIN_MAX_TEXT_PATCH_BYTES = 16_384 as const;
 export const MAX_EXPLAIN_JSON_DEPTH = 32 as const;
 const MAX_ARRAY_INDEX_DIFF_LENGTH = 64 as const;
 const TEXT_DIFF_CONTEXT_LINES = 3 as const;
+/** An absent side of a change counts as this mode, so only other modes on added or removed files are reported. */
+const REGULAR_FILE_MODE = "100644" as const;
 
 export type ExplainSource = "local" | "bundle" | "remote";
 export type ExplainCheckpointStatus = "verified" | "absent" | "present_unverified";
@@ -100,6 +103,8 @@ export interface ExplainChange {
   readonly after?: unknown;
   readonly beforeSha256?: string;
   readonly afterSha256?: string;
+  readonly beforeMode?: string;
+  readonly afterMode?: string;
   readonly patch?: string;
   readonly omittedReason?: ExplainOmittedReason;
 }
@@ -328,8 +333,19 @@ function resolveSubject(
   if (exactEntry !== undefined) {
     return ok({ entry: exactEntry });
   }
-  const refHead = getOwn(state.refs, subject);
+  const prefixMatches = /^[0-9a-f]{4,63}$/.test(subject)
+    ? state.artifacts.filter((item) => item.digest.startsWith(subject))
+    : [];
+  // A full-length digest never names a ref, so a ref cannot stand in for an absent artifact.
+  const refHead = /^[0-9a-f]{64}$/.test(subject) ? undefined : getOwn(state.refs, subject);
   if (refHead !== undefined) {
+    if (prefixMatches.some((item) => item.digest !== refHead)) {
+      return err({
+        code: "InvalidManifest",
+        message: `Ambiguous subject "${subject}" is both a ref name and a prefix of another artifact digest; pass a full 64-hex digest`,
+        path: "subject",
+      });
+    }
     const headEntry = getOwn(state.artifactByDigest, refHead);
     if (headEntry === undefined) {
       return err({
@@ -341,23 +357,15 @@ function resolveSubject(
     }
     return ok({ entry: headEntry, requestedRef: subject });
   }
-  if (/^[0-9a-f]{4,63}$/.test(subject)) {
-    const matches: VerifiedArtifactEntry[] = [];
-    for (const item of state.artifacts) {
-      if (item.digest.startsWith(subject)) {
-        matches.push(item);
-      }
-    }
-    if (matches.length === 1) {
-      return ok({ entry: matches[0]! });
-    }
-    if (matches.length > 1) {
-      return err({
-        code: "InvalidManifest",
-        message: `Ambiguous digest prefix "${subject}" matches ${matches.length} artifacts`,
-        path: "subject",
-      });
-    }
+  if (prefixMatches.length === 1) {
+    return ok({ entry: prefixMatches[0]! });
+  }
+  if (prefixMatches.length > 1) {
+    return err({
+      code: "InvalidManifest",
+      message: `Ambiguous digest prefix "${subject}" matches ${prefixMatches.length} artifacts`,
+      path: "subject",
+    });
   }
   return err({
     code: "BindingMismatch",
@@ -387,31 +395,6 @@ function decodeUtf8TextIfNotBinary(bytes: Uint8Array): string | null {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function measureJsonDepth(value: unknown, depth = 0): number {
-  if (depth > MAX_EXPLAIN_JSON_DEPTH) {
-    return depth;
-  }
-  if (Array.isArray(value)) {
-    let maxD = depth;
-    for (let i = 0; i < value.length; i++) {
-      const childD = measureJsonDepth(value[i], depth + 1);
-      if (childD > maxD) maxD = childD;
-      if (maxD > MAX_EXPLAIN_JSON_DEPTH) return maxD;
-    }
-    return maxD;
-  }
-  if (isPlainObject(value)) {
-    let maxD = depth;
-    for (const k of Object.keys(value)) {
-      const childD = measureJsonDepth(value[k], depth + 1);
-      if (childD > maxD) maxD = childD;
-      if (maxD > MAX_EXPLAIN_JSON_DEPTH) return maxD;
-    }
-    return maxD;
-  }
-  return depth;
 }
 
 function jsonDeepEqual(a: unknown, b: unknown): boolean {
@@ -450,13 +433,31 @@ function escapeJsonPointerToken(token: string): string {
   return token.replace(/~/g, "~0").replace(/\//g, "~1");
 }
 
+type ChangeSideFields = Pick<
+  ExplainChange,
+  "beforeSha256" | "afterSha256" | "beforeMode" | "afterMode"
+>;
+
+function describeChangeSides(
+  before: FileEntry | undefined,
+  after: FileEntry | undefined,
+): ChangeSideFields {
+  const modeChanged =
+    (before?.mode ?? REGULAR_FILE_MODE) !== (after?.mode ?? REGULAR_FILE_MODE);
+  return {
+    ...(before !== undefined ? { beforeSha256: before.sha256 } : {}),
+    ...(after !== undefined ? { afterSha256: after.sha256 } : {}),
+    ...(modeChanged && before !== undefined ? { beforeMode: before.mode } : {}),
+    ...(modeChanged && after !== undefined ? { afterMode: after.mode } : {}),
+  };
+}
+
 function collectJsonPointerDiffs(
   path: string,
   pointer: string,
   before: unknown,
   after: unknown,
-  beforeSha256: string,
-  afterSha256: string,
+  sideFields: ChangeSideFields,
   depth: number,
   maxChanges: number,
   out: ExplainChange[],
@@ -484,8 +485,7 @@ function collectJsonPointerDiffs(
           path,
           pointer: childPointer,
           before: before[k],
-          beforeSha256,
-          afterSha256,
+          ...sideFields,
         });
       } else if (!hasBefore && hasAfter) {
         if (out.length >= maxChanges) {
@@ -495,8 +495,7 @@ function collectJsonPointerDiffs(
           path,
           pointer: childPointer,
           after: after[k],
-          beforeSha256,
-          afterSha256,
+          ...sideFields,
         });
       } else if (hasBefore && hasAfter) {
         const sub = collectJsonPointerDiffs(
@@ -504,8 +503,7 @@ function collectJsonPointerDiffs(
           childPointer,
           before[k],
           after[k],
-          beforeSha256,
-          afterSha256,
+          sideFields,
           depth + 1,
           maxChanges,
           out,
@@ -535,8 +533,7 @@ function collectJsonPointerDiffs(
           path,
           pointer: childPointer,
           before: before[i],
-          beforeSha256,
-          afterSha256,
+          ...sideFields,
         });
       } else if (i >= before.length) {
         if (out.length >= maxChanges) {
@@ -546,8 +543,7 @@ function collectJsonPointerDiffs(
           path,
           pointer: childPointer,
           after: after[i],
-          beforeSha256,
-          afterSha256,
+          ...sideFields,
         });
       } else {
         const sub = collectJsonPointerDiffs(
@@ -555,8 +551,7 @@ function collectJsonPointerDiffs(
           childPointer,
           before[i],
           after[i],
-          beforeSha256,
-          afterSha256,
+          sideFields,
           depth + 1,
           maxChanges,
           out,
@@ -577,8 +572,7 @@ function collectJsonPointerDiffs(
     pointer,
     before,
     after,
-    beforeSha256,
-    afterSha256,
+    ...sideFields,
   });
   return { truncated: false };
 }
@@ -660,8 +654,12 @@ function tryParseBoundedJson(
   } catch {
     return { ok: false };
   }
-  if (measureJsonDepth(parsed) > MAX_EXPLAIN_JSON_DEPTH) {
+  const { depth, lossless } = inspectJson(text);
+  if (depth > MAX_EXPLAIN_JSON_DEPTH) {
     return { ok: false, oversized: true };
+  }
+  if (!lossless) {
+    return { ok: false };
   }
   return { ok: true, value: parsed };
 }
@@ -695,12 +693,16 @@ async function computeBoundedChanges(
       break;
     }
 
-    const beforeSha256 = entry.before?.sha256;
-    const afterSha256 = entry.after?.sha256;
-    const shaFields = {
-      ...(beforeSha256 !== undefined ? { beforeSha256 } : {}),
-      ...(afterSha256 !== undefined ? { afterSha256 } : {}),
-    };
+    const sideFields = describeChangeSides(entry.before, entry.after);
+    if (
+      entry.before !== undefined &&
+      entry.after !== undefined &&
+      entry.before.sha256 === entry.after.sha256 &&
+      entry.before.size === entry.after.size
+    ) {
+      changes.push({ path: entry.path, ...sideFields });
+      continue;
+    }
 
     const beforeBlobRes = entry.before
       ? await loadVerifiedBlob(entry.path, entry.before, blobs, metadataOnly, cryptoPort)
@@ -721,10 +723,10 @@ async function computeBoundedChanges(
     if (beforeMissing || afterMissing) {
       changes.push({
         path: entry.path,
-        ...shaFields,
+        ...sideFields,
         omittedReason: "blob_unavailable",
       });
-      const missingSha = afterMissing ? afterSha256 : beforeSha256;
+      const missingSha = afterMissing ? entry.after?.sha256 : entry.before?.sha256;
       evidenceGaps.push({
         code: "blob_unavailable",
         path: entry.path,
@@ -745,7 +747,7 @@ async function computeBoundedChanges(
     if (isBinary) {
       changes.push({
         path: entry.path,
-        ...shaFields,
+        ...sideFields,
         omittedReason: "binary",
       });
       continue;
@@ -759,7 +761,7 @@ async function computeBoundedChanges(
       if (jsonTooLarge) {
         changes.push({
           path: entry.path,
-          ...shaFields,
+          ...sideFields,
           omittedReason: "oversized",
         });
         truncated = true;
@@ -775,7 +777,7 @@ async function computeBoundedChanges(
       ) {
         changes.push({
           path: entry.path,
-          ...shaFields,
+          ...sideFields,
           omittedReason: "oversized",
         });
         truncated = true;
@@ -797,14 +799,14 @@ async function computeBoundedChanges(
               if (patch === null) {
                 changes.push({
                   path: entry.path,
-                  ...shaFields,
+                  ...sideFields,
                   omittedReason: "oversized",
                 });
                 truncated = true;
               } else {
                 changes.push({
                   path: entry.path,
-                  ...shaFields,
+                  ...sideFields,
                   patch,
                 });
               }
@@ -814,7 +816,7 @@ async function computeBoundedChanges(
                 pointer: "",
                 before: parsedBefore.value,
                 after: parsedAfter.value,
-                ...shaFields,
+                ...sideFields,
               });
             }
           } else {
@@ -823,8 +825,7 @@ async function computeBoundedChanges(
               "",
               parsedBefore.value,
               parsedAfter.value,
-              beforeSha256!,
-              afterSha256!,
+              sideFields,
               0,
               bounds.maxChanges,
               changes,
@@ -841,7 +842,7 @@ async function computeBoundedChanges(
             path: entry.path,
             pointer: "",
             after: parsedAfter.value,
-            ...shaFields,
+            ...sideFields,
           });
           continue;
         }
@@ -850,12 +851,12 @@ async function computeBoundedChanges(
             path: entry.path,
             pointer: "",
             before: parsedBefore.value,
-            ...shaFields,
+            ...sideFields,
           });
           continue;
         }
       }
-      // Invalid JSON syntax in a .json file falls through cleanly to bounded UTF-8 text patch
+      // JSON that does not parse, or that parsing would alter, falls through to a bounded text patch
     }
 
     const textTooLarge =
@@ -864,7 +865,7 @@ async function computeBoundedChanges(
     if (textTooLarge) {
       changes.push({
         path: entry.path,
-        ...shaFields,
+        ...sideFields,
         omittedReason: "oversized",
       });
       truncated = true;
@@ -879,14 +880,14 @@ async function computeBoundedChanges(
     if (patch === null) {
       changes.push({
         path: entry.path,
-        ...shaFields,
+        ...sideFields,
         omittedReason: "oversized",
       });
       truncated = true;
     } else {
       changes.push({
         path: entry.path,
-        ...shaFields,
+        ...sideFields,
         patch,
       });
     }
@@ -1338,10 +1339,9 @@ export async function explainArtifact(
         status = "expired";
         nextActions =
           head !== undefined ? [{ kind: "restage", ref: targetRef, head }] : [];
-      } else if (!headMatchesBase) {
+      } else if (head !== undefined && !headMatchesBase) {
         status = "head_advanced";
-        nextActions =
-          head !== undefined ? [{ kind: "restage", ref: targetRef, head }] : [];
+        nextActions = [{ kind: "restage", ref: targetRef, head }];
       } else if (
         gateRes.value.hasActiveGateRejection ||
         gateRes.value.hasActiveUngatedRejection
@@ -1527,7 +1527,7 @@ export async function explainArtifact(
         headMatchesBase = subExplain.value.basis.headMatchesBase;
         stagePolicy = subExplain.value.basis.stagePolicy;
         evaluatedPolicy = subExplain.value.basis.evaluatedPolicy;
-        head = subExplain.value.basis.head ?? head;
+        head = subExplain.value.basis.head;
         evidenceGaps.push(...subExplain.value.evidenceGaps);
         truncated = truncated || subExplain.value.truncated;
       }

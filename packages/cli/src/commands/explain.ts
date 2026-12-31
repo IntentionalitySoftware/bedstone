@@ -14,6 +14,7 @@ import {
 } from "@bedstone/core";
 import type { CliIo } from "../io.js";
 import { writeFileAtomicNoFollow } from "../keys.js";
+import { escapeTerminalLine } from "../terminal.js";
 import {
   loadRepoForRead,
   mergeGlobalOptions,
@@ -82,7 +83,16 @@ function formatChangeLine(
     }
     return lines;
   }
-  return [`    ${change.path}`];
+  return [];
+}
+
+function formatModeLine(change: ExplainChange): string | null {
+  if (change.beforeMode === undefined && change.afterMode === undefined) {
+    return null;
+  }
+  const contentNote =
+    change.beforeSha256 === change.afterSha256 ? " (content unchanged)" : "";
+  return `    ${change.path}: mode ${change.beforeMode ?? "(none)"} -> ${change.afterMode ?? "(none)"}${contentNote}`;
 }
 
 function formatNextActionLine(
@@ -109,6 +119,7 @@ function formatNextActionLine(
 
 /**
  * Pure terminal view renderer derived strictly from the `ExplainResult` JSON object.
+ * Every output line is escaped, so signed text cannot emit terminal control sequences or extra lines.
  */
 export function formatExplainHuman(result: ExplainResult): string {
   const { subject, basis } = result;
@@ -123,9 +134,11 @@ export function formatExplainHuman(result: ExplainResult): string {
   const targetRefLabel = subject.targetRef ?? subject.ref ?? "main";
   if (basis.evaluation === "open_stage") {
     const baseNote =
-      basis.headMatchesBase === true
-        ? `base matches head ${basis.head?.slice(0, 12) ?? ""}`
-        : `base ${basis.baseCommit?.slice(0, 12) ?? ""} differs from head ${basis.head?.slice(0, 12) ?? "(none)"}`;
+      basis.head === undefined
+        ? `new ref; base ${basis.baseCommit?.slice(0, 12) ?? ""}`
+        : basis.headMatchesBase === true
+          ? `base matches head ${basis.head.slice(0, 12)}`
+          : `base ${basis.baseCommit?.slice(0, 12) ?? ""} differs from head ${basis.head.slice(0, 12)}`;
     lines.push(`  target_ref:       ${targetRefLabel} (${baseNote})`);
   } else if (result.promotion !== undefined) {
     lines.push(`  resulting_ref:    ${result.promotion.resultingRef}`);
@@ -198,8 +211,12 @@ export function formatExplainHuman(result: ExplainResult): string {
     lines.push(
       `  changes (${result.changes.length}${result.truncated ? ", truncated" : ""}):`,
     );
+    let previousPath: string | undefined;
     for (const ch of result.changes) {
+      const modeLine = ch.path !== previousPath ? formatModeLine(ch) : null;
+      if (modeLine !== null) lines.push(modeLine);
       lines.push(...formatChangeLine(ch, showCurrentRefNote, targetRefLabel));
+      previousPath = ch.path;
     }
   } else if (basis.evaluation === "decision" && result.decision?.targetPresent === false) {
     lines.push("  changes:          (unknown — target unavailable)");
@@ -259,7 +276,7 @@ export function formatExplainHuman(result: ExplainResult): string {
     lines.push("  next_actions:     (none)");
   }
 
-  return lines.join("\n");
+  return lines.map(escapeTerminalLine).join("\n");
 }
 
 export async function runExplainCommand(

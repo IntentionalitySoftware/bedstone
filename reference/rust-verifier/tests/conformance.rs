@@ -1,17 +1,16 @@
-//! Runs every `conformance/v0.2` vector and compares complete results.
+//! Runs every `conformance/v0.2` vector, and the regression vectors shared with `@bedstone/core`,
+//! and compares complete results.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::Path;
 
 use bedstone_verifier::jcs::canonicalize;
 use bedstone_verifier::vector::evaluate;
 use serde_json::Value;
 
-const EXPECTED_VECTORS: usize = 60;
-
-#[test]
-fn all_vectors_pass() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../conformance/v0.2");
+/// Checks every vector in `directory` under the crate root and returns how many there are.
+fn run_suite(directory: &str) -> usize {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(directory);
     let suite: Value =
         serde_json::from_slice(&std::fs::read(root.join("vectors.json")).unwrap()).unwrap();
     assert_eq!(suite["schemaVersion"], 1);
@@ -49,5 +48,15 @@ fn all_vectors_pass() {
         failures.len(),
         failures.join("\n")
     );
-    assert_eq!(vectors.len(), EXPECTED_VECTORS);
+    vectors.len()
+}
+
+#[test]
+fn all_vectors_pass() {
+    assert_eq!(run_suite("../../conformance/v0.2"), 60);
+}
+
+#[test]
+fn regression_vectors_match_core() {
+    assert_eq!(run_suite("tests/regressions"), 16);
 }

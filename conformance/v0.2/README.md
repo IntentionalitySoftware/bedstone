@@ -49,13 +49,13 @@ Each entry in `vectors.json` has:
    - Enforce monotonic `checkpoint_version`, matching `prev_checkpoint_digest` on consecutive versions, `refs` ancestry, and prefix extension of log-ordered `permanent_non_branch_digest`.
 
 4. **Deterministic `explain` (`category: "explain"`, `schemaVersion: 1`):**
-   - **Subject resolution:** Resolve exact 64-hex artifact digest first; else exact mutable ref name (recording `subject.requestedRef`); else unambiguous 4–63 hex prefix; otherwise fail closed with `BindingMismatch` (or `InvalidManifest` if empty/ambiguous).
+   - **Subject resolution:** Resolve exact 64-hex artifact digest first; else exact mutable ref name (recording `subject.requestedRef`); else unambiguous 4–63 hex prefix; otherwise fail closed with `BindingMismatch` (or `InvalidManifest` if empty/ambiguous). A ref name that is also a prefix of another artifact's digest is ambiguous. A subject of 64 lowercase hex characters is always a digest, never a ref name.
    - **Trust anchor:** If `input.expectedId` is supplied and does not equal `state.bedstoneId`, fail closed with `DigestMismatch` (matching V0 inception identity pinning). Otherwise set `basis.expectedIdMatched = true` (or `null` if omitted).
    - **Open stage status precedence (deterministic):**
      1. `promoted` (evaluated as immutable `historical_promotion` using the promotion's governing policy at promotion time and `maxSeq = promote.seq`; `nextActions: []`)
      2. `superseded` -> `nextActions: [{ kind: "restage", ref, head }]`
      3. `expired` (`stage.ttlMs !== undefined && stage.signedAt + stage.ttlMs <= asOfMs`) -> `nextActions: [{ kind: "restage", ref, head }]`
-     4. `head_advanced` (`head !== stage.baseCommit`) -> `nextActions: [{ kind: "restage", ref, head }]`
+     4. `head_advanced` (the target ref exists and `head !== stage.baseCommit`) -> `nextActions: [{ kind: "restage", ref, head }]`
      5. `rejected` (unsatisfied gate with active rejection, or ungated stage with active rejection and insufficient approvals) -> `nextActions: []`
      6. `awaiting_approval` (one or more unsatisfied applicable gates) -> `nextActions: missingScopes.map(scope => ({ kind: "request_approval", scope }))`
      7. `ready_to_promote` -> `nextActions: [{ kind: "promote", stageDigest }]`
@@ -65,11 +65,12 @@ Each entry in `vectors.json` has:
      - Diff file paths in RFC 8785 UTF-16 code unit order.
      - Always verify blob byte length and SHA-256 against the verified `FileTree` entry before decoding; fail closed with `DigestMismatch` on mismatch.
      - Binary detection: a blob is binary iff it contains a `0x00` byte or fails strict UTF-8 decoding.
-     - JSON files (`*.json`, size `<= maxJsonBytes`, default 65,536 bytes, nesting depth `<= 32`): emit RFC 6901 JSON Pointer diffs (`~` -> `~0`, `/` -> `~1`) with object keys sorted by UTF-16 code units.
+     - JSON files (`*.json`, size `<= maxJsonBytes`, default 65,536 bytes, nesting depth `<= 32`): emit RFC 6901 JSON Pointer diffs (`~` -> `~0`, `/` -> `~1`) with object keys sorted by UTF-16 code units. Treat a file as text instead when parsing would alter it (see "JSON that parsing would alter" below).
+     - File modes: when a file's mode changes, emit `beforeMode` and `afterMode` on each of its changes. An absent side counts as `100644` and its member is omitted. A change of mode alone carries both hashes and modes, with no `pointer`, `patch`, or `omittedReason`.
      - UTF-8 text files (`<= maxTextPatchBytes`, default 16,384 bytes): emit a bounded unified hunk (`@@ -s,c +s,c @@`, up to 3 context lines) after trimming common prefix/suffix lines.
      - Unavailable/metadata-only blobs: emit `omittedReason: "blob_unavailable"` and a corresponding `evidenceGaps` entry.
      - Enforce `maxChanges` (default 256) and set `truncated: true` whenever any bound omits or caps output.
-   - **Terminal rendering:** Human-readable terminal views MUST be rendered strictly from the `ExplainResult` JSON object without querying external state.
+   - **Terminal rendering:** Human-readable terminal views MUST be rendered strictly from the `ExplainResult` JSON object without querying external state. Signed text is untrusted: views MUST escape C0 and C1 control characters, DEL, and Unicode bidirectional controls, so that no artifact can move the cursor, hide output, or forge a status line.
 
 5. **Enriched Promotion Errors (`category: "promote_error"`):**
    - Verify the base fixture, then verify `input.candidateArtifact` incrementally against the verified state.
@@ -159,7 +160,10 @@ All 60 vectors run in `offline` mode. `live` mode adds these checks against the 
 
 ### `explain`
 
-- A stage is `superseded` when a later stage in the log has the same `stage_id`.
+- A stage is `superseded` when a later promotion of another stage has this stage's `base_commit` as its first parent and lands on this stage's `target_ref`, or on any ref if the stage names none. Reusing a `stage_id` has no effect.
+- When the target ref does not exist yet, promotion creates it. `basis.head` is absent and `basis.headMatchesBase` is `false`, but the stage is not `head_advanced`. The remaining status rules apply as usual.
+- `decision.survivingRef` shows the target stage's ref, or `main` if that ref does not exist.
+- An alert's `resolvedByDigest` names the latest alert that resolves it. `revokedSignerIds` includes signers with a `revokedAt` in the future.
 - An artifact kind that carries no tree inherits the tree of its first parent. This decides the `before` side of a diff when `base_commit` names such an artifact.
 - `basis.policySignerIds` lists the signers of the governing policy artifact, not the signers registered in it.
 - `rejectionDigests` lists every active rejection in log order, including repeats by one signer. `approvalDigests` lists each approval artifact once.
@@ -167,10 +171,22 @@ All 60 vectors run in `offline` mode. `live` mode adds these checks against the 
 - Each bound must be a positive safe integer, otherwise `explain` fails with `InvalidManifest`.
 - `*.json` matches without regard to case. Nesting depth counts the root value as 0. A JSON file over the size or depth limit is omitted, not shown as text. A file that does not parse as JSON is treated as text.
 - `maxTextPatchBytes` limits the size of each file and, separately, the UTF-8 length of the finished patch.
-- If two JSON files hold equal values but different text, the change is a text patch. If their text is also equal, as in a mode change, the change has `pointer: ""` with the same `before` and `after`.
+- If two JSON files hold equal values but different text, the change is a text patch, limited by the size of the patch but not of the files. If their text is also equal, as when only a byte-order mark differs, the change has `pointer: ""` with the same `before` and `after`.
+- Arrays are compared index by index only when both have at most 64 items. Otherwise the whole array is one change.
 - One leading UTF-8 byte-order mark is dropped before a file is parsed or shown.
 - An oversized file gets `omittedReason: "oversized"` and sets `truncated`. A binary file gets `omittedReason: "binary"` and does not. When both apply, `binary` wins.
 - `maxChanges` also caps `decision.survivingRef.files`. Unavailable surviving files add `evidenceGaps` entries only when the decision's target is absent.
+
+#### JSON that parsing would alter
+
+A `.json` file is shown as text, in `changes` and in `decision.survivingRef.files`, when any of these holds anywhere in it:
+
+- An object repeats a key, comparing keys after decoding escapes.
+- A string or key contains an unpaired UTF-16 surrogate escape, such as `"\ud800"`.
+- A number's nearest double has a magnitude above 2^53 − 1. This includes overflow, such as `1e999`.
+- A number does not have the same decimal value as the shortest ECMAScript form of its nearest double, such as `1e-999` or `0.1000000000000000055`. `1.0`, `1e2`, and `-0` are unaffected.
+
+The depth limit is checked first, so a file that is also nested too deeply is `oversized`. Results therefore never contain `null` in place of a number, and are always strict RFC 8259 JSON.
 
 ## Running the Reference Runner
 

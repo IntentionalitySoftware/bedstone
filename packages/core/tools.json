@@ -2275,6 +2275,14 @@
         "afterSha256": {
           "$ref": "#/$defs/Sha256Hex"
         },
+        "beforeMode": {
+          "type": "string",
+          "pattern": "^[0-7]{6}$"
+        },
+        "afterMode": {
+          "type": "string",
+          "pattern": "^[0-7]{6}$"
+        },
         "patch": {
           "type": "string"
         },
