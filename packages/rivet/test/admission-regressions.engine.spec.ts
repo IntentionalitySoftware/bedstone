@@ -277,29 +277,41 @@ describe("connections", () => {
     return { events, connection };
   };
 
-  it("RIVET-15: only a valid token for this repository can hold a connection", async (t) => {
+  it("RIVET-15: only a valid read token for this repository can hold a connection", async (t) => {
     const harness = await startHarness(t, { broadcastEvents: true }, {
       countConnections: (c) => c.conns.size,
     });
     const repo = await createRepo(harness, { policy: ungated });
     const other = await createRepo(harness, { policy: ungated });
     const expired = await mint(repo.bedstoneId, ["read"], { nowMs: harness.clock.now() - HOUR_MS });
-    // RivetKit closes a connection whose subscription is refused, so clients that never subscribe are the ones that count.
-    const refused = [{}, { token: "nonsense" }, { token: other.readToken }, { token: expired }].flatMap((params) =>
+    const refused = [{}, { token: "nonsense" }, { token: other.readToken }, { token: expired }, { token: repo.stageToken }].flatMap((params) =>
       [true, false].map((subscribe) => connect(harness, repo, params, subscribe)));
-    const stager = connect(harness, repo, { token: repo.stageToken });
-    const idleStager = connect(harness, repo, { token: repo.stageToken }, false);
     const reader = connect(harness, repo, { token: repo.readToken });
     must(await reader.connection.getState({ token: repo.readToken }));
     await sleep(1_500);
-    // The reader, the stager that did not subscribe, and the call that asks. RivetKit closes the one that did subscribe.
-    expect(await (repo.handle as unknown as { countConnections(): Promise<number> }).countConnections()).toBe(3);
+    // The reader, and the call that asks.
+    expect(await (repo.handle as unknown as { countConnections(): Promise<number> }).countConnections()).toBe(2);
     const tree = await makeTree({ "a.txt": "a\n" });
     must(await submit(repo, await makeStage(repo, "s", tree), tree.blobs));
     await waitFor("the reader's event", () => reader.events.length === 1);
     await sleep(500);
-    for (const { events } of [...refused, stager]) expect(events).toEqual([]);
-    for (const { connection } of [...refused, stager, idleStager, reader]) await connection.dispose();
+    for (const { events } of refused) expect(events).toEqual([]);
+    for (const { connection } of [...refused, reader]) await connection.dispose();
+  });
+
+  it("RIVET-15: a reader keeps one connection when the read allowance is spent", async (t) => {
+    const harness = await startHarness(t, { broadcastEvents: true, resourceLimits: { repoMaxRequestsPerWindow: 3 } }, {
+      countConnections: (c) => c.conns.size,
+    });
+    const repo = await createRepo(harness, { policy: ungated });
+    expect(await statuses(4, () => request(repo, "/refs", {}, repo.readToken))).toContain(429);
+    const reader = connect(harness, repo, { token: repo.readToken });
+    await sleep(1_500);
+    expect(await (repo.handle as unknown as { countConnections(): Promise<number> }).countConnections()).toBe(2);
+    const tree = await makeTree({ "a.txt": "a\n" });
+    must(await submit(repo, await makeStage(repo, "s", tree), tree.blobs));
+    await waitFor("the reader's event", () => reader.events.length === 1);
+    await reader.connection.dispose();
   });
 
   it("RIVET-09: a subscription ends when its token expires or its key is withdrawn", async (t) => {

@@ -10,7 +10,18 @@ Validity lives in the signed artifacts, not in this host. Anyone can export a re
 npm install @bedstone/rivet @bedstone/core rivetkit
 ```
 
-Requires Node.js 24 or later and `rivetkit` 3.1.7 or later in the 3.x line. The integration tests run against the real Rivet engine on Node.js 24.
+Requires Node.js 24 or later and `rivetkit` 3.1.3 or later in the 3.x line. The integration tests run against the real Rivet engine on Node.js 24.
+
+### Match `rivetkit` to your engine
+
+`rivetkit` and the Rivet engine must speak the same wire protocol, so choose the version by the engine you connect to:
+
+| Rivet engine | Protocol | Install |
+| --- | --- | --- |
+| 3.1.2 (Rivet Cloud when last tested, December 2026) or 3.1.3 | 11 | `rivetkit@3.1.3`, pinned exactly |
+| 3.1.4 or later | 14 | `rivetkit@3.1.4` or later (tested with 3.1.7) |
+
+**A plain `npm install rivetkit` gets the newest version, which cannot connect to a protocol 11 engine.** The engine answers it with HTTP 500 and the actors never start. For those engines, run `npm install --save-exact rivetkit@3.1.3`. An engine reports its protocol as `envoyProtocolVersion` at `/metadata`.
 
 If TypeScript reports a missing `@standard-schema/spec` module, install it as a dev dependency or turn on `skipLibCheck`. The types in `rivetkit` 3.1.7 import it without listing it as a dependency.
 
@@ -83,7 +94,7 @@ Every action takes one object with an optional `token`. Unknown fields and wrong
 
 `explainArtifact` and `verifyAndRebuild` verify the whole repository each time, so their cost grows with its history.
 
-**Send large blobs over HTTP.** RivetKit limits the size of action messages, and its default limit refuses an argument of 1 MiB. HTTP requests are not subject to that limit. To move larger values through actions, raise `maxIncomingMessageSize` and `maxOutgoingMessageSize` in `setup()`.
+**Send large blobs over HTTP, above all from 2 MiB up.** Use `PUT /blobs` and `GET /blobs/:sha256`. In our tests HTTP carried 31 MiB in both directions, and read a 2 MiB file 1.75 times (over a WAN) to 7 times (locally) faster than an action. RivetKit also limits the size of action messages, and its default limit refuses an argument of 1 MiB. To move larger values through actions, raise `maxIncomingMessageSize` and `maxOutgoingMessageSize` in `setup()`.
 
 ## HTTP API
 
@@ -152,7 +163,7 @@ connection.on("bedstone:event", (event) => {
 
 Events never contain file contents, comments, summaries, or signer names. A disconnected client misses events, so read `/history` after reconnecting. For at-least-once delivery, use the [outbox](#outbox).
 
-When tokens are required, a client needs a valid token for this repository to open a connection at all, and `read` scope to subscribe. Before each event the actor checks every connection's token again and disconnects those that have expired or whose key was withdrawn, so reconnect with a fresh token.
+When tokens are required, opening a connection with `.connect()` takes a valid token for this repository with `read` scope. Tokens without `read`, such as a `stage` token, still work for plain action calls and HTTP requests. Before each event the actor checks every connection's token again and disconnects those that have expired or whose key was withdrawn, so reconnect with a fresh token.
 
 ## Outbox
 
@@ -205,7 +216,7 @@ An unknown or mistyped resource limit throws `ResourceLimitsConfigError` when th
 ## Behavior Worth Knowing
 
 - **Limits:** refusals are typed as `PayloadTooLarge` (413), `RateLimited` (429), or `CapacityExceeded` (usually 507), apart from protocol errors. As storage passes its thresholds, the host pauses new stages first and then most other writes. A reserve stays available for emergency key revocation. Rate limits are kept in memory and reset when the actor restarts.
-- **Busy database:** when too many transactions are waiting, the host answers `CapacityExceeded` with `resource: "database_busy"` (503). Nothing was written, so retry the same request. Emergency key revocation has its own places in that queue and goes first. Under heavy load Rivet's own gateway can also answer 503 (`x-rivet-error: guard.service_unavailable`) before a request reaches the actor. Retry those too, revocations included.
+- **Busy database:** when too many transactions are waiting, the host answers `CapacityExceeded` with `resource: "database_busy"` (503). Nothing was written, so retry the same request. Emergency key revocation has its own places in that queue and goes first. Under a flood of requests Rivet's own gateway can also shed load with 503 (`x-rivet-error: guard.service_unavailable`) before a request reaches the actor. Retry those too, with backoff, revocations included.
 - **Rate limits per token:** maintenance and telemetry calls, forged signatures, and repeated submissions each count against the token that made them. Reads share one limit per repository.
 - **Concurrency:** each commit runs in one serialized SQLite transaction. If the log changed while a write waited on the blob store, the host verifies that write again inside the transaction, so a withdrawn approval always blocks the promotion.
 - **Cleanup:** expired stages and unreferenced blobs are removed on a schedule through `c.schedule`. Collected stages leave a tombstone and cannot be submitted again.

@@ -201,7 +201,7 @@ export function createBedstoneActor(options: BedstoneActorOptions = {}) {
 
   const events: BedstoneActorEvents = {
     [BEDSTONE_EVENT]: event<BedstoneRealtimeEvent, SubscribeContext>({
-      canSubscribe: (c) => c.vars.host.canRead(tokenOf(c.conn?.params)),
+      canSubscribe: (c) => c.vars.host.canConnect(tokenOf(c.conn?.params)),
     }),
   };
 
@@ -233,7 +233,7 @@ export function createBedstoneActor(options: BedstoneActorOptions = {}) {
     onBeforeConnect: async (c, params) => {
       if (c.request?.headers.get("upgrade")?.toLowerCase() !== "websocket") return;
       if (!(await c.vars.host.canConnect(tokenOf(params)))) {
-        throw new UserError("Connecting requires a valid capability token in the connection params", {
+        throw new UserError("Connecting requires a valid capability token with read scope in the connection params", {
           code: "invalid_capability_token",
         });
       }

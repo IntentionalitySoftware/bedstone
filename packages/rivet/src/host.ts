@@ -161,7 +161,6 @@ import {
 } from "./tokens.js";
 import {
   bedstoneErrorToHttpStatus,
-  CAPABILITY_SCOPES,
   DEFAULT_ORPHAN_BLOB_GRACE_MS,
   DEFAULT_OUTBOX_MAX_ATTEMPTS,
   DEFAULT_PENDING_OUTBOX_LIMIT,
@@ -1673,25 +1672,18 @@ export class BedstoneRepositoryHost {
     return this.chargeRequest(params.meter, res.value, params.token);
   }
 
-  /** Whether this token, or its absence, allows reading the repository. */
-  async canRead(token: string | undefined): Promise<boolean> {
-    const authRes = await this.authorize({
-      token,
-      requiredScope: "read",
-      expectedBedstoneId: (await this.getInitializedBedstoneId()) ?? undefined,
-      meter: "read",
-    });
-    return authRes.ok;
-  }
-
-  /** Whether a client may hold a connection open. Any valid token for this repository will do, whatever its scope. */
+  /**
+   * Whether a client may open a connection, subscribe, and stay connected. Events are all a connection adds, so it takes
+   * `read`. All three ask the same question: RivetKit 3.1.3 reconnects without end, and keeps every dead connection, when
+   * a client is let in and then refused its subscription.
+   */
   async canConnect(
     token: string | undefined,
     options: { readonly recordRefusal: boolean } = { recordRefusal: true },
   ): Promise<boolean> {
     const authRes = await this.authorize({
       token,
-      requiredScope: CAPABILITY_SCOPES,
+      requiredScope: "read",
       expectedBedstoneId: (await this.getInitializedBedstoneId()) ?? undefined,
       meter: null,
       allowUninitialized: true,

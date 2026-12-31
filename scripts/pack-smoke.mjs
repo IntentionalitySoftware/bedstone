@@ -161,7 +161,7 @@ try {
         `@bedstone/rivet dependencies mismatch: ${JSON.stringify(packedPkg.dependencies)}`,
       );
       assert(
-        packedPkg.peerDependencies?.rivetkit === "^3.1.7",
+        packedPkg.peerDependencies?.rivetkit === "^3.1.3",
         `@bedstone/rivet peerDependencies mismatch: ${JSON.stringify(packedPkg.peerDependencies)}`,
       );
       for (const target of Object.values(packedPkg.exports).flatMap((entry) => Object.values(entry))) {
