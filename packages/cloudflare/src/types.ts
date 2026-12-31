@@ -210,6 +210,8 @@ export interface BedstoneEnv {
   readonly BEDSTONE_TOKEN_HMAC_SECRET?: string;
   readonly BEDSTONE_TOKEN_ED25519_PUBLIC_KEY?: string;
   readonly BEDSTONE_EXPECTED_ORIGIN?: string;
+  /** Set to "true" to enable the Worker's post-auth edge cache for R2-backed blobs (see `edgeBlobCache`). */
+  readonly BEDSTONE_EDGE_BLOB_CACHE?: string;
   readonly BEDSTONE_REQUIRE_TOKENS?: string;
   readonly BEDSTONE_CHECKPOINT_ED25519_PRIVATE_KEY?: string;
   readonly BEDSTONE_CHECKPOINT_SIGNER_ID?: string;

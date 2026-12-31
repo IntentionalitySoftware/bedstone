@@ -11,6 +11,11 @@ import {
 import { sqlBlobToUint8Array, toExactArrayBuffer } from "./schema.js";
 import { INLINE_BLOB_MAX_BYTES, type PutBlobResponse } from "./types.js";
 
+/** Set only by `createBedstoneWorker` (and stripped from client requests) to ask the DO for blob metadata instead of R2 bytes. */
+export const EDGE_BLOB_LOOKUP_HEADER = "x-bedstone-edge-blob-lookup";
+export const EDGE_BLOB_BEDSTONE_ID_HEADER = "x-bedstone-edge-blob-bedstone-id";
+export const EDGE_BLOB_SIZE_HEADER = "x-bedstone-edge-blob-size";
+
 export function formatR2BlobKey(bedstoneId: string, sha256: string): string {
   return `blobs/${bedstoneId}/${sha256}`;
 }

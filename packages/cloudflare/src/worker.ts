@@ -1,4 +1,11 @@
+import { sha256Hex } from "@bedstone/core";
 import { BedstoneDO } from "./bedstone-do.js";
+import {
+  EDGE_BLOB_BEDSTONE_ID_HEADER,
+  EDGE_BLOB_LOOKUP_HEADER,
+  EDGE_BLOB_SIZE_HEADER,
+  formatR2BlobKey,
+} from "./blobs.js";
 import {
   payloadTooLargeError,
   rateLimitedError,
@@ -11,6 +18,11 @@ export { BedstoneDO };
 
 export interface BedstoneWorkerOptions {
   readonly resourceLimits?: BedstoneResourceLimits;
+  /**
+   * Serves R2-backed `GET /blobs/:sha256` and `GET /files/:path` bytes from the colo-local Workers Cache API
+   * after the Durable Object has authorized each request. Overrides `BEDSTONE_EDGE_BLOB_CACHE`; default off.
+   */
+  readonly edgeBlobCache?: boolean;
 }
 
 export interface BedstoneWorkerHandler {
@@ -21,6 +33,72 @@ export interface BedstoneWorkerHandler {
   ): Promise<Response>;
 }
 
+/**
+ * The DO authorizes every request and resolves it to a live (sha256, size) before the cache is consulted;
+ * errors, 304s, and inline blobs are returned as the DO produced them.
+ */
+async function fetchThroughEdgeBlobCache(
+  request: Request,
+  stub: DurableObjectStub,
+  env: BedstoneEnv,
+  ctx: ExecutionContext,
+): Promise<Response> {
+  const lookupRequest = new Request(request);
+  lookupRequest.headers.set(EDGE_BLOB_LOOKUP_HEADER, "1");
+  const authorized = await stub.fetch(lookupRequest);
+  const bedstoneId = authorized.headers.get(EDGE_BLOB_BEDSTONE_ID_HEADER);
+  const size = authorized.headers.get(EDGE_BLOB_SIZE_HEADER);
+  const sha256 = authorized.headers.get("x-bedstone-sha256");
+  if (
+    authorized.status !== 200 ||
+    bedstoneId === null ||
+    size === null ||
+    sha256 === null
+  ) {
+    return authorized;
+  }
+
+  const headers = new Headers(authorized.headers);
+  headers.delete(EDGE_BLOB_BEDSTONE_ID_HEADER);
+  headers.delete(EDGE_BLOB_SIZE_HEADER);
+  headers.delete("content-length");
+
+  const cache = caches.default;
+  const cacheKey = `https://bedstone-edge-cache.internal/v1/${bedstoneId}/${sha256}`;
+  const hit = await cache.match(cacheKey).catch(() => undefined);
+  if (hit?.status === 200 && hit.headers.get("content-length") === size) {
+    headers.set("x-bedstone-edge-cache", "hit");
+    return new Response(hit.body, { status: 200, headers });
+  }
+
+  const bytes = await env.BEDSTONE_BLOBS.get(formatR2BlobKey(bedstoneId, sha256))
+    .then(async (object) =>
+      object !== null && String(object.size) === size
+        ? new Uint8Array(await object.arrayBuffer())
+        : null,
+    )
+    .catch(() => null);
+  if (bytes === null || (await sha256Hex(bytes)) !== sha256) {
+    return stub.fetch(request);
+  }
+  // cache.put refuses `private`, so the stored copy is `public` under an internal key that is never a client URL.
+  ctx.waitUntil(
+    cache
+      .put(
+        cacheKey,
+        new Response(bytes, {
+          headers: {
+            "content-type": "application/octet-stream",
+            "cache-control": "public, max-age=31536000, immutable",
+          },
+        }),
+      )
+      .catch(() => {}),
+  );
+  headers.set("x-bedstone-edge-cache", "miss");
+  return new Response(bytes, { status: 200, headers });
+}
+
 /** Routes `/repos/:repoKey/<action>` HTTP requests to the repository's dedicated `BedstoneDO`. */
 export function createBedstoneWorker(
   options?: BedstoneWorkerOptions,
@@ -29,7 +107,7 @@ export function createBedstoneWorker(
     async fetch(
       request: Request,
       env: BedstoneEnv,
-      _ctx: ExecutionContext,
+      ctx: ExecutionContext,
     ): Promise<Response> {
       const url = new URL(request.url);
       if (url.pathname === "/health") {
@@ -148,6 +226,16 @@ export function createBedstoneWorker(
       const forwardedUrl = new URL(request.url);
       forwardedUrl.pathname = subPath;
       const forwardedRequest = new Request(forwardedUrl.toString(), request);
+      forwardedRequest.headers.delete(EDGE_BLOB_LOOKUP_HEADER);
+      const edgeBlobCache =
+        options?.edgeBlobCache ?? env.BEDSTONE_EDGE_BLOB_CACHE === "true";
+      if (
+        edgeBlobCache &&
+        method === "GET" &&
+        (subPath.startsWith("/blobs/") || subPath.startsWith("/files/"))
+      ) {
+        return fetchThroughEdgeBlobCache(forwardedRequest, stub, env, ctx);
+      }
       return stub.fetch(forwardedRequest);
     },
   };

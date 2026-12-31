@@ -23,6 +23,7 @@ pnpm add @bedstone/cloudflare @bedstone/core
   - Configurable host resource management & admission control (`BedstoneResourceLimits`, 4-band hysteresis storage protection with `recoveryReserveBytes`, per-repo/signer/issuer rate & open-stage fairness quotas, streaming ingress body bounds, R2 upload/orphan budgets, outbox retention bounds, and optional Worker `BEDSTONE_RATE_LIMITER`) returning typed `PayloadTooLarge` (413), `RateLimited` (429), and `CapacityExceeded` (507) errors strictly distinct from protocol verification failures.
   - Bounded, separately authorized observer telemetry (`GET /telemetry/proposal-activity`, `getProposalActivity()`, `purgeTelemetry()`, and optional deduplicated `onTelemetryThreshold` hook): expiring time buckets (`telemetryWindowSeconds`, `maxTelemetryWindows`), capped per-window cardinality setting `partial: true`, grouping by `(targetRef, baseCommit, policyDigest, treeDigest)`, strict separation of `preAuthRefusals` from verified activity, and zero sensitive content—strictly outside signed history, bundles, checkpoints, projections, and portable `explain`.
   - `exportBundle()` produces a deterministic NDJSON bundle verifiable completely offline.
+  - Checkpoint signing keeps an isolate-warm list of permanent non-branch digests, so a warm checkpointed write reads zero historical `artifacts` rows. The first checkpointed write after a cold start still scans the log once, and hashing the digest list remains linear in its length because the signed `permanent_non_branch_digest` format is unchanged.
 - **Scoped Capability Tokens (`@bedstone/cloudflare/tokens`):**
   - Short-lived `hs256` and `ed25519` bearer tokens with no 60-second TTL floor.
   - Strictly scoped to `{ bedstoneId, scopes: ("read" | "stage" | "append" | "promote" | "telemetry")[], keyId, expiresAt }`.
@@ -65,6 +66,27 @@ bucket_name = "bedstone-blobs"
 binding = "BEDSTONE_EVENTS"
 queue = "bedstone-events"
 ```
+
+### Faster Large-Blob Reads
+
+**Place R2 near your callers.** Blobs over `inlineBlobMaxBytes` live in R2, and the bucket location is fixed when the bucket is created. Pass a [location hint](https://developers.cloudflare.com/r2/reference/data-location/) (`wnam`, `enam`, `weur`, `eeur`, `apac`, `oc`); it is best-effort, so confirm the result with `wrangler r2 bucket info`:
+
+```bash
+wrangler r2 bucket create bedstone-blobs --location enam
+```
+
+**Turn on the edge blob cache (optional, off by default).** Repeat reads of R2-backed blobs are served from the Worker's colo-local Cache API:
+
+```ts
+export default createBedstoneWorker({ edgeBlobCache: true });
+```
+
+Or set `BEDSTONE_EDGE_BLOB_CACHE = "true"` in `[vars]`; the option wins when both are set.
+
+- The Durable Object authorizes every `GET /blobs/:sha256` and `GET /files/:path` and resolves the current digest before the cache is consulted, so expired, wrong-repository, and wrong-scope tokens are refused even when the blob is cached, and a changed path serves its new content immediately.
+- Bytes are SHA-256 verified before they are cached under an internal key scoped to the repository. Hits check length but do not re-hash, so treat other Workers with access to the same zone's cache as trusted.
+- Only blobs on a current ref or awaiting commit are eligible. Inline, stage-only, historical, and garbage-collected blobs take the normal path.
+- Responses carry `x-bedstone-edge-cache: hit | miss`. The cache is per data center, best-effort, and Cloudflare documents it as functional on custom domains.
 
 ### Issuing a Capability Token
 

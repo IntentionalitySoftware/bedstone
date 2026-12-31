@@ -49,6 +49,9 @@ import {
 } from "@bedstone/core";
 import {
   createDoBlobStorePort,
+  EDGE_BLOB_BEDSTONE_ID_HEADER,
+  EDGE_BLOB_LOOKUP_HEADER,
+  EDGE_BLOB_SIZE_HEADER,
   fetchVerifiedBlob,
   formatR2BlobKey,
   hasInlineBlobSync,
@@ -414,6 +417,11 @@ function extractArtifactMessage(artifact: SignedArtifact): string | undefined {
     default:
       return undefined;
   }
+}
+
+interface PermanentNonBranchEntry {
+  readonly kind: ArtifactKind;
+  readonly digest: string;
 }
 
 interface StoredArtifactRow {
@@ -861,6 +869,9 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
   private readonly gcProtectedBlobs = new Set<string>();
   private readonly verifiedBlobSizes = new Map<string, number>();
   private static readonly MAX_VERIFIED_BLOB_CACHE = 100_000;
+  /** Mirror of committed permanent non-branch rows in seq order; null means "reload from SQLite on next use". */
+  private permanentNonBranchCache: PermanentNonBranchEntry[] | null = null;
+  private static readonly MAX_PERMANENT_NON_BRANCH_CACHE = 100_000;
   private customResourceLimits: BedstoneResourceLimits | null = null;
   private resolvedLimits: ResolvedBedstoneResourceLimits;
   private cachedCapacityBand: CapacityBand | null = null;
@@ -1667,16 +1678,37 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     };
   }
 
-  private readPermanentNonBranchEntriesSync(): Array<{
-    readonly kind: ArtifactKind;
-    readonly digest: string;
-  }> {
-    return this.sql
+  /**
+   * Returns committed permanent non-branch entries in seq order, scanning `artifacts` only when cold.
+   * The array is shared and grows on commit, so callers that await must copy it first.
+   */
+  private getPermanentNonBranchEntriesSync(): readonly PermanentNonBranchEntry[] {
+    if (this.permanentNonBranchCache !== null) {
+      return this.permanentNonBranchCache;
+    }
+    const entries = this.sql
       .exec<{ kind: string; digest: string }>(
         "SELECT kind, digest FROM artifacts WHERE kind IN ('ticket_delta', 'note', 'alert', 'approval') ORDER BY seq ASC",
       )
       .toArray()
       .map((r) => ({ kind: r.kind as ArtifactKind, digest: r.digest }));
+    if (entries.length <= BedstoneDO.MAX_PERMANENT_NON_BRANCH_CACHE) {
+      this.permanentNonBranchCache = entries;
+    }
+    return entries;
+  }
+
+  /** Must run synchronously after the committing transactionSync returns, never inside it. */
+  private rememberCommittedPermanentNonBranch(entry: PermanentNonBranchEntry): void {
+    if (this.permanentNonBranchCache === null) return;
+    if (
+      this.permanentNonBranchCache.length >=
+      BedstoneDO.MAX_PERMANENT_NON_BRANCH_CACHE
+    ) {
+      this.permanentNonBranchCache = null;
+      return;
+    }
+    this.permanentNonBranchCache.push(entry);
   }
 
   private resolveNowMs(overrideNowMs?: number): number {
@@ -3198,7 +3230,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             const prevPermEntries =
               artifact.kind === "inception"
                 ? []
-                : this.readPermanentNonBranchEntriesSync();
+                : this.getPermanentNonBranchEntriesSync().slice();
             const nextPermEntries = PERMANENT_NON_BRANCH_KIND_SET.has(
               artifact.kind,
             )
@@ -3491,7 +3523,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           if (preparedCheckpoint !== null && artifact.kind !== "inception") {
             const liveMeta = this.readCheckpointMetaSync();
             const liveRefsJcs = canonicalizeJcs(readCurrentRefsMapSync());
-            const livePermCount = this.readPermanentNonBranchEntriesSync().length;
+            const livePermCount = this.getPermanentNonBranchEntriesSync().length;
             if (
               liveMeta.checkpointVersion !== preparedCheckpoint.expectedPrevVersion ||
               liveMeta.latestCheckpointDigest !== preparedCheckpoint.expectedPrevDigest ||
@@ -3925,6 +3957,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           });
         });
         } catch (txErr) {
+          this.permanentNonBranchCache = null;
           if (isSqliteFullError(txErr)) {
             this.persistCapacityBandSync("critical", ingestNowMs);
             return err(
@@ -3945,6 +3978,12 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
 
         if (txOutcome === "retry_checkpoint") {
           continue;
+        }
+        if (txOutcome.ok && PERMANENT_NON_BRANCH_KIND_SET.has(artifact.kind)) {
+          this.rememberCommittedPermanentNonBranch({
+            kind: artifact.kind,
+            digest: artifactDigest,
+          });
         }
         txResult = txOutcome;
         break;
@@ -4475,6 +4514,28 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       bytes: fetched.value.bytes,
       storage: fetched.value.storage,
     });
+  }
+
+  /**
+   * Size of a blob held only in R2 that a current ref or a pending upload still references, else null.
+   * Blobs outside those two indexed tables (stage-only, historical, or GC'd) never use the edge cache.
+   */
+  private readLiveR2BlobSizeSync(sha256: string): number | null {
+    if (hasInlineBlobSync(this.sql, sha256)) return null;
+    const row =
+      this.sql
+        .exec<{ size: number }>(
+          "SELECT size FROM files WHERE sha256 = ? LIMIT 1",
+          sha256,
+        )
+        .toArray()[0] ??
+      this.sql
+        .exec<{ size: number }>(
+          "SELECT size FROM uploaded_blobs WHERE sha256 = ? AND storage = 'r2' LIMIT 1",
+          sha256,
+        )
+        .toArray()[0];
+    return row?.size ?? null;
   }
 
   /** Returns a compact ref/policy/entity-count summary without loading file trees. */
@@ -5512,6 +5573,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       expectedBedstoneId: initialBedstoneId,
     });
     if (!authRes.ok) return authRes;
+    this.permanentNonBranchCache = null;
 
     for (let attempt = 0; attempt < MAX_REBUILD_ATTEMPTS; attempt++) {
       const rows = this.readAllArtifactRowsSync();
@@ -7009,6 +7071,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
 
     try {
       const limits = this.resolvedLimits;
+      const edgeLookup = request.headers.get(EDGE_BLOB_LOOKUP_HEADER) === "1";
 
       if (method === "GET" && (pathname === "/resources" || pathname === "/health")) {
         return resultToHttpResponse(await this.getResourceStatus({ token }));
@@ -7354,6 +7417,40 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
 
       if (method === "GET" && pathname.startsWith("/blobs/")) {
         const sha256 = decodeURIComponent(pathname.slice("/blobs/".length));
+        const cacheControl = edgeLookup
+          ? "private, max-age=31536000, immutable"
+          : "public, max-age=31536000, immutable";
+        if (edgeLookup) {
+          const bedstoneId = this.getInitializedBedstoneIdSync();
+          const authRes = await this.authorize({
+            token,
+            requiredScope: "read",
+            expectedBedstoneId: bedstoneId ?? undefined,
+          });
+          if (!authRes.ok) return resultToHttpResponse(authRes);
+          const size = this.readLiveR2BlobSizeSync(sha256);
+          if (bedstoneId !== null && size !== null) {
+            const etag = `"${sha256}"`;
+            const headers = {
+              etag,
+              "cache-control": cacheControl,
+              "x-bedstone-sha256": sha256,
+              "x-bedstone-storage": "r2",
+            };
+            if (ifNoneMatchMatches(request, etag)) {
+              return new Response(null, { status: 304, headers });
+            }
+            return new Response(null, {
+              status: 200,
+              headers: {
+                ...headers,
+                "content-type": "application/octet-stream",
+                [EDGE_BLOB_BEDSTONE_ID_HEADER]: bedstoneId,
+                [EDGE_BLOB_SIZE_HEADER]: String(size),
+              },
+            });
+          }
+        }
         const res = await this.getBlob({ sha256, token });
         if (!res.ok) return resultToHttpResponse(res);
         if (res.value === null) {
@@ -7363,7 +7460,6 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           );
         }
         const etag = `"${res.value.sha256}"`;
-        const cacheControl = "public, max-age=31536000, immutable";
         if (ifNoneMatchMatches(request, etag)) {
           return new Response(null, {
             status: 304,
@@ -7457,7 +7553,10 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         const includeContent = url.searchParams.get("meta") !== "true";
 
         // Fast-path conditional revalidation before pulling inline/R2 blob bytes
-        if (request.headers.get("if-none-match") !== null) {
+        if (
+          request.headers.get("if-none-match") !== null ||
+          (edgeLookup && includeContent)
+        ) {
           const metaRes = await this.getFile({
             ref,
             path: filePath,
@@ -7487,6 +7586,27 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             return jsonResponse(metaRes, 200, {
               etag,
               "cache-control": "no-cache",
+            });
+          }
+          const { sha256, size, mode } = metaRes.value.entry;
+          const bedstoneId = this.getInitializedBedstoneIdSync();
+          if (
+            edgeLookup &&
+            bedstoneId !== null &&
+            !hasInlineBlobSync(this.sql, sha256)
+          ) {
+            return new Response(null, {
+              status: 200,
+              headers: {
+                "content-type": "application/octet-stream",
+                etag,
+                "cache-control": "no-cache",
+                "x-bedstone-sha256": sha256,
+                "x-bedstone-mode": mode,
+                "x-bedstone-storage": "r2",
+                [EDGE_BLOB_BEDSTONE_ID_HEADER]: bedstoneId,
+                [EDGE_BLOB_SIZE_HEADER]: String(size),
+              },
             });
           }
         }
