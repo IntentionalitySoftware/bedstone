@@ -211,6 +211,16 @@ bedstone verify demo-checkpointed.ndjson \
             <td>Set to <code>"true"</code> to enforce <code>bst1</code> bearer tokens on every repository endpoint.</td>
           </tr>
           <tr>
+            <td><code>BEDSTONE_RESOURCE_LIMITS</code></td>
+            <td>Optional</td>
+            <td>JSON object of <a href="/architecture/#resource-budgets">resource limits</a>, such as <code>&#123;"inlineBlobMaxBytes":262144&#125;</code>. A malformed value makes every repository request return <code>500</code>, so test a repository route after changing it; <code>/health</code> does not check it.</td>
+          </tr>
+          <tr>
+            <td><code>BEDSTONE_EDGE_BLOB_CACHE</code></td>
+            <td>Optional</td>
+            <td>Set to <code>"true"</code> to <a href="/architecture/#partial-hydration">cache R2-backed blobs</a> in the Worker's data center after each request is authorized.</td>
+          </tr>
+          <tr>
             <td><code>BEDSTONE_TOKEN_HMAC_SECRET</code> / <code>BEDSTONE_TOKEN_ED25519_PUBLIC_KEY</code></td>
             <td>When tokens enabled</td>
             <td>Verification secret (<code>hs256</code>) or public key (<code>ed25519</code>) for <code>bst1</code> capability tokens.</td>

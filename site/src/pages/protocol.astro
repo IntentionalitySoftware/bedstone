@@ -378,8 +378,14 @@ const checkpointExample = `{
         Ships <strong>60 normative vectors</strong> across <strong>36 static NDJSON fixtures</strong>
         covering <code>verify</code> (25), <code>gates</code> (6), <code>explain</code> (24),
         <code>checkpoint</code> (4), and enriched <code>promote_error</code> (1), verified on every
-        CI run via <code>pnpm test:conformance</code> across Node 24+ and Bun, and by the independent Rust
-        verifier.
+        CI run via <code>pnpm test:conformance</code> across Node 24+ and Bun, and by the independent
+        Rust verifier.
+      </li>
+      <li>
+        <strong>Independent Rust verifier (<a href="https://github.com/IntentionalitySoftware/bedstone/tree/main/reference/rust-verifier"><code>reference/rust-verifier/</code></a>):</strong>
+        Implements verification, gates, checkpoints, and <code>explain</code> without sharing any
+        code with <code>@bedstone/core</code>, and passes all 60 vectors. It verifies and explains
+        repositories; it does not sign, store, or serve them.
       </li>
     </ul>
   </section>

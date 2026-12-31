@@ -19,8 +19,8 @@ pnpm add @bedstone/cloudflare @bedstone/core
   - Strict Async / Sync Transaction Seam: R2 I/O, SHA-256 verification, capability token verification, and `@bedstone/core` V0–V7 WebCrypto checks complete before opening `ctx.storage.transactionSync(...)`.
   - Partial-hydration HTTP endpoints with `ETag` / `304 Not Modified`: `GET /refs`, `GET /files`, `GET /files/:path`, `GET /history`, `GET /diff`, `GET /search`, `GET /stages/:digest/gates`, `GET /checkpoint`, `GET /bundle`, authenticated `GET /resources` / `GET /health`, and separately authorized `GET /telemetry/proposal-activity` (`DELETE /telemetry/proposal-activity`).
   - `verifyAndRebuild()` verifies the authoritative artifact log and blobs via `@bedstone/core`, reports projection divergence, and atomically rebuilds all derived tables and FTS5 (using O(1) `search_fts_keys` rowid cleanup).
-  - Alarm-driven, indexed O(1) `stages(status, protected_count, expires_at)` and `SQLITE_FULL`-safe `gcStages()` removes only unpromoted expired/rejected/superseded `stage` artifacts (freeing heavy rows before recording replay-blocking tombstones), unreferenced blobs, and expired delivered outbox rows while preserving promoted stages permanently.
-  - Configurable host resource management & admission control (`BedstoneResourceLimits`, 4-band hysteresis storage protection with `recoveryReserveBytes`, per-repo/signer/issuer rate & open-stage fairness quotas, streaming ingress body bounds, R2 upload/orphan budgets, outbox retention bounds, and optional Worker `BEDSTONE_RATE_LIMITER`) returning typed `PayloadTooLarge` (413), `RateLimited` (429), and `CapacityExceeded` (507) errors strictly distinct from protocol verification failures.
+  - Alarm-driven, indexed O(1) `stages(status, protected_count, expires_at)` and `SQLITE_FULL`-safe `gcStages()` removes only unpromoted `stage` artifacts that are expired, rejected, superseded, or have no TTL and a revoked author (freeing heavy rows before recording replay-blocking tombstones), unreferenced blobs, and expired delivered outbox rows while preserving promoted stages permanently.
+  - Configurable host resource management & admission control (`BedstoneResourceLimits`, 4-band hysteresis storage protection with `recoveryReserveBytes`, per-repo/signer/issuer rate & open-stage fairness quotas, streaming ingress body bounds, R2 upload/orphan budgets, outbox retention bounds, and optional Worker `BEDSTONE_RATE_LIMITER`) returning typed `PayloadTooLarge` (413), `RateLimited` (429), and `CapacityExceeded` (507, or 408 for a stalled request body and 503 for an R2 outage) errors strictly distinct from protocol verification failures.
   - Bounded, separately authorized observer telemetry (`GET /telemetry/proposal-activity`, `getProposalActivity()`, `purgeTelemetry()`, and optional deduplicated `onTelemetryThreshold` hook): expiring time buckets (`telemetryWindowSeconds`, `maxTelemetryWindows`), capped per-window cardinality setting `partial: true`, grouping by `(targetRef, baseCommit, policyDigest, treeDigest)`, strict separation of `preAuthRefusals` from verified activity, and zero sensitive content—strictly outside signed history, bundles, checkpoints, projections, and portable `explain`.
   - `exportBundle()` produces a deterministic NDJSON bundle verifiable completely offline.
   - Checkpoint signing keeps an isolate-warm list of permanent non-branch digests, so a warm checkpointed write reads zero historical `artifacts` rows. The first checkpointed write after a cold start still scans the log once, and hashing the digest list remains linear in its length because the signed `permanent_non_branch_digest` format is unchanged.
@@ -88,6 +88,33 @@ Or set `BEDSTONE_EDGE_BLOB_CACHE = "true"` in `[vars]`; the option wins when bot
 - Only blobs on a current ref or awaiting commit are eligible. Inline, stage-only, historical, and garbage-collected blobs take the normal path.
 - Responses carry `x-bedstone-edge-cache: hit | miss`. The cache is per data center, best-effort, and Cloudflare documents it as functional on custom domains.
 
+### Resource Limits
+
+Set `BEDSTONE_RESOURCE_LIMITS` to a JSON object of `BedstoneResourceLimits` fields, or pass `createBedstoneWorker({ resourceLimits })`, which wins field by field:
+
+```toml
+[vars]
+BEDSTONE_RESOURCE_LIMITS = '{"inlineBlobMaxBytes":262144,"maxOpenStagesPerRepo":500}'
+```
+
+`BEDSTONE_RESOURCE_LIMITS` fails closed. Invalid JSON, an unknown key, or a value of the wrong type (such as a number written as a string) makes every `/repos/*` request return `500` with `field: "BEDSTONE_RESOURCE_LIMITS"` and a message naming the problem. Defaults are never substituted. The Worker's `/health` does not check the limits, so test a repository route after changing them.
+
+`inlineBlobMaxBytes` defaults to `256 KiB` (262,144). Values outside `4 KiB`–`1 MiB` are clamped to that range.
+
+### Checking Tokens in the Worker
+
+When tokens are required, the Worker verifies the bearer token before it opens a Durable Object, so unauthenticated requests cannot create repository databases. The Durable Object still checks repository binding and scope.
+
+By default the Worker uses `BEDSTONE_TOKEN_HMAC_SECRET` and `BEDSTONE_TOKEN_ED25519_PUBLIC_KEY`. If your Durable Object calls `setTokenVerifierConfig()` with other keys, pass the same config to the Worker, or it refuses their tokens:
+
+```ts
+export default createBedstoneWorker({
+  tokenVerifier: { ed25519PublicKey: "<base64url public key>" },
+});
+```
+
+With `tokenVerifier: null` the Worker only checks that a token is present, and the Durable Object verifies it. Set `BEDSTONE_REQUIRE_TOKENS = "true"` in that case, because without token bindings the Worker cannot tell that tokens are required.
+
 ### Issuing a Capability Token
 
 ```ts
@@ -113,6 +140,10 @@ const bearerToken = tokenRes.value;
 | `@bedstone/cloudflare` | `BedstoneDO`, `createBedstoneWorker`, capability token helpers, SQLite schema/projection helpers, blob & outbox utilities, and types. |
 | `@bedstone/cloudflare/worker` | `BedstoneDO` and `createBedstoneWorker()` HTTP router (`/repos/:repoKey/*`, `/health`). |
 | `@bedstone/cloudflare/tokens` | `issueCapabilityTokenHs256`, `issueCapabilityTokenEd25519`, `verifyCapabilityToken`, `extractBearerToken`, `requiredScopeForArtifactKind`. |
+
+## Independent Verification
+
+Exported bundles do not depend on this package or on TypeScript. [`reference/rust-verifier/`](https://github.com/IntentionalitySoftware/bedstone/tree/main/reference/rust-verifier) is a separate Rust implementation that shares no code with `@bedstone/core` and passes all 60 `conformance/v0.2/` vectors in CI.
 
 ## Links
 

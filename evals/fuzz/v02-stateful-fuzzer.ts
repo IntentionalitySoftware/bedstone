@@ -902,6 +902,17 @@ export async function runV02StatefulFuzz(opts?: {
         return s !== undefined && s.revoked !== true;
       };
 
+      /** RES-12: a no-TTL stage is collectable once its signer, or its issuer when delegated, is revoked or removed. */
+      const isOrphanedByRevocation = (stg: TrackedV02Stage): boolean => {
+        if (stg.ttlMs !== undefined) return false;
+        const signer = currentPolicy.signers[stg.issuerId ?? stg.authorId];
+        return (
+          signer === undefined ||
+          signer.revoked === true ||
+          (signer.revokedAt !== undefined && simNow >= signer.revokedAt)
+        );
+      };
+
       const issueCertForActiveIssuer = async (
         allowedKinds: readonly DelegatableArtifactKind[],
         targetRef?: "main" | "release",
@@ -1691,16 +1702,20 @@ export async function runV02StatefulFuzz(opts?: {
           stagesDeletedByGc += deletedSet.size;
 
           for (const stg of stages) {
+            const isAuthorRevoked = stg.status === "open" && isOrphanedByRevocation(stg);
+            if (isAuthorRevoked && !deletedSet.has(stg.digest)) {
+              recordFail(step, action, `GC kept open no-TTL stage ${stg.digest} of a revoked signer!`);
+            }
             if (deletedSet.has(stg.digest)) {
               if (stg.status === "promoted") {
                 recordFail(step, action, `GC deleted promoted stage ${stg.digest}!`);
               }
-              // Check latest-decision-wins: if stage was NOT expired and NOT superseded, and NO signer's latest decision is "rejected", it MUST NOT be GC'd!
+              // Check latest-decision-wins: if stage was NOT expired, NOT superseded and NOT orphaned by revocation, and NO signer's latest decision is "rejected", it MUST NOT be GC'd!
               const isExpired = stg.ttlMs !== undefined && stg.signedAt + stg.ttlMs <= simNow;
               const hasLatestRejection = Array.from(stg.latestDecisionBySigner.values()).some(
                 (d) => d.decision === "rejected",
               );
-              if (stg.status === "open" && !isExpired && !hasLatestRejection) {
+              if (stg.status === "open" && !isExpired && !isAuthorRevoked && !hasLatestRejection) {
                 recordFail(
                   step,
                   action,

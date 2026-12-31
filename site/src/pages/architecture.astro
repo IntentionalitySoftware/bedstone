@@ -148,8 +148,9 @@ curl -H "Authorization: Bearer $TOKEN" \
     </div>
     <p>
       Alarm-driven <code>gcStages()</code> uses an indexed O(1)
-      <code>stages(status, protected_count, expires_at)</code> alarm query, removes only expired,
-      superseded, or canonically rejected unpromoted stages, unreferenced inline/R2 blobs, expired
+      <code>stages(status, protected_count, expires_at)</code> alarm query, removes only
+      unpromoted stages that are expired, superseded, canonically rejected, or have no TTL and a
+      revoked author, plus unreferenced inline/R2 blobs, expired
       delivered outbox rows, and expired telemetry windows—freeing heavy rows before recording
       compact replay tombstones in <code>gc_stage_tombstones</code> so cleanup remains
       <code>SQLITE_FULL</code>-safe while keeping promoted stages, checkpoints, and undelivered
@@ -168,6 +169,16 @@ curl -H "Authorization: Bearer $TOKEN" \
       explicit algorithm allowlists to prevent cross-algorithm confusion.
     </p>
     <CodeBlock label="@bedstone/cloudflare/tokens" code={tokenSnippet} />
+    <p>
+      When tokens are required, the Worker verifies the bearer token before it opens a Durable
+      Object, so unauthenticated requests cannot create repository databases. The Durable Object
+      still checks repository binding and scope. The Worker uses the token bindings by default. If
+      your Durable Object calls <code>setTokenVerifierConfig()</code> with other keys, pass the same
+      config as <code>createBedstoneWorker(&#123; tokenVerifier &#125;)</code>, or the Worker refuses
+      their tokens. <code>tokenVerifier: null</code> only checks that a token is present and leaves
+      verification to the Durable Object; set <code>BEDSTONE_REQUIRE_TOKENS</code> to
+      <code>"true"</code> with it.
+    </p>
     <div class="guide-callout">
       <strong>Network admission vs. artifact signatures</strong>
       <p>
@@ -189,12 +200,19 @@ curl -H "Authorization: Bearer $TOKEN" \
     </p>
     <ul>
       <li>
+        <strong>Fail-closed configuration:</strong> <code>BEDSTONE_RESOURCE_LIMITS</code> is a JSON
+        object. Invalid JSON, an unknown key, or a value of the wrong type makes every
+        <code>/repos/*</code> request return <code>500</code> with a message naming the problem,
+        instead of running on defaults you did not choose.
+      </li>
+      <li>
         <strong>Typed host capacity refusals:</strong> Oversized bodies, manifests, SQLite rows, or
         trees fail with <code>413 PayloadTooLarge</code>; Worker <code>BEDSTONE_RATE_LIMITER</code>,
         in-flight concurrency, and per-repository / verified-signer / verified-issuer sliding-window
         limits fail with <code>429 RateLimited</code> (with <code>retryAfterMs</code> &amp;
         <code>Retry-After</code>); storage pressure, open-stage caps, R2 upload/orphan caps, and
-        outbox backpressure fail with <code>507 CapacityExceeded</code>. Host capacity refusals
+        outbox backpressure fail with <code>507 CapacityExceeded</code> (<code>408</code> for a
+        stalled request body, <code>503</code> for an R2 outage). Host capacity refusals
         carry <code>retryable</code> and <code>nextAction</code>, leave zero signed artifacts or
         outbox events, and remain strictly distinct from protocol errors like
         <code>HeadMismatch</code> or <code>QuorumNotMet</code>.
@@ -303,7 +321,7 @@ curl -H "Authorization: Bearer $TOKEN" \
           <tr>
             <td><code>GET /blobs/:sha256</code></td>
             <td><code>read</code></td>
-            <td>Content-addressed raw bytes; <code>ETag</code> / <code>304</code> + <code>immutable</code> cache header.</td>
+            <td>Content-addressed raw bytes; <code>ETag</code> / <code>304</code> + <code>private, immutable</code> cache header.</td>
           </tr>
           <tr>
             <td><code>GET /refs</code></td>
@@ -398,6 +416,13 @@ curl -H "Authorization: Bearer $TOKEN" \
       <code>GET /bundle</code> streams manifests and one blob at a time through WebCrypto's
       <code>DigestStream("SHA-256")</code>, keeping Workers isolate memory flat regardless of
       repository size while failing closed on any missing or corrupted blob.
+    </p>
+    <p>
+      For repeat reads of R2-backed blobs, <code>createBedstoneWorker(&#123; edgeBlobCache: true
+      &#125;)</code> or <code>BEDSTONE_EDGE_BLOB_CACHE = "true"</code> turns on an optional cache in
+      the Worker's data center (off by default). The Durable Object authorizes every request before
+      the cache is consulted, and bytes are SHA-256 verified before they are cached. Responses carry
+      <code>x-bedstone-edge-cache: hit | miss</code>.
     </p>
   </section>
 
