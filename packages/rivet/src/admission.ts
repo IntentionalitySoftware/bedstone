@@ -410,6 +410,16 @@ export async function verifyArtifactAdmission(
   return ok(undefined);
 }
 
+/** Role lists come from the policy, so a caller that may not read the repository gets the refusal without them. */
+export function withholdRoles<E extends { readonly code: string }>(error: E | BedstoneError): E | BedstoneError {
+  if (error.code !== "InsufficientRole") return error;
+  const { signerRoles: _signerRoles, requiredRoles: _requiredRoles, ...rest } = error as Extract<
+    BedstoneError,
+    { code: "InsufficientRole" }
+  >;
+  return { ...rest, message: "Signer lacks a role required for this artifact" };
+}
+
 function sameJson(a: unknown, b: unknown): boolean {
   if (a === undefined || b === undefined) return a === b;
   const left = canonicalizeJcs(a);

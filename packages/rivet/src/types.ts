@@ -58,6 +58,8 @@ export interface CapabilityTokenPayload {
   readonly expiresAt: number;
   /** Optional epoch milliseconds when this token was issued. */
   readonly issuedAt?: number;
+  /** Limits the token to the repository stored under this key, even before that repository has an inception. */
+  readonly repoKey?: string;
 }
 
 export interface CapabilityTokenVerifierConfig {
@@ -422,12 +424,21 @@ export interface PendingOutboxPage {
 
 export interface DrainOutboxRequest extends AuthContext {
   readonly limit?: number;
+  /** Without an `outboxEmitter`, marks events as delivered although nothing received them. */
+  readonly acknowledgeWithoutSink?: boolean;
+  /**
+   * What to do first with up to `limit` events that ran out of delivery attempts: `"retry"` queues them again with
+   * fresh attempts, `"discard"` deletes them.
+   */
+  readonly deadLetters?: "retry" | "discard";
 }
 
 export interface DrainOutboxResult {
   readonly deliveredCount: number;
   readonly failedCount?: number;
   readonly deadLetteredCount?: number;
+  readonly redrivenCount?: number;
+  readonly discardedCount?: number;
   readonly remainingCount: number;
   readonly events: readonly ClaimCheckEvent[];
 }

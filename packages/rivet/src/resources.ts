@@ -67,7 +67,7 @@ export const DEFAULT_BODY_READ_TIMEOUT_MS = 120_000 as const;
 /** Operation slots above `maxConcurrentOperations` that only policy submissions may use. */
 export const PRIORITY_OPERATION_SLOTS = 4 as const;
 /** Bytes above `maxInFlightBytes` that only policy submissions and small request bodies may use: 1 MiB (binary). */
-export const PRIORITY_IN_FLIGHT_BYTES = 1024 * 1024;
+export const PRIORITY_IN_FLIGHT_BYTES = 2 * 1024 * 1024;
 
 /** Default retention for delivered outbox rows before bounded cleanup prunes them: 7 days. */
 export const DEFAULT_DELIVERED_OUTBOX_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
@@ -139,6 +139,7 @@ export interface CapacityExceededError {
     | "in_flight_bytes"
     | "request_body"
     | "blob_store_unavailable"
+    | "database_busy"
     | "inline_orphans"
     | "open_stages_repo"
     | "open_stages_signer"
@@ -899,6 +900,20 @@ export class SlidingWindowCounter {
     }
   }
 
+  /** Takes back an amount recorded earlier, newest samples first. */
+  refund(amount: number): void {
+    let left = amount;
+    while (left > 0) {
+      const last = this.samples[this.samples.length - 1];
+      if (last === undefined) return;
+      const taken = Math.min(last.amount, left);
+      last.amount -= taken;
+      left -= taken;
+      this.total -= taken;
+      if (last.amount === 0) this.samples.pop();
+    }
+  }
+
   isEmpty(nowMs: number, windowMs: number): boolean {
     this.prune(nowMs, windowMs);
     return this.samples.length === 0;
@@ -951,6 +966,23 @@ export class BoundedKeyedSlidingWindow {
       this.map.set(key, counter);
     }
     counter.record(nowMs, windowMs, amount);
+  }
+
+  /** Checks and records in one step, so concurrent callers cannot all pass the same check. */
+  reserve(
+    key: string,
+    nowMs: number,
+    windowMs: number,
+    amount: number,
+    limit: number,
+  ): { readonly allowed: boolean; readonly current: number; readonly retryAfterMs: number } {
+    const res = this.check(key, nowMs, windowMs, amount, limit);
+    if (res.allowed) this.record(key, nowMs, windowMs, amount);
+    return res;
+  }
+
+  refund(key: string, amount: number): void {
+    this.map.get(key)?.refund(amount);
   }
 
   private evict(nowMs: number, windowMs: number): void {

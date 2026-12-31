@@ -1,4 +1,4 @@
-import { actor, event } from "rivetkit";
+import { actor, event, UserError } from "rivetkit";
 import { db } from "rivetkit/db";
 import { err, ok, type BedstoneError, type Result } from "@bedstone/core";
 import type { BedstoneRealtimeEvent } from "./events.js";
@@ -114,6 +114,61 @@ interface ActorSchedule {
   list(): Promise<ReadonlyArray<{ readonly id: string; readonly action: string; readonly runAt: number }>>;
 }
 
+/**
+ * The `repoKey` that binds a capability token to one actor key: the key itself when it has a single part, otherwise its
+ * parts as a JSON array, so that `["a", "b"]` and `["a/b"]` can never be mistaken for each other.
+ */
+export function repoKeyForActor(key: string | readonly string[]): string {
+  const parts = typeof key === "string" ? [key] : key;
+  return parts.length === 1 && !parts[0]!.startsWith("[") ? parts[0]! : JSON.stringify(parts);
+}
+
+interface LiveConnection {
+  readonly params: unknown;
+  disconnect(reason?: string): Promise<void>;
+}
+
+function tokenOf(params: unknown): string | undefined {
+  const token = (params as BedstoneConnectionParams | null | undefined)?.token;
+  return typeof token === "string" ? token : undefined;
+}
+
+/**
+ * Sends events one after another. Before each one it drops connections whose token has expired or lost its key, so
+ * a subscription ends with its token instead of outliving it.
+ */
+function createBroadcaster(
+  host: () => BedstoneRepositoryHost,
+  connections: () => Iterable<LiveConnection>,
+  send: (event: BedstoneRealtimeEvent) => void,
+): (event: BedstoneRealtimeEvent) => Promise<void> {
+  let sending: Promise<void> = Promise.resolve();
+  const dropExpired = async () => {
+    const valid = new Map<string | undefined, boolean>();
+    for (const connection of connections()) {
+      const token = tokenOf(connection.params);
+      let isValid = valid.get(token);
+      if (isValid === undefined) {
+        isValid = await host().canConnect(token, { recordRefusal: false });
+        valid.set(token, isValid);
+      }
+      if (!isValid) await connection.disconnect("The capability token is no longer valid");
+    }
+  };
+  return (event) => {
+    sending = sending.then(async () => {
+      try {
+        await dropExpired();
+        send(event);
+      } catch (error) {
+        // Clients that miss an event catch up from the history.
+        console.error("Bedstone event was not broadcast", error);
+      }
+    });
+    return sending;
+  };
+}
+
 /** Keeps a single `c.schedule` entry for cleanup. The new entry is written before the old one is cancelled. */
 function createAlarmPort(schedule: ActorSchedule): AlarmPort {
   const pending = async () =>
@@ -146,10 +201,7 @@ export function createBedstoneActor(options: BedstoneActorOptions = {}) {
 
   const events: BedstoneActorEvents = {
     [BEDSTONE_EVENT]: event<BedstoneRealtimeEvent, SubscribeContext>({
-      canSubscribe: (c) => {
-        const params = c.conn?.params as BedstoneConnectionParams | null | undefined;
-        return c.vars.host.canRead(params?.token);
-      },
+      canSubscribe: (c) => c.vars.host.canRead(tokenOf(c.conn?.params)),
     }),
   };
 
@@ -157,17 +209,35 @@ export function createBedstoneActor(options: BedstoneActorOptions = {}) {
     options: { actionTimeout: 300_000 },
     db: db({ onMigrate: initializeSchema }),
     events,
-    createVars: async (c): Promise<BedstoneActorVars> => ({
-      host: await BedstoneRepositoryHost.open(options, {
+    createVars: async (c): Promise<BedstoneActorVars> => {
+      const broadcast = createBroadcaster(
+        () => host,
+        () => c.conns.values(),
+        (committed) => c.broadcast(BEDSTONE_EVENT, committed),
+      );
+      const host = await BedstoneRepositoryHost.open(options, {
         database: new BedstoneDatabase(c.db),
         alarm: createAlarmPort(c.schedule),
         blobNamespace: c.actorId,
+        repoKey: repoKeyForActor(c.key),
+        runInBackground: (work) => c.waitUntil(work),
         ...(options.broadcastEvents === true
-          ? { onCommitted: (committed) => c.broadcast(BEDSTONE_EVENT, committed) }
+          ? { onCommitted: (committed) => c.waitUntil(broadcast(committed)) }
           : {}),
-      }),
-    }),
+      });
+      return { host };
+    },
     onWake: (c) => c.vars.host.resumeAlarm(),
+    onSleep: (c) => c.vars.host.flushTelemetry(),
+    // RivetKit also runs this for every action and HTTP request. Those carry their own token and hold nothing open.
+    onBeforeConnect: async (c, params) => {
+      if (c.request?.headers.get("upgrade")?.toLowerCase() !== "websocket") return;
+      if (!(await c.vars.host.canConnect(tokenOf(params)))) {
+        throw new UserError("Connecting requires a valid capability token in the connection params", {
+          code: "invalid_capability_token",
+        });
+      }
+    },
     onRequest: (c, request) => c.vars.host.fetch(request),
     actions: {
       submitArtifact: async (c, input: SubmitArtifactRequest) => {

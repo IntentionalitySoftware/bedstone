@@ -23,9 +23,14 @@ import {
   type UnsignedArtifact,
   type WebAuthnEs256Signature,
 } from "@bedstone/core";
+import { mkdtempSync } from "node:fs";
+import { rm } from "node:fs/promises";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { actor, setup } from "rivetkit";
 import { setupTest } from "rivetkit/test";
-import type { TestContext } from "vitest";
+import { afterAll, type TestContext } from "vitest";
 import {
   createBedstoneActor,
   MemoryBlobStore,
@@ -34,6 +39,38 @@ import {
   type BedstoneBlobStore,
   type CapabilityScope,
 } from "../src/index.js";
+
+function listen(port: number): Promise<{ readonly port: number; close(): Promise<void> } | null> {
+  return new Promise((resolve) => {
+    const server = createServer();
+    server.once("error", () => resolve(null));
+    server.listen(port, "127.0.0.1", () =>
+      resolve({
+        port: (server.address() as { port: number }).port,
+        close: () => new Promise((closed) => server.close(() => closed())),
+      }),
+    );
+  });
+}
+
+/** The engine listens on the port it is given and on the one after it. */
+async function findEnginePort(): Promise<number> {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const first = await listen(0);
+    const second = first === null || first.port === 65_535 ? null : await listen(first.port + 1);
+    await first?.close();
+    await second?.close();
+    if (first !== null && second !== null) return first.port;
+  }
+  throw new Error("no two neighbouring free ports for the Rivet engine");
+}
+
+// Every test file runs in its own process, so each gets its own engine and can run next to any other.
+process.env["RIVET_RUN_ENGINE_PORT"] = String(await findEnginePort());
+const storagePath = mkdtempSync(join(tmpdir(), "bedstone-rivet-"));
+process.env["RIVETKIT_STORAGE_PATH"] = storagePath;
+// One file leaves over 100 MB behind, and the engine will not start with less than 4 GiB free.
+afterAll(() => rm(storagePath, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
 export const HMAC_SECRET = "bedstone-rivet-test-hmac-secret-0123456789";
 export const MINUTE_MS = 60_000;
@@ -84,7 +121,11 @@ export function createTestClock() {
  * Starts the real engine with one Bedstone actor. `execSql` is added to the actor for tests only, to look at tables and
  * to corrupt them.
  */
-export async function startHarness(t: TestContext, options: BedstoneActorOptions = {}) {
+export async function startHarness(
+  t: TestContext,
+  options: BedstoneActorOptions = {},
+  extraActions: Record<string, (c: any, ...args: any[]) => unknown> = {},
+) {
   const clock = createTestClock();
   const definition = createBedstoneActor({
     tokenVerifier: { hmacSecret: HMAC_SECRET },
@@ -98,6 +139,7 @@ export async function startHarness(t: TestContext, options: BedstoneActorOptions
       ...config.actions,
       execSql: (c: { db: { execute(q: string, ...b: unknown[]): Promise<unknown[]> } }, query: string, ...bindings: unknown[]) =>
         c.db.execute(query, ...bindings),
+      ...extraActions,
     },
   } as unknown as typeof config) as typeof definition;
   const registry = setup({
@@ -149,7 +191,12 @@ export async function sign<T extends UnsignedArtifact>(pair: KeyPair, signerId: 
 export async function mint(
   bedstoneId: string,
   scopes: readonly CapabilityScope[],
-  options: { readonly keyId?: string; readonly ttlMs?: number; readonly nowMs?: number } = {},
+  options: {
+    readonly keyId?: string;
+    readonly ttlMs?: number;
+    readonly nowMs?: number;
+    readonly repoKey?: string;
+  } = {},
 ): Promise<string> {
   return must(
     await signCapabilityToken(
@@ -159,6 +206,7 @@ export async function mint(
         keyId: options.keyId ?? "test-key",
         ttlMs: options.ttlMs ?? 900_000,
         ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+        ...(options.repoKey !== undefined ? { repoKey: options.repoKey } : {}),
       },
       { hmacSecret: HMAC_SECRET },
     ),
@@ -177,9 +225,12 @@ export async function createRepo(
   options: {
     readonly policy?: (policy: Policy) => Policy;
     readonly files?: Record<string, string | Uint8Array>;
+    /** Gives every token the actor's `repoKey`. */
+    readonly bindTokens?: boolean;
   } = {},
 ) {
   const key = `repo-${crypto.randomUUID()}`;
+  const binding = options.bindTokens === true ? { repoKey: key } : {};
   const t0 = harness.clock.now() - 2 * MINUTE_MS;
   const [founder, steward, finance, agent, compromised] = (await Promise.all(
     Array.from({ length: 5 }, () => generateEd25519KeyPair()),
@@ -218,15 +269,15 @@ export async function createRepo(
   const incDigest = await digestOf(inception);
   const bedstoneId = formatBedstoneId(incDigest);
   const nowMs = harness.clock.now();
-  const token = await mint(bedstoneId, ["read", "stage", "append", "promote"], { nowMs });
+  const token = await mint(bedstoneId, ["read", "stage", "append", "promote"], { nowMs, ...binding });
   const handle = harness.client.bedstone.getOrCreate([key]);
   must(await handle.submitArtifact({ artifact: inception, blobs: init.blobs, token }));
   return {
     key, handle, t0, policy, init, inception, incDigest, bedstoneId, token,
     clock: harness.clock,
-    readToken: await mint(bedstoneId, ["read"], { keyId: "reader", nowMs }),
-    stageToken: await mint(bedstoneId, ["stage"], { keyId: "stager", nowMs }),
-    telemetryToken: await mint(bedstoneId, ["telemetry"], { keyId: "observer", nowMs }),
+    readToken: await mint(bedstoneId, ["read"], { keyId: "reader", nowMs, ...binding }),
+    stageToken: await mint(bedstoneId, ["stage"], { keyId: "stager", nowMs, ...binding }),
+    telemetryToken: await mint(bedstoneId, ["telemetry"], { keyId: "observer", nowMs, ...binding }),
     founder, steward, finance, agent, compromised,
   };
 }

@@ -1,9 +1,7 @@
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { defineConfig } from "vitest/config";
 
-// `.engine.spec.ts` keeps these out of the root `pnpm test`: each file starts a real Rivet engine process.
+// `.engine.spec.ts` keeps these out of the root `pnpm test`: each file starts a real Rivet engine process, on a port and
+// in a directory that test/fixtures.ts picks for it.
 export default defineConfig({
   test: {
     include: ["test/**/*.engine.spec.ts"],
@@ -12,7 +10,6 @@ export default defineConfig({
     hookTimeout: 120_000,
     fileParallelism: false,
     env: {
-      RIVETKIT_STORAGE_PATH: mkdtempSync(join(tmpdir(), "bedstone-rivet-")),
       RIVET_RUN_SERVICES: "0",
     },
   },

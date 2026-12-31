@@ -1,6 +1,7 @@
 export {
   BEDSTONE_EVENT,
   createBedstoneActor,
+  repoKeyForActor,
   type BedstoneActorEvents,
   type BedstoneActorOptions,
   type BedstoneActorVars,

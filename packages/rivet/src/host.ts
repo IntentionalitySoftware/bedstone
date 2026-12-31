@@ -48,6 +48,7 @@ import {
   isContainmentPolicyChange,
   isSignerRevokedAt,
   verifyArtifactAdmission,
+  withholdRoles,
 } from "./admission.js";
 import type { BedstoneBlobStore } from "./blob-store.js";
 import {
@@ -132,7 +133,7 @@ import {
   type ResourceStatusResponse,
 } from "./resources.js";
 import { computeStageExpiresAt, computeStageProtectedRefs } from "./schema.js";
-import type { BedstoneDatabase } from "./sql.js";
+import { DatabaseBusyError, type BedstoneDatabase } from "./sql.js";
 import {
   classifyTelemetryRefusal,
   computeTelemetryWindowBounds,
@@ -150,14 +151,17 @@ import {
   type TelemetryProposalGroupIdentity,
   type TelemetryRefusalCategory,
   type TelemetryThresholdHook,
+  type TelemetryThresholdNotification,
 } from "./telemetry.js";
 import {
   extractBearerToken,
+  fingerprintCapabilityToken,
   requiredScopeForArtifactKind,
   verifyCapabilityToken,
 } from "./tokens.js";
 import {
   bedstoneErrorToHttpStatus,
+  CAPABILITY_SCOPES,
   DEFAULT_ORPHAN_BLOB_GRACE_MS,
   DEFAULT_OUTBOX_MAX_ATTEMPTS,
   DEFAULT_PENDING_OUTBOX_LIMIT,
@@ -228,7 +232,7 @@ const STAGE_STATUSES: ReadonlySet<string> = new Set<StageProjection["status"]>([
 ]);
 const HISTORY_DEFAULT_LIMIT = 50;
 const HISTORY_MAX_LIMIT = 500;
-const MAX_REBUILD_ATTEMPTS = 4;
+const MAX_REBUILD_ATTEMPTS = 5;
 /** Kinds whose validity can change when another artifact is committed; the rest depend only on facts the commit rechecks. */
 const LOG_DEPENDENT_KINDS: ReadonlySet<ArtifactKind> = new Set<ArtifactKind>([
   "policy",
@@ -236,6 +240,17 @@ const LOG_DEPENDENT_KINDS: ReadonlySet<ArtifactKind> = new Set<ArtifactKind>([
   "promote",
   "approval",
 ]);
+/** Failed passes after which a rebuild makes ordinary commits wait, so that steady writes cannot keep it from finishing. */
+const REBUILD_ATTEMPTS_BEFORE_PAUSE = 2;
+/** Reads that found the log changing underneath them this many times take a transaction instead. */
+const MAX_OPTIMISTIC_READS = 3;
+/** Telemetry events that may wait for one write; beyond this their window is reported as partial. */
+const MAX_BUFFERED_TELEMETRY_EVENTS = 1_024;
+const MAX_BUFFERED_REFUSAL_COUNTS = 64;
+/** How long refusals that no other telemetry write picks up may stay in memory only. */
+const REFUSAL_FLUSH_DELAY_MS = 5_000;
+/** How long the actor is kept awake for one `telemetryThreshold` callback. */
+const TELEMETRY_HOOK_TIMEOUT_MS = 10_000;
 /** How soon GC retries blobs that were pinned or that the blob store failed to delete. */
 const ORPHAN_RETRY_DELAY_MS = 30_000;
 /** How soon GC retries after a pass that failed as a whole, such as on a full database. */
@@ -285,6 +300,20 @@ interface GcPass {
   readonly maxStages: number;
   readonly collectOrphans: boolean;
   readonly outboxLimit: number;
+}
+
+interface TelemetryEvent {
+  readonly nowMs: number;
+  readonly record: (
+    capacityBand: CapacityBand,
+  ) => Promise<{ readonly windowStartMs: number; readonly skippedUnderCritical: boolean }>;
+}
+
+interface RefusalCount {
+  nowMs: number;
+  readonly category: TelemetryRefusalCategory;
+  readonly preAuth: boolean;
+  count: number;
 }
 
 interface CollectableStage {
@@ -374,8 +403,18 @@ export interface BedstoneHostOptions {
   readonly blobStore?: BedstoneBlobStore;
   /** The WebAuthn origin to require, when it is narrower than the repository's allowed origins. */
   readonly expectedOrigin?: string;
+  /**
+   * `true` refuses capability tokens without a `repoKey`, so a token for one repository can never be used to create
+   * another one under a different actor key. Recommended when several tenants share a deployment (default: `false`).
+   */
+  readonly requireRepoKeyBinding?: boolean;
   /** Receives outbox events during `POST /drain-outbox`. */
   readonly outboxEmitter?: BedstoneOutboxEmitter;
+  /**
+   * Whether every commit also queues an outbox event. Defaults to `"enabled"` with an `outboxEmitter` and to
+   * `"disabled"` without one, because an undrained outbox stops ordinary writes at `maxPendingOutboxEvents`.
+   */
+  readonly outbox?: "enabled" | "disabled";
   /** Called at most once per telemetry window for each threshold that is crossed. */
   readonly telemetryThreshold?: TelemetryThresholdHook;
   /** How long an uploaded blob may stay unreferenced before cleanup deletes it (default: 1 hour). */
@@ -388,6 +427,10 @@ export interface BedstoneHostPorts {
   readonly alarm: AlarmPort;
   /** Unique per actor; separates repositories that share one blob store. */
   readonly blobNamespace: string;
+  /** What a capability token's `repoKey` must equal here. */
+  readonly repoKey: string;
+  /** Keeps the actor running until work that no request waits for has settled. */
+  readonly runInBackground?: (work: Promise<void>) => void;
   /** Called after an artifact is durably committed. Must not throw. */
   readonly onCommitted?: (event: BedstoneRealtimeEvent) => void;
 }
@@ -423,9 +466,15 @@ export class BedstoneRepositoryHost {
   private readonly reservations = new InFlightReservationManager();
   private readonly bodyIntake = new RequestBodyIntake(this.reservations);
   private readonly bundleReservations = new InFlightReservationManager();
+  private readonly explainReservations = new InFlightReservationManager();
   private readonly rebuildReservations = new InFlightReservationManager();
+  /** Rebuilds that ordinary commits and GC wait for, because the log kept changing under them. */
+  private readonly commitPauses = new Set<Promise<void>>();
   private readonly repoReadWindow = new SlidingWindowCounter();
+  /** The next three are keyed by token, so one token holder can only ever use up their own allowance. */
+  private readonly controlWindow = new BoundedKeyedSlidingWindow();
   private readonly unprovenWriteWindow = new BoundedKeyedSlidingWindow();
+  private readonly replayWindow = new BoundedKeyedSlidingWindow();
   private readonly repoRequestWindow = new SlidingWindowCounter();
   private readonly repoWriteWindow = new SlidingWindowCounter();
   private readonly repoIngressBytesWindow = new SlidingWindowCounter();
@@ -434,6 +483,14 @@ export class BedstoneRepositoryHost {
   private readonly issuerWriteWindow = new BoundedKeyedSlidingWindow();
   private readonly telemetryThresholds = new TelemetryThresholdTracker();
   private readonly telemetryOverflowWindows = new Set<number>();
+  private readonly telemetryEvents: TelemetryEvent[] = [];
+  /** Refusals not yet in the database. They are only counted here, so refusing a request costs no transaction. */
+  private readonly refusalCounts = new Map<string, RefusalCount>();
+  private telemetryFlush: Promise<void> | null = null;
+  private refusalFlushTimer: NodeJS.Timeout | undefined;
+  private thresholdCheck: Promise<void> | null = null;
+  private thresholdCheckNeeded = false;
+  private cachedBedstoneId: string | null = null;
 
   private alarmQueue: Promise<unknown> = Promise.resolve();
 
@@ -456,9 +513,22 @@ export class BedstoneRepositoryHost {
     return host;
   }
 
-  /** One consistent view of the database across several statements. */
+  /** One consistent view of the database across several statements, for work that must also exclude writers. */
   private readTransaction<T>(run: () => Promise<T>): Promise<T> {
     return this.sql.transaction("bedstone.read", run);
+  }
+
+  /**
+   * One consistent view of the log and everything derived from it, without a transaction: the read is repeated when an
+   * artifact was committed or collected meanwhile. Many readers therefore never fill the queue that writers wait in.
+   */
+  private async readConsistently<T>(run: (logRevision: string) => Promise<T>): Promise<T> {
+    for (let attempt = 0; attempt < MAX_OPTIMISTIC_READS; attempt++) {
+      const before = await this.readLogRevision();
+      const value = await run(before);
+      if ((await this.readLogRevision()) === before) return value;
+    }
+    return this.readTransaction(async () => run(await this.readLogRevision()));
   }
 
   private async readPersistedCapacityBand(): Promise<CapacityBand> {
@@ -689,6 +759,38 @@ export class BedstoneRepositoryHost {
     return `${row?.seq ?? 0}:${row?.cnt ?? 0}`;
   }
 
+  private get outboxEnabled(): boolean {
+    return (
+      (this.options.outbox ??
+        (this.options.outboxEmitter !== undefined ? "enabled" : "disabled")) === "enabled"
+    );
+  }
+
+  /** Refuses an artifact that is already in the log, or that was collected from it and may not return. */
+  private async findRepeatedArtifact(
+    artifactDigest: string,
+  ): Promise<Result<void, BedstoneError>> {
+    const row = (await this.sql.exec<{ committed: number; collected: number }>(
+      `SELECT EXISTS(SELECT 1 FROM artifacts WHERE digest = ?) AS committed,
+              EXISTS(SELECT 1 FROM gc_stage_tombstones WHERE digest = ?) AS collected`,
+      artifactDigest,
+      artifactDigest,
+    ))[0];
+    if (!row?.committed && !row?.collected) return ok(undefined);
+    return err({
+      code: "BindingMismatch",
+      message: row.committed
+        ? `Artifact "${artifactDigest}" already exists in repository`
+        : `Stage "${artifactDigest}" was previously garbage-collected and cannot be re-submitted`,
+      artifactDigest,
+      field: "digest",
+    });
+  }
+
+  private async awaitCommitPauses(): Promise<void> {
+    while (this.commitPauses.size > 0) await Promise.all(this.commitPauses);
+  }
+
   /** Marks a submission as awaiting signature checks until the returned function is called (idempotent). */
   private beginAdmission(): () => void {
     let settle!: () => void;
@@ -807,13 +909,26 @@ export class BedstoneRepositoryHost {
     );
   }
 
-  /** Reports an blob store failure as a retryable host condition instead of an exception or an invalid-artifact error. */
-  private async withTypedBlobStoreErrors<T>(
+  /** Reports a blob store failure or a full transaction queue as a retryable refusal instead of an exception. */
+  private async withTypedHostErrors<T>(
     run: () => Promise<Result<T, BedstoneHostError>>,
   ): Promise<Result<T, BedstoneHostError>> {
     try {
       return await run();
     } catch (error) {
+      if (error instanceof DatabaseBusyError) {
+        return err(
+          capacityExceededError({
+            resource: "database_busy",
+            capacityBand: await this.readPersistedCapacityBand(),
+            retryable: true,
+            retryAfterMs: 1_000,
+            message: error.message,
+            nextAction: "Retry the same request with backoff",
+            httpStatus: 503,
+          }),
+        );
+      }
       if (!(error instanceof BlobStoreUnavailableError)) throw error;
       return err(
         capacityExceededError({
@@ -909,11 +1024,10 @@ export class BedstoneRepositoryHost {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: ["read", "telemetry"],
+      meter: "read",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
-    const initializedRes = this.refuseUninitialized(bedstoneId);
-    if (!initializedRes.ok) return initializedRes;
 
     const nowMs = this.clock.now();
     const bandState = await this.refreshCapacityBand(nowMs);
@@ -1021,72 +1135,125 @@ export class BedstoneRepositoryHost {
     };
   }
 
-  private async maybeNotifyTelemetryThreshold(nowMs: number): Promise<void> {
+  /**
+   * Checks the operator's thresholds without anyone waiting for it: a slow or broken callback must not hold a request,
+   * its operation slot, or the next check.
+   */
+  private notifyTelemetryThresholds(): void {
     const hook = this.options.telemetryThreshold;
     if (hook === undefined) return;
-    let activity: ProposalActivityResponse;
-    try {
-      const snapshot = await this.readLiveTelemetryStorageSnapshot(nowMs);
-      activity = (await readProposalActivity(this.sql, {
-        ...snapshot,
-        nowMs,
-        limits: this.resolvedLimits,
-        inMemoryPartialWindows: this.telemetryOverflowWindows,
-      }));
-    } catch {
-      return;
-    }
-    const trigger = this.telemetryThresholds.evaluateAndClaim({
-      activity,
-      thresholds: hook.thresholds,
-      nowMs,
-      maxWindows: this.resolvedLimits.maxTelemetryWindows,
+    this.thresholdCheckNeeded = true;
+    if (this.thresholdCheck !== null) return;
+    this.thresholdCheck = this.checkTelemetryThresholds(hook).finally(() => {
+      this.thresholdCheck = null;
     });
-    if (trigger === null) return;
-    try {
-      await hook.onTelemetryThreshold({
+    this.ports.runInBackground?.(this.thresholdCheck);
+  }
+
+  private async checkTelemetryThresholds(hook: TelemetryThresholdHook): Promise<void> {
+    while (this.thresholdCheckNeeded) {
+      this.thresholdCheckNeeded = false;
+      const nowMs = this.clock.now();
+      let activity: ProposalActivityResponse;
+      try {
+        activity = await readProposalActivity(this.sql, {
+          ...(await this.readLiveTelemetryStorageSnapshot(nowMs)),
+          nowMs,
+          limits: this.resolvedLimits,
+          inMemoryPartialWindows: this.telemetryOverflowWindows,
+        });
+      } catch {
+        return;
+      }
+      const trigger = this.telemetryThresholds.evaluateAndClaim({
+        activity,
+        thresholds: hook.thresholds,
+        nowMs,
+        maxWindows: this.resolvedLimits.maxTelemetryWindows,
+      });
+      if (trigger === null) continue;
+      const calling = this.callTelemetryHook(hook, {
         trigger,
         windowStartMs: activity.windowStartMs,
         windowEndMs: activity.windowEndMs,
         activity,
         triggeredAt: Math.trunc(nowMs),
       });
-    } catch {
-      // Threshold notifications are strictly observational and must never fail writes or refusals.
+      this.ports.runInBackground?.(calling);
     }
   }
 
-  private async recordTelemetryRefusalAndNotify(
+  private async callTelemetryHook(
+    hook: TelemetryThresholdHook,
+    notification: TelemetryThresholdNotification,
+  ): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        hook.onTelemetryThreshold(notification),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, TELEMETRY_HOOK_TIMEOUT_MS);
+        }),
+      ]);
+    } catch {
+      // Threshold notifications are strictly observational and must never fail writes or refusals.
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Counts one refused request in memory. The count reaches the database with the next telemetry write. */
+  private countRefusal(
+    nowMs: number,
+    category: TelemetryRefusalCategory,
+    preAuth: boolean,
+  ): void {
+    const { windowStartMs } = computeTelemetryWindowBounds(
+      nowMs,
+      this.resolvedLimits.telemetryWindowSeconds,
+    );
+    const key = `${windowStartMs}:${category}:${preAuth}`;
+    const counted = this.refusalCounts.get(key);
+    if (counted !== undefined) {
+      counted.count++;
+    } else if (this.refusalCounts.size < MAX_BUFFERED_REFUSAL_COUNTS) {
+      this.refusalCounts.set(key, { nowMs, category, preAuth, count: 1 });
+    } else {
+      this.markTelemetryOverflowWindow(windowStartMs);
+    }
+    if (this.refusalFlushTimer === undefined) {
+      this.refusalFlushTimer = setTimeout(() => {
+        this.refusalFlushTimer = undefined;
+        void this.flushTelemetry();
+      }, REFUSAL_FLUSH_DELAY_MS);
+      this.refusalFlushTimer.unref();
+    }
+  }
+
+  /** Requests refused before authorization never wait for a write, and never cause one of their own. */
+  private async recordRefusal(
     nowMs: number,
     category: TelemetryRefusalCategory,
     preAuth: boolean,
   ): Promise<void> {
-    const limits = this.resolvedLimits;
-    const capacityBand = await this.readPersistedCapacityBand();
-    const bounds = computeTelemetryWindowBounds(
-      nowMs,
-      limits.telemetryWindowSeconds,
-    );
-    try {
-      const res = await this.sql.transaction("bedstone.telemetry", () =>
-        recordTelemetryRefusal(this.sql, {
-          nowMs,
-          limits,
-          capacityBand,
-          category,
-          preAuth,
-        }),
-      );
-      if (res.skippedUnderCritical) {
-        this.markTelemetryOverflowWindow(res.windowStartMs);
-      }
-    } catch {
-      this.markTelemetryOverflowWindow(bounds.windowStartMs);
-    }
-    await this.maybeNotifyTelemetryThreshold(nowMs);
+    this.countRefusal(nowMs, category, preAuth);
+    if (!preAuth) await this.flushTelemetry();
   }
 
-  private async recordTelemetryStageAndNotify(params: {
+  /** Resolves once the event is in the database, or was given up on and its window marked as partial. */
+  private async recordTelemetry(
+    nowMs: number,
+    record: TelemetryEvent["record"],
+  ): Promise<void> {
+    if (this.telemetryEvents.length >= MAX_BUFFERED_TELEMETRY_EVENTS) {
+      this.markTelemetryLost([{ nowMs }]);
+      return;
+    }
+    this.telemetryEvents.push({ nowMs, record });
+    await this.flushTelemetry();
+  }
+
+  private recordStageTelemetry(params: {
     readonly nowMs: number;
     readonly verifiedSigners: readonly string[];
     readonly issuerId?: string;
@@ -1095,81 +1262,77 @@ export class BedstoneRepositoryHost {
     readonly refusalCategory?: TelemetryRefusalCategory;
     readonly group?: TelemetryProposalGroupIdentity;
   }): Promise<void> {
-    const limits = this.resolvedLimits;
-    const capacityBand = await this.readPersistedCapacityBand();
-    const bounds = computeTelemetryWindowBounds(
-      params.nowMs,
-      limits.telemetryWindowSeconds,
+    return this.recordTelemetry(params.nowMs, (capacityBand) =>
+      recordTelemetryStageEvent(this.sql, {
+        ...params,
+        limits: this.resolvedLimits,
+        capacityBand,
+      }),
     );
-    try {
-      const res = await this.sql.transaction("bedstone.telemetry", () =>
-        recordTelemetryStageEvent(this.sql, {
-          ...params,
-          limits,
-          capacityBand,
-        }),
-      );
-      if (res.skippedUnderCritical) {
-        this.markTelemetryOverflowWindow(res.windowStartMs);
-      }
-    } catch {
-      this.markTelemetryOverflowWindow(bounds.windowStartMs);
-    }
-    await this.maybeNotifyTelemetryThreshold(params.nowMs);
   }
 
-  private async recordTelemetryBlobBytesAndNotify(
-    nowMs: number,
-    bytes: number,
-  ): Promise<void> {
-    const limits = this.resolvedLimits;
-    const capacityBand = await this.readPersistedCapacityBand();
-    const bounds = computeTelemetryWindowBounds(
-      nowMs,
-      limits.telemetryWindowSeconds,
-    );
-    try {
-      const res = await this.sql.transaction("bedstone.telemetry", () =>
-        recordTelemetryBlobBytes(this.sql, {
-          nowMs,
-          limits,
-          capacityBand,
-          bytes,
-        }),
+  private markTelemetryLost(events: Iterable<{ readonly nowMs: number }>): void {
+    for (const { nowMs } of events) {
+      this.markTelemetryOverflowWindow(
+        computeTelemetryWindowBounds(nowMs, this.resolvedLimits.telemetryWindowSeconds)
+          .windowStartMs,
       );
-      if (res.skippedUnderCritical) {
-        this.markTelemetryOverflowWindow(res.windowStartMs);
-      }
-    } catch {
-      this.markTelemetryOverflowWindow(bounds.windowStartMs);
     }
   }
 
-  private async recordTelemetryNonStageExactRetryAndNotify(
-    nowMs: number,
-    bytesIngested: number,
-  ): Promise<void> {
-    const limits = this.resolvedLimits;
+  /**
+   * Writes everything recorded so far in one transaction. Callers share the flush that is still waiting to start, so
+   * telemetry never takes more than one place in the transaction queue.
+   */
+  async flushTelemetry(): Promise<void> {
+    if (this.telemetryFlush === null) {
+      if (this.telemetryEvents.length === 0 && this.refusalCounts.size === 0) return;
+      this.telemetryFlush = this.writeBufferedTelemetry();
+    }
+    await this.telemetryFlush;
+  }
+
+  private async writeBufferedTelemetry(): Promise<void> {
+    let taken: { readonly events: TelemetryEvent[]; readonly refusals: RefusalCount[] } | null = null;
+    // From here on new events belong to the next flush.
+    const take = () => {
+      this.telemetryFlush = null;
+      taken = {
+        events: this.telemetryEvents.splice(0),
+        refusals: Array.from(this.refusalCounts.values()),
+      };
+      this.refusalCounts.clear();
+      return taken;
+    };
     const capacityBand = await this.readPersistedCapacityBand();
-    const bounds = computeTelemetryWindowBounds(
-      nowMs,
-      limits.telemetryWindowSeconds,
-    );
     try {
-      const res = await this.sql.transaction("bedstone.telemetry", () =>
-        recordTelemetryNonStageExactRetry(this.sql, {
-          nowMs,
-          limits,
-          capacityBand,
-          bytesIngested,
-        }),
-      );
-      if (res.skippedUnderCritical) {
-        this.markTelemetryOverflowWindow(res.windowStartMs);
+      const skippedWindows = await this.sql.transaction("bedstone.telemetry", async () => {
+        const { events, refusals } = take();
+        const skipped: number[] = [];
+        const write = async (record: TelemetryEvent["record"]) => {
+          const res = await record(capacityBand);
+          if (res.skippedUnderCritical) skipped.push(res.windowStartMs);
+        };
+        for (const { record } of events) await write(record);
+        for (const refusal of refusals) {
+          await write(() =>
+            recordTelemetryRefusal(this.sql, {
+              ...refusal,
+              limits: this.resolvedLimits,
+              capacityBand,
+            }),
+          );
+        }
+        return skipped;
+      });
+      for (const windowStartMs of skippedWindows) {
+        this.markTelemetryOverflowWindow(windowStartMs);
       }
     } catch {
-      this.markTelemetryOverflowWindow(bounds.windowStartMs);
+      const { events, refusals } = taken ?? take();
+      this.markTelemetryLost([...events, ...refusals]);
     }
+    this.notifyTelemetryThresholds();
   }
 
   private async tryRecordExactRetryForDigest(
@@ -1234,7 +1397,7 @@ export class BedstoneRepositoryHost {
       } catch {
         // ignore read error; still record retry
       }
-      await this.recordTelemetryStageAndNotify({
+      await this.recordStageTelemetry({
         nowMs,
         verifiedSigners,
         ...(issuerId !== undefined ? { issuerId } : {}),
@@ -1249,7 +1412,14 @@ export class BedstoneRepositoryHost {
       });
       return true;
     }
-    await this.recordTelemetryNonStageExactRetryAndNotify(nowMs, ingressBytes);
+    await this.recordTelemetry(nowMs, (capacityBand) =>
+      recordTelemetryNonStageExactRetry(this.sql, {
+        nowMs,
+        limits: this.resolvedLimits,
+        capacityBand,
+        bytesIngested: ingressBytes,
+      }),
+    );
     return true;
   }
 
@@ -1264,12 +1434,11 @@ export class BedstoneRepositoryHost {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "telemetry",
+      meter: "control",
       expectedBedstoneId: bedstoneId ?? undefined,
       recordTelemetryOnFailure: false,
     });
     if (!authRes.ok) return authRes;
-    const initializedRes = this.refuseUninitialized(bedstoneId);
-    if (!initializedRes.ok) return initializedRes;
 
     if (
       req.windowSeconds !== undefined &&
@@ -1302,6 +1471,7 @@ export class BedstoneRepositoryHost {
       });
     }
 
+    await this.flushTelemetry();
     const nowMs = this.clock.now();
     const snapshot = await this.readLiveTelemetryStorageSnapshot(nowMs);
     return ok(
@@ -1330,20 +1500,22 @@ export class BedstoneRepositoryHost {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "telemetry",
+      meter: "control",
       expectedBedstoneId: bedstoneId ?? undefined,
       recordTelemetryOnFailure: false,
     });
     if (!authRes.ok) return authRes;
-    const initializedRes = this.refuseUninitialized(bedstoneId);
-    if (!initializedRes.ok) return initializedRes;
 
+    await this.flushTelemetry();
     const nowMs = this.clock.now();
-    const purged = await this.sql.transaction("bedstone.telemetry_purge", () =>
-      purgeTelemetry(this.sql, nowMs),
-    );
-    this.telemetryThresholds.clear();
-    this.telemetryOverflowWindows.clear();
-    return ok(purged);
+    return this.withTypedHostErrors(async () => {
+      const purged = await this.sql.transaction("bedstone.telemetry_purge", () =>
+        purgeTelemetry(this.sql, nowMs),
+      );
+      this.telemetryThresholds.clear();
+      this.telemetryOverflowWindows.clear();
+      return ok(purged);
+    });
   }
 
   private rememberVerifiedBlobSize(
@@ -1433,57 +1605,47 @@ export class BedstoneRepositoryHost {
     return this.options.requireTokens ?? this.options.tokenVerifier !== undefined;
   }
 
-  /** Without an inception there is nothing to bind a token to, so a token for any other repository would pass. */
-  private refuseUninitialized(
-    bedstoneId: string | null,
-  ): Result<void, BedstoneError> {
-    return bedstoneId === null && this.isTokenRequired()
-      ? err({
-          code: "InvalidManifest",
-          message:
-            "Repository has not been initialized with an inception artifact",
-        })
-      : ok(undefined);
-  }
   private async getInitializedBedstoneId(): Promise<string | null> {
+    if (this.cachedBedstoneId !== null) return this.cachedBedstoneId;
     const first = (await this.sql
       .exec<{ digest: string }>(
         "SELECT digest FROM artifacts ORDER BY seq ASC LIMIT 1",
       ))[0];
-    return first ? formatBedstoneId(first.digest) : null;
+    // An inception is never deleted, so once there is one the answer stays the same.
+    if (first !== undefined) this.cachedBedstoneId = formatBedstoneId(first.digest);
+    return this.cachedBedstoneId;
   }
 
   private async authorize(params: {
     readonly token?: string;
     readonly requiredScope: CapabilityScope | readonly CapabilityScope[];
     readonly expectedBedstoneId?: string;
+    /** Which request window pays for this call; `null` when the caller charges another one. */
+    readonly meter: "read" | "control" | null;
+    /** For creating a repository. Everything else needs one: without an inception, any repository's token would pass. */
+    readonly allowUninitialized?: boolean;
     readonly recordTelemetryOnFailure?: boolean;
     readonly telemetryNowMs?: number;
   }): Promise<Result<CapabilityTokenPayload | null, BedstoneHostError>> {
-    const recordAuthFailure = async () => {
+    const refuse = (error: BedstoneError): Result<never, BedstoneHostError> => {
       if (params.recordTelemetryOnFailure !== false) {
-        await this.recordTelemetryRefusalAndNotify(
-          params.telemetryNowMs ?? this.clock.now(),
-          "AuthFailed",
-          true,
-        );
+        this.countRefusal(params.telemetryNowMs ?? this.clock.now(), "AuthFailed", true);
       }
+      return err(error);
     };
     const required = this.isTokenRequired();
     if (!required && params.token === undefined) {
-      return await this.chargeRead(params.requiredScope, null);
+      return this.chargeRequest(params.meter, null, undefined);
     }
     if (!params.token) {
-      await recordAuthFailure();
-      return err({
+      return refuse({
         code: "InsufficientRole",
         message: "Missing scoped capability token",
       });
     }
     const config = this.options.tokenVerifier;
     if (config === undefined) {
-      await recordAuthFailure();
-      return err({
+      return refuse({
         code: "BindingMismatch",
         message: "Capability token verification keys are not configured",
         field: "capability_token",
@@ -1492,57 +1654,88 @@ export class BedstoneRepositoryHost {
     // Always enforce capability token expiry against the host's own clock.
     const res = await verifyCapabilityToken(params.token, config, {
       expectedBedstoneId: params.expectedBedstoneId,
+      expectedRepoKey: this.ports.repoKey,
+      requireRepoKey: this.options.requireRepoKeyBinding === true,
       requiredScope: params.requiredScope,
       nowMs: this.clock.now(),
     });
-    if (!res.ok) {
-      await recordAuthFailure();
-      return res;
+    if (!res.ok) return refuse(res.error);
+    if (
+      required &&
+      params.expectedBedstoneId === undefined &&
+      params.allowUninitialized !== true
+    ) {
+      return err({
+        code: "InvalidManifest",
+        message: "Repository has not been initialized with an inception artifact",
+      });
     }
-    return await this.chargeRead(params.requiredScope, res.value);
+    return this.chargeRequest(params.meter, res.value, params.token);
   }
 
   /** Whether this token, or its absence, allows reading the repository. */
   async canRead(token: string | undefined): Promise<boolean> {
-    const bedstoneId = await this.getInitializedBedstoneId();
-    if (!this.refuseUninitialized(bedstoneId).ok) return false;
     const authRes = await this.authorize({
       token,
       requiredScope: "read",
-      expectedBedstoneId: bedstoneId ?? undefined,
+      expectedBedstoneId: (await this.getInitializedBedstoneId()) ?? undefined,
+      meter: "read",
     });
     return authRes.ok;
   }
 
-  /** Reads have their own request window, so a read-only token can never use up what writers need. */
-  private async chargeRead(
-    requiredScope: CapabilityScope | readonly CapabilityScope[],
-    token: CapabilityTokenPayload | null,
+  /** Whether a client may hold a connection open. Any valid token for this repository will do, whatever its scope. */
+  async canConnect(
+    token: string | undefined,
+    options: { readonly recordRefusal: boolean } = { recordRefusal: true },
+  ): Promise<boolean> {
+    const authRes = await this.authorize({
+      token,
+      requiredScope: CAPABILITY_SCOPES,
+      expectedBedstoneId: (await this.getInitializedBedstoneId()) ?? undefined,
+      meter: null,
+      allowUninitialized: true,
+      recordTelemetryOnFailure: options.recordRefusal,
+    });
+    return authRes.ok;
+  }
+
+  private async tokenKey(token: string | undefined): Promise<string> {
+    return token === undefined ? "anonymous" : fingerprintCapabilityToken(token);
+  }
+
+  /**
+   * Readers share one window, apart from writers, so they can never use up what writers need. Maintenance, telemetry,
+   * and status calls by tokens without `read` have a window per token, so none of them can lock an operator out.
+   */
+  private async chargeRequest(
+    meter: "read" | "control" | null,
+    payload: CapabilityTokenPayload | null,
+    token: string | undefined,
   ): Promise<Result<CapabilityTokenPayload | null, BedstoneHostError>> {
-    if (requiredScope !== "read") return ok(token);
-    const limits = this.resolvedLimits;
+    if (meter === null) return ok(payload);
+    const { rateWindowMs, repoMaxRequestsPerWindow: limit } = this.resolvedLimits;
     const nowMs = this.clock.now();
-    const check = this.repoReadWindow.check(
-      nowMs,
-      limits.rateWindowMs,
-      1,
-      limits.repoMaxRequestsPerWindow,
-    );
+    const shared = meter === "read" && (payload === null || payload.scopes.includes("read"));
+    const check = shared
+      ? this.repoReadWindow.check(nowMs, rateWindowMs, 1, limit)
+      : this.controlWindow.reserve(await this.tokenKey(token), nowMs, rateWindowMs, 1, limit);
     if (!check.allowed) {
       return err(
         rateLimitedError({
           scope: "repository",
           retryAfterMs: check.retryAfterMs,
           capacityBand: await this.readPersistedCapacityBand(),
-          limitCount: limits.repoMaxRequestsPerWindow,
-          message: `Repository read rate limit (${limits.repoMaxRequestsPerWindow} per ${limits.rateWindowMs}ms) exceeded`,
+          limitCount: limit,
+          message: `${shared ? "Repository read" : "Maintenance request"} rate limit (${limit} per ${rateWindowMs}ms) exceeded`,
           nextAction: "Wait for retryAfterMs and retry with backoff",
         }),
       );
     }
-    this.repoReadWindow.record(nowMs, limits.rateWindowMs, 1);
-    return ok(token);
+    if (shared) this.repoReadWindow.record(nowMs, rateWindowMs, 1);
+    return ok(payload);
   }
+
   private pinInFlightBlobs(shas: Iterable<string>): () => void {
     const pinned = Array.from(new Set(shas));
     for (const sha of pinned) {
@@ -2086,6 +2279,7 @@ export class BedstoneRepositoryHost {
     const trace: {
       authPassed: boolean;
       authFailedRecorded: boolean;
+      callerCanRead: boolean;
       artifact?: SignedArtifact;
       artifactDigest?: string;
       canonicalJson?: string;
@@ -2098,13 +2292,15 @@ export class BedstoneRepositoryHost {
     } = {
       authPassed: externalReservation !== undefined,
       authFailedRecorded: false,
+      callerCanRead: true,
       ingressBytes: 0,
       nowMs: this.clock.now(),
     };
 
-    const result = await this.withTypedBlobStoreErrors(() =>
+    let result = await this.withTypedHostErrors(() =>
       this.executeSubmitArtifact(req, externalReservation, trace),
     );
+    if (!result.ok && !trace.callerCanRead) result = err(withholdRoles(result.error));
 
     if (result.ok) {
       if (
@@ -2112,7 +2308,7 @@ export class BedstoneRepositoryHost {
         trace.verifiedSigners !== undefined &&
         trace.policyDigest !== undefined
       ) {
-        await this.recordTelemetryStageAndNotify({
+        await this.recordStageTelemetry({
           nowMs: trace.nowMs,
           verifiedSigners: trace.verifiedSigners,
           ...(trace.issuerId !== undefined ? { issuerId: trace.issuerId } : {}),
@@ -2157,7 +2353,7 @@ export class BedstoneRepositoryHost {
       trace.artifact?.kind === "stage" &&
       trace.verifiedSigners !== undefined
     ) {
-      await this.recordTelemetryStageAndNotify({
+      await this.recordStageTelemetry({
         nowMs: trace.nowMs,
         verifiedSigners: trace.verifiedSigners,
         ...(trace.issuerId !== undefined ? { issuerId: trace.issuerId } : {}),
@@ -2167,7 +2363,7 @@ export class BedstoneRepositoryHost {
       });
     } else {
       const preAuth = !trace.authPassed && this.isTokenRequired();
-      await this.recordTelemetryRefusalAndNotify(
+      await this.recordRefusal(
         trace.nowMs,
         category,
         preAuth,
@@ -2183,6 +2379,7 @@ export class BedstoneRepositoryHost {
     trace: {
       authPassed: boolean;
       authFailedRecorded: boolean;
+      callerCanRead: boolean;
       artifact?: SignedArtifact;
       artifactDigest?: string;
       canonicalJson?: string;
@@ -2197,6 +2394,22 @@ export class BedstoneRepositoryHost {
     const limits = this.resolvedLimits;
     const preNowMs = trace.nowMs;
     const currentBandHint = await this.readPersistedCapacityBand();
+
+    // The HTTP route has already done this. The exact scope is checked below, once the artifact's kind is known.
+    if (externalReservation === undefined) {
+      const earlyAuth = await this.authorize({
+        token: req.token,
+        requiredScope: ["stage", "append", "promote"],
+        meter: null,
+        allowUninitialized: true,
+        expectedBedstoneId: (await this.getInitializedBedstoneId()) ?? undefined,
+        telemetryNowMs: preNowMs,
+      });
+      if (!earlyAuth.ok) {
+        trace.authFailedRecorded = true;
+        return earlyAuth;
+      }
+    }
 
     // Early direct-RPC / raw payload byte & map count bounds before parsing/hashing
     let rawJsonBytes = 0;
@@ -2318,6 +2531,7 @@ export class BedstoneRepositoryHost {
       const authRes = await this.authorize({
         token: req.token,
         requiredScope: requiredScopeForArtifactKind(artifact.kind),
+        meter: null,
         expectedBedstoneId: targetBedstoneId,
         telemetryNowMs: preNowMs,
       });
@@ -2326,12 +2540,14 @@ export class BedstoneRepositoryHost {
         return authRes;
       }
       trace.authPassed = true;
+      const callerCanRead = authRes.value === null || authRes.value.scopes.includes("read");
+      trace.callerCanRead = callerCanRead;
 
       const bandState = await this.refreshCapacityBand(preNowMs);
       const ingressBytes = manifestBytes + reqBlobsTotalBytes;
       const { clock } = this;
 
-      const snapshotRes = await this.readTransaction(() => this.openVerificationSnapshot());
+      const snapshotRes = await this.openVerificationSnapshot();
       if (!snapshotRes.ok) return snapshotRes;
       const snapshot = snapshotRes.value;
       if (artifact.kind === "inception" && snapshot !== null) {
@@ -2346,28 +2562,29 @@ export class BedstoneRepositoryHost {
 
       // Until the signatures verify, a submission may only spend its own token's allowance: no pins, no blob
       // store, no shared window, and no error that describes repository state to a token without read access.
-      const tokenKey = authRes.value?.keyId ?? "anonymous";
+      // The allowance is taken before the check and given back after it, so concurrent forgeries cannot all slip through.
+      // Policies have their own, so forged artifacts of other kinds never stop a revocation sent with the same token.
+      const tokenKey = await this.tokenKey(authRes.value === null ? undefined : req.token);
       const isPriorityWrite = artifact.kind === "policy";
-      if (!isPriorityWrite) {
-        const unprovenCheck = this.unprovenWriteWindow.check(
-          tokenKey,
-          preNowMs,
-          limits.rateWindowMs,
-          1,
-          limits.repoMaxWritesPerWindow,
+      const unprovenKey = isPriorityWrite ? `policy:${tokenKey}` : tokenKey;
+      const unprovenCheck = this.unprovenWriteWindow.reserve(
+        unprovenKey,
+        preNowMs,
+        limits.rateWindowMs,
+        1,
+        limits.repoMaxWritesPerWindow,
+      );
+      if (!unprovenCheck.allowed) {
+        return err(
+          rateLimitedError({
+            scope: "repository",
+            retryAfterMs: unprovenCheck.retryAfterMs,
+            capacityBand: bandState.band,
+            limitCount: limits.repoMaxWritesPerWindow,
+            message: `This token submitted too many artifacts with unverifiable signatures (${limits.repoMaxWritesPerWindow} per ${limits.rateWindowMs}ms)`,
+            nextAction: "Sign artifacts with a key registered in the active policy",
+          }),
         );
-        if (!unprovenCheck.allowed) {
-          return err(
-            rateLimitedError({
-              scope: "repository",
-              retryAfterMs: unprovenCheck.retryAfterMs,
-              capacityBand: bandState.band,
-              limitCount: limits.repoMaxWritesPerWindow,
-              message: `This token submitted too many artifacts with unverifiable signatures (${limits.repoMaxWritesPerWindow} per ${limits.rateWindowMs}ms)`,
-              nextAction: "Sign artifacts with a key registered in the active policy",
-            }),
-          );
-        }
       }
       const checkAdmission = (context: ArtifactVerificationContext | null) =>
         verifyArtifactAdmission({
@@ -2377,21 +2594,35 @@ export class BedstoneRepositoryHost {
           requireActivePolicyHead: true,
           clockNowMs: clock.now(),
           expectedOrigin: this.options.expectedOrigin,
-          callerCanRead:
-            authRes.value === null || authRes.value.scopes.includes("read"),
+          callerCanRead,
           crypto: this.cryptoPort,
         });
-      await snapshot?.preload(artifact);
       const admissionRes =
         snapshot === null ? await checkAdmission(null) : await snapshot.run(checkAdmission);
-      if (!admissionRes.ok) {
-        this.unprovenWriteWindow.record(
+      if (!admissionRes.ok) return admissionRes;
+      this.unprovenWriteWindow.refund(unprovenKey, 1);
+
+      // Anyone who has seen an artifact can send it again, so a repeat must not spend what new writes share.
+      const repeatRes = await this.findRepeatedArtifact(artifactDigest);
+      if (!repeatRes.ok) {
+        const replayCheck = this.replayWindow.reserve(
           tokenKey,
           preNowMs,
           limits.rateWindowMs,
           1,
+          limits.repoMaxWritesPerWindow,
         );
-        return admissionRes;
+        if (replayCheck.allowed) return repeatRes;
+        return err(
+          rateLimitedError({
+            scope: "repository",
+            retryAfterMs: replayCheck.retryAfterMs,
+            capacityBand: bandState.band,
+            limitCount: limits.repoMaxWritesPerWindow,
+            message: `This token repeated too many artifacts that were already submitted (${limits.repoMaxWritesPerWindow} per ${limits.rateWindowMs}ms)`,
+            nextAction: "Stop resubmitting artifacts that the repository already has",
+          }),
+        );
       }
 
       const candidateReferencedBlobs = collectArtifactTreeBlobHashes(artifact);
@@ -2422,8 +2653,9 @@ export class BedstoneRepositoryHost {
         if (!operationRes.ok) return operationRes;
       }
 
-      // Key containment is never refused by windows that other writers can fill.
-      if (!isContainmentPolicyChange(artifact, snapshot?.identity.activePolicy)) {
+      // Key containment is never refused by windows that other writers can fill, and never waits behind their commits.
+      const isContainment = isContainmentPolicyChange(artifact, snapshot?.identity.activePolicy);
+      if (!isContainment) {
         const chargeRes = this.chargeRepoWrite(
           preNowMs,
           ingressBytes,
@@ -2469,7 +2701,7 @@ export class BedstoneRepositoryHost {
           }),
         );
       }
-      if (artifact.kind !== "inception" && !isCriticalAdmission) {
+      if (this.outboxEnabled && artifact.kind !== "inception" && !isCriticalAdmission) {
         const pendingOutbox = await this.getPendingOutboxCount();
         if (pendingOutbox >= limits.maxPendingOutboxEvents) {
           return err(
@@ -2507,20 +2739,6 @@ export class BedstoneRepositoryHost {
       }
 
       await this.awaitActiveDeletes(candidateReferencedBlobs);
-      const preTombstone = (await this.sql
-        .exec<{ digest: string }>(
-          "SELECT digest FROM gc_stage_tombstones WHERE digest = ? LIMIT 1",
-          artifactDigest,
-        ))[0];
-      if (preTombstone) {
-        return err({
-          code: "BindingMismatch",
-          message: `Stage "${artifactDigest}" was previously garbage-collected and cannot be re-submitted`,
-          artifactDigest,
-          field: "digest",
-        });
-      }
-
       const isTreeBearing =
         artifact.kind === "inception" ||
         artifact.kind === "commit" ||
@@ -2639,9 +2857,9 @@ export class BedstoneRepositoryHost {
       // The revision is read together with the policy state, so rows loaded later that belong to a newer log are caught
       // when the commit compares revisions.
       const verifyAgainstLog = async () => {
-        const opened = await this.readTransaction(async () => ({
+        const opened = await this.readConsistently(async (logRevision) => ({
           snapshotRes: await this.openVerificationSnapshot(),
-          logRevision: await this.readLogRevision(),
+          logRevision,
         }));
         if (!opened.snapshotRes.ok) return opened.snapshotRes;
         const current = opened.snapshotRes.value;
@@ -2870,6 +3088,7 @@ export class BedstoneRepositoryHost {
       let protectedStagesChanged = false;
       let committedCheckpointVersion: number | null = null;
       let txResult: Result<SubmitArtifactResponse, BedstoneHostError>;
+      if (!isContainment) await this.awaitCommitPauses();
       try {
         txResult = await this.sql.transaction(
           "bedstone.commit",
@@ -2909,19 +3128,8 @@ export class BedstoneRepositoryHost {
               });
             }
           } else {
-            const dup = (await this.sql
-              .exec<{ found: number }>(
-                "SELECT 1 AS found FROM artifacts WHERE digest = ? LIMIT 1",
-                artifactDigest,
-              ))[0];
-            if (dup) {
-              return err({
-                code: "BindingMismatch",
-                message: `Artifact "${artifactDigest}" already exists in repository`,
-                artifactDigest,
-                field: "digest",
-              });
-            }
+            const repeatRes = await this.findRepeatedArtifact(artifactDigest);
+            if (!repeatRes.ok) return repeatRes;
 
             for (const parentDigest of artifact.parents) {
               const pRow = (await this.sql
@@ -3137,20 +3345,6 @@ export class BedstoneRepositoryHost {
             }
           }
 
-          const txTombstone = (await this.sql
-            .exec<{ digest: string }>(
-              "SELECT digest FROM gc_stage_tombstones WHERE digest = ? LIMIT 1",
-              artifactDigest,
-            ))[0];
-          if (txTombstone) {
-            return err({
-              code: "BindingMismatch",
-              message: `Stage "${artifactDigest}" was previously garbage-collected and cannot be re-submitted`,
-              artifactDigest,
-              field: "digest",
-            });
-          }
-
           // Atomic budget recheck inside transaction so concurrent submissions can NEVER overspend quota
           const newInlineBlobBytes: number[] = [];
           for (const [sha, bytes] of inlineBlobsToCommit.entries()) {
@@ -3234,7 +3428,7 @@ export class BedstoneRepositoryHost {
             );
           }
 
-          if (artifact.kind !== "inception" && !isLiveCritical) {
+          if (this.outboxEnabled && artifact.kind !== "inception" && !isLiveCritical) {
             const livePendingOutbox = await this.getPendingOutboxCount();
             if (livePendingOutbox >= limits.maxPendingOutboxEvents) {
               return err(
@@ -3512,18 +3706,20 @@ export class BedstoneRepositoryHost {
             actorKeyId: entry.verifiedSigners[0]!,
             ...(eventDelegation !== undefined ? { delegation: eventDelegation } : {}),
           });
-          await this.sql.exec(
-            "INSERT INTO event_outbox (bedstone_id, seq, digest, kind, ref, actor_key_id, delegation_json, summary, occurred_at, delivered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
-            event.bedstoneId,
-            event.seq,
-            event.digest,
-            event.kind,
-            event.ref ?? null,
-            event.actorKeyId,
-            eventDelegation !== undefined ? JSON.stringify(eventDelegation) : null,
-            event.summary,
-            event.occurredAt,
-          );
+          if (this.outboxEnabled) {
+            await this.sql.exec(
+              "INSERT INTO event_outbox (bedstone_id, seq, digest, kind, ref, actor_key_id, delegation_json, summary, occurred_at, delivered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+              event.bedstoneId,
+              event.seq,
+              event.digest,
+              event.kind,
+              event.ref ?? null,
+              event.actorKeyId,
+              eventDelegation !== undefined ? JSON.stringify(eventDelegation) : null,
+              event.summary,
+              event.occurredAt,
+            );
+          }
 
           // Charged before the lock is released, so the next writer already sees this one.
           for (const signerId of entry.verifiedSigners) {
@@ -3551,6 +3747,7 @@ export class BedstoneRepositoryHost {
             event,
           });
           },
+          isContainment ? "priority" : "ordinary",
         );
       } catch (txErr) {
         if (!isSqliteFullError(txErr)) throw txErr;
@@ -3628,15 +3825,23 @@ export class BedstoneRepositoryHost {
       authPassed: externalReservation !== undefined,
       authFailedRecorded: false,
     };
-    const result = await this.withTypedBlobStoreErrors(() =>
+    const result = await this.withTypedHostErrors(() =>
       this.executePutBlob(req, externalReservation, nowMs, trace),
     );
     if (result.ok) {
-      await this.recordTelemetryBlobBytesAndNotify(nowMs, result.value.size);
+      const bytes = result.value.size;
+      await this.recordTelemetry(nowMs, (capacityBand) =>
+        recordTelemetryBlobBytes(this.sql, {
+          nowMs,
+          limits: this.resolvedLimits,
+          capacityBand,
+          bytes,
+        }),
+      );
       return result;
     }
     if (!trace.authFailedRecorded) {
-      await this.recordTelemetryRefusalAndNotify(
+      await this.recordRefusal(
         nowMs,
         classifyTelemetryRefusal(result.error),
         !trace.authPassed && this.isTokenRequired(),
@@ -3664,6 +3869,7 @@ export class BedstoneRepositoryHost {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: ["stage", "append", "promote"],
+      meter: null,
       expectedBedstoneId: targetBedstoneId,
       telemetryNowMs: nowMs,
     });
@@ -3943,11 +4149,12 @@ export class BedstoneRepositoryHost {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
 
-    const fetched = await this.withTypedBlobStoreErrors(() =>
+    const fetched = await this.withTypedHostErrors(() =>
       fetchVerifiedBlob({
         sql: this.sql,
         external: this.external,
@@ -3983,6 +4190,7 @@ export class BedstoneRepositoryHost {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -3994,7 +4202,9 @@ export class BedstoneRepositoryHost {
       });
     }
 
-    return this.readTransaction(() => readRefsSummary(this.sql));
+    return this.withTypedHostErrors(() =>
+      this.readConsistently(() => readRefsSummary(this.sql)),
+    );
   }
 
   private async computeRefsEtag(summary: RefsSummaryResponse): Promise<string> {
@@ -4033,14 +4243,17 @@ export class BedstoneRepositoryHost {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
 
-    return this.readTransaction(async () =>
-      readRepoStateResponse(this.sql, {
-        includeTrees: req.includeTrees !== false,
-      }),
+    return this.withTypedHostErrors(() =>
+      this.readConsistently(() =>
+        readRepoStateResponse(this.sql, {
+          includeTrees: req.includeTrees !== false,
+        }),
+      ),
     );
   }
 
@@ -4055,6 +4268,7 @@ export class BedstoneRepositoryHost {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -4066,7 +4280,9 @@ export class BedstoneRepositoryHost {
       });
     }
 
-    return this.readTransaction(() => this.readFileList(req, bedstoneId));
+    return this.withTypedHostErrors(() =>
+      this.readConsistently(() => this.readFileList(req, bedstoneId)),
+    );
   }
 
   private async readFileList(
@@ -4337,6 +4553,7 @@ export class BedstoneRepositoryHost {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -4348,7 +4565,9 @@ export class BedstoneRepositoryHost {
       });
     }
 
-    return this.readTransaction(() => this.readHistory(req, bedstoneId));
+    return this.withTypedHostErrors(() =>
+      this.readConsistently(() => this.readHistory(req, bedstoneId)),
+    );
   }
 
   private async readHistory(
@@ -4792,6 +5011,7 @@ export class BedstoneRepositoryHost {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -4803,13 +5023,16 @@ export class BedstoneRepositoryHost {
       });
     }
 
-    const [fromRes, toRes] = await this.readTransaction(
-      async () =>
-        [
+    const resolved = await this.withTypedHostErrors(() =>
+      this.readConsistently(async () =>
+        ok([
           await this.resolveDiffTarget(req.from, "from"),
           await this.resolveDiffTarget(req.to, "to"),
-        ] as const,
+        ] as const),
+      ),
     );
+    if (!resolved.ok) return resolved;
+    const [fromRes, toRes] = resolved.value;
     if (!fromRes.ok) return fromRes;
     if (!toRes.ok) return toRes;
 
@@ -4836,6 +5059,7 @@ export class BedstoneRepositoryHost {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -4859,7 +5083,7 @@ export class BedstoneRepositoryHost {
       });
     }
 
-    const blobRes = await this.withTypedBlobStoreErrors(() =>
+    const blobRes = await this.withTypedHostErrors(() =>
       fetchVerifiedBlob({
         sql: this.sql,
         external: this.external,
@@ -4911,6 +5135,7 @@ export class BedstoneRepositoryHost {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -4926,6 +5151,7 @@ export class BedstoneRepositoryHost {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -4943,20 +5169,22 @@ export class BedstoneRepositoryHost {
         path: "ref",
       });
     }
-    return this.readTransaction(async () => {
-      const row = (await this.sql.exec<{ head_digest: string; tree_digest: string }>(
-        "SELECT head_digest, tree_digest FROM refs WHERE ref = ? LIMIT 1",
-        ref,
-      ))[0];
-      if (row === undefined) return ok(null);
-      return ok({
-        bedstoneId,
-        ref,
-        headDigest: row.head_digest,
-        treeDigest: row.tree_digest,
-        tree: (await this.loadRefTree(ref)) ?? {},
-      });
-    });
+    return this.withTypedHostErrors(() =>
+      this.readConsistently(async () => {
+        const row = (await this.sql.exec<{ head_digest: string; tree_digest: string }>(
+          "SELECT head_digest, tree_digest FROM refs WHERE ref = ? LIMIT 1",
+          ref,
+        ))[0];
+        if (row === undefined) return ok(null);
+        return ok({
+          bedstoneId,
+          ref,
+          headDigest: row.head_digest,
+          treeDigest: row.tree_digest,
+          tree: (await this.loadRefTree(ref)) ?? {},
+        });
+      }),
+    );
   }
 
   /** Lists stages newest first, without their trees. */
@@ -4967,6 +5195,7 @@ export class BedstoneRepositoryHost {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -5002,61 +5231,63 @@ export class BedstoneRepositoryHost {
       clauses.push("s.target_ref = ?");
       params.push(req.ref);
     }
-    return this.readTransaction(async () => {
-      const rows = await this.sql.exec<{
-        seq: number;
-        digest: string;
-        stage_id: string;
-        base_commit: string;
-        policy_ref: string;
-        tree_digest: string;
-        summary: string;
-        author_ids_json: string;
-        created_at: number;
-        ttl_ms: number | null;
-        target_ref: string | null;
-        status: StageSummary["status"];
-        promoted_by_digest: string | null;
-      }>(
-        `SELECT a.seq, s.digest, s.stage_id, s.base_commit, s.policy_ref, s.tree_digest, s.summary,
-                s.author_ids_json, s.created_at, s.ttl_ms, s.target_ref, s.status, s.promoted_by_digest
-         FROM stages s JOIN artifacts a ON a.digest = s.digest
-         WHERE ${clauses.join(" AND ")}
-         ORDER BY a.seq DESC LIMIT ?`,
-        ...params,
-        limit + 1,
-      );
-      const stages: StageSummary[] = [];
-      for (const row of rows.slice(0, limit)) {
-        const delegation = await this.readArtifactDelegationByDigest(row.digest);
-        stages.push({
-          seq: row.seq,
-          digest: row.digest,
-          stageId: row.stage_id,
-          status: row.status,
-          ...(row.target_ref !== null ? { targetRef: row.target_ref } : {}),
-          baseCommit: row.base_commit,
-          policyRef: row.policy_ref,
-          treeDigest: row.tree_digest,
-          summary: row.summary,
-          authorIds: JSON.parse(row.author_ids_json) as string[],
-          signedAt: row.created_at,
-          ...(row.ttl_ms !== null
-            ? { ttlMs: row.ttl_ms, expiresAt: row.created_at + row.ttl_ms }
-            : {}),
-          ...(row.promoted_by_digest !== null
-            ? { promotedByDigest: row.promoted_by_digest }
-            : {}),
-          ...(delegation !== undefined ? { delegation } : {}),
+    return this.withTypedHostErrors(() =>
+      this.readConsistently(async () => {
+        const rows = await this.sql.exec<{
+          seq: number;
+          digest: string;
+          stage_id: string;
+          base_commit: string;
+          policy_ref: string;
+          tree_digest: string;
+          summary: string;
+          author_ids_json: string;
+          created_at: number;
+          ttl_ms: number | null;
+          target_ref: string | null;
+          status: StageSummary["status"];
+          promoted_by_digest: string | null;
+        }>(
+          `SELECT a.seq, s.digest, s.stage_id, s.base_commit, s.policy_ref, s.tree_digest, s.summary,
+                  s.author_ids_json, s.created_at, s.ttl_ms, s.target_ref, s.status, s.promoted_by_digest
+           FROM stages s JOIN artifacts a ON a.digest = s.digest
+           WHERE ${clauses.join(" AND ")}
+           ORDER BY a.seq DESC LIMIT ?`,
+          ...params,
+          limit + 1,
+        );
+        const stages: StageSummary[] = [];
+        for (const row of rows.slice(0, limit)) {
+          const delegation = await this.readArtifactDelegationByDigest(row.digest);
+          stages.push({
+            seq: row.seq,
+            digest: row.digest,
+            stageId: row.stage_id,
+            status: row.status,
+            ...(row.target_ref !== null ? { targetRef: row.target_ref } : {}),
+            baseCommit: row.base_commit,
+            policyRef: row.policy_ref,
+            treeDigest: row.tree_digest,
+            summary: row.summary,
+            authorIds: JSON.parse(row.author_ids_json) as string[],
+            signedAt: row.created_at,
+            ...(row.ttl_ms !== null
+              ? { ttlMs: row.ttl_ms, expiresAt: row.created_at + row.ttl_ms }
+              : {}),
+            ...(row.promoted_by_digest !== null
+              ? { promotedByDigest: row.promoted_by_digest }
+              : {}),
+            ...(delegation !== undefined ? { delegation } : {}),
+          });
+        }
+        return ok({
+          bedstoneId,
+          stages,
+          count: stages.length,
+          nextCursor: rows.length > limit ? stages.at(-1)!.seq : null,
         });
-      }
-      return ok({
-        bedstoneId,
-        stages,
-        count: stages.length,
-        nextCursor: rows.length > limit ? stages.at(-1)!.seq : null,
-      });
-    });
+      }),
+    );
   }
 
   /** Explains one artifact with @bedstone/core, after verifying the whole repository it belongs to. */
@@ -5067,14 +5298,15 @@ export class BedstoneRepositoryHost {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
 
-    const slotRes = await this.acquireHeavySlot(this.rebuildReservations);
+    const slotRes = await this.acquireHeavySlot(this.explainReservations);
     if (!slotRes.ok) return slotRes;
     try {
-      return await this.withTypedBlobStoreErrors(async () => {
+      return await this.withTypedHostErrors(async () => {
         const loaded = await this.loadPinnedLog();
         if (!loaded.ok) return loaded;
         const { log, releasePins } = loaded.value;
@@ -5200,6 +5432,7 @@ export class BedstoneRepositoryHost {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -5211,7 +5444,9 @@ export class BedstoneRepositoryHost {
       });
     }
 
-    return this.readTransaction(() => this.evaluateStageGates(req));
+    return this.withTypedHostErrors(() =>
+      this.readConsistently(() => this.evaluateStageGates(req)),
+    );
   }
 
   private async evaluateStageGates(
@@ -5285,17 +5520,27 @@ export class BedstoneRepositoryHost {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "promote",
+      meter: "control",
       expectedBedstoneId: initialBedstoneId,
     });
     if (!authRes.ok) return authRes;
 
     const slotRes = await this.acquireHeavySlot(this.rebuildReservations);
     if (!slotRes.ok) return slotRes;
+    let resumeCommits = () => {};
+    const pauseCommits = () => {
+      const pause = new Promise<void>((resolve) => {
+        resumeCommits = resolve;
+      });
+      this.commitPauses.add(pause);
+      void pause.then(() => this.commitPauses.delete(pause));
+    };
     try {
-      return await this.withTypedBlobStoreErrors(() =>
-        this.executeVerifyAndRebuild(req, initialBedstoneId),
+      return await this.withTypedHostErrors(() =>
+        this.executeVerifyAndRebuild(req, initialBedstoneId, pauseCommits),
       );
     } finally {
+      resumeCommits();
       slotRes.value.release();
     }
   }
@@ -5316,8 +5561,10 @@ export class BedstoneRepositoryHost {
   private async executeVerifyAndRebuild(
     req: AdminRequest,
     initialBedstoneId: string | undefined,
+    pauseCommits: () => void,
   ): Promise<Result<VerifyAndRebuildResult, BedstoneHostError>> {
     for (let attempt = 0; attempt < MAX_REBUILD_ATTEMPTS; attempt++) {
+      if (attempt === REBUILD_ATTEMPTS_BEFORE_PAUSE) pauseCommits();
       const loaded = await this.loadPinnedLog();
       if (!loaded.ok) return loaded;
       const { log, releasePins } = loaded.value;
@@ -5328,6 +5575,7 @@ export class BedstoneRepositoryHost {
           const reAuth = await this.authorize({
             token: req.token,
             requiredScope: "promote",
+            meter: null,
             expectedBedstoneId: log.bedstoneId,
           });
           if (!reAuth.ok) return reAuth;
@@ -5460,6 +5708,7 @@ export class BedstoneRepositoryHost {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "promote",
+      meter: "control",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -5473,8 +5722,10 @@ export class BedstoneRepositoryHost {
         path: "maxStages",
       });
     }
-    return this.gcStagesInternal(
-      req.maxStages !== undefined ? { maxStages: req.maxStages } : {},
+    return this.withTypedHostErrors(() =>
+      this.gcStagesInternal(
+        req.maxStages !== undefined ? { maxStages: req.maxStages } : {},
+      ),
     );
   }
 
@@ -5537,6 +5788,7 @@ export class BedstoneRepositoryHost {
 
     if (bedstoneId !== null) {
       const runPass = async (pass: GcPass): Promise<number> => {
+        await this.awaitCommitPauses();
         const res = await this.sql.transaction("bedstone.gc", () =>
           this.collectBatch(nowMs, pass),
         );
@@ -5613,7 +5865,7 @@ export class BedstoneRepositoryHost {
 
   /**
    * Deletes one external blob if it is still unused. The entry in `activeDeletes` is taken in the same step as the pin
-   * check: a writer that pinned first is seen here, and one that pins later waits for the entry to clear.
+   * check, and a writer that pins later waits for the entry to clear.
    */
   private async deleteExternalBlob(bedstoneId: string, sha256: string): Promise<boolean> {
     if (this.inFlightBlobs.has(sha256) || this.activeDeletes.has(sha256)) return false;
@@ -5625,6 +5877,9 @@ export class BedstoneRepositoryHost {
       );
       if (!unused) return false;
       const existed = (await this.external.head(bedstoneId, sha256)) !== null;
+      // A writer may have pinned the blob since the check above. It waits for this entry to clear and then expects the
+      // blob to be there, so nothing may run between this check and the delete.
+      if (this.inFlightBlobs.has(sha256)) return false;
       if (existed) await this.external.delete(bedstoneId, sha256);
       this.verifiedBlobSizes.delete(sha256);
       await this.sql.exec(
@@ -5878,6 +6133,7 @@ export class BedstoneRepositoryHost {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -5923,19 +6179,22 @@ export class BedstoneRepositoryHost {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "promote",
+      meter: "control",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
 
     const emitter = this.options.outboxEmitter;
-    if (emitter === undefined) {
+    if (emitter === undefined && req.acknowledgeWithoutSink !== true && req.deadLetters !== "discard") {
       return err({
         code: "InvalidManifest",
-        message: "No outboxEmitter is configured for this actor",
+        message:
+          "No outboxEmitter is configured for this actor (configure one, or pass acknowledgeWithoutSink: true to clear events without delivering them)",
         path: "outbox",
       });
     }
     const limit = Math.min(Math.max(Math.trunc(req.limit ?? 100), 1), 1000);
+    const deadLetters = await this.settleDeadLetters(req.deadLetters, limit);
     const rows = await this.sql
       .exec<OutboxRow>(
         "SELECT id, bedstone_id, seq, digest, kind, ref, actor_key_id, delegation_json, summary, occurred_at, delivered_at, attempts, last_error, dead_lettered_at FROM event_outbox WHERE delivered_at IS NULL AND dead_lettered_at IS NULL ORDER BY id ASC LIMIT ?",
@@ -5945,12 +6204,13 @@ export class BedstoneRepositoryHost {
     const deliveredEvents: ClaimCheckEvent[] = [];
     let failedCount = 0;
     let deadLetteredCount = 0;
+    const canSettle = emitter !== undefined || req.acknowledgeWithoutSink === true;
     const deliveredAt = this.clock.now();
 
-    for (const row of rows) {
+    for (const row of canSettle ? rows : []) {
       const event = outboxRowToClaimCheck(row);
       try {
-        await emitter.emit(event);
+        await emitter?.emit(event);
       } catch (emitError) {
         const nextAttempts = (row.attempts ?? 0) + 1;
         const errorMessage = (
@@ -5990,9 +6250,30 @@ export class BedstoneRepositoryHost {
       deliveredCount: deliveredEvents.length,
       failedCount,
       deadLetteredCount,
+      ...deadLetters,
       remainingCount,
       events: deliveredEvents,
     });
+  }
+
+  /** Gives events that ran out of delivery attempts a fresh start, or deletes them, oldest first. */
+  private async settleDeadLetters(
+    action: DrainOutboxRequest["deadLetters"],
+    limit: number,
+  ): Promise<{ readonly redrivenCount?: number; readonly discardedCount?: number }> {
+    if (action === undefined) return {};
+    const selected = `id IN (
+      SELECT id FROM event_outbox WHERE dead_lettered_at IS NOT NULL AND delivered_at IS NULL ORDER BY id ASC LIMIT ?
+    ) RETURNING id`;
+    if (action === "discard") {
+      const deleted = await this.sql.exec(`DELETE FROM event_outbox WHERE ${selected}`, limit);
+      return { discardedCount: deleted.length };
+    }
+    const redriven = await this.sql.exec(
+      `UPDATE event_outbox SET dead_lettered_at = NULL, attempts = 0 WHERE ${selected}`,
+      limit,
+    );
+    return { redrivenCount: redriven.length };
   }
 
   /** Returns the latest host-signed checkpoint for this repository, if one has been emitted. */
@@ -6003,6 +6284,9 @@ export class BedstoneRepositoryHost {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
+      // It has its own 404 for a repository without an inception.
+      allowUninitialized: true,
       expectedBedstoneId: existingBedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -6107,6 +6391,7 @@ export class BedstoneRepositoryHost {
     const authRes = await this.authorize({
       token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: existingBedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -6115,7 +6400,7 @@ export class BedstoneRepositoryHost {
     let release = () => slotRes.value.release();
     let handedOver = false;
     try {
-      return await this.withTypedBlobStoreErrors(async () => {
+      return await this.withTypedHostErrors(async () => {
         const loaded = await this.loadPinnedLog();
         if (!loaded.ok) return loaded;
         const { log, releasePins } = loaded.value;
@@ -6155,7 +6440,7 @@ export class BedstoneRepositoryHost {
     if (!opened.ok) return opened;
     const { log, checkpoint, sha256, release } = opened.value;
     try {
-      return await this.withTypedBlobStoreErrors(async () => {
+      return await this.withTypedHostErrors(async () => {
         let chunks = opened.value.chunks;
         if (chunks === null) {
           const encoded: string[] = [];
@@ -6263,7 +6548,7 @@ export class BedstoneRepositoryHost {
     error: BedstoneHostError,
     preAuth: boolean,
   ): Promise<Response> {
-    await this.recordTelemetryRefusalAndNotify(
+    await this.recordRefusal(
       this.clock.now(),
       classifyTelemetryRefusal(error),
       preAuth,
@@ -6290,6 +6575,8 @@ export class BedstoneRepositoryHost {
       token,
       requiredScope:
         route === "/inception" ? "promote" : ["stage", "append", "promote"],
+      meter: null,
+      allowUninitialized: true,
       expectedBedstoneId:
         route === "/inception"
           ? undefined
@@ -6379,6 +6666,7 @@ export class BedstoneRepositoryHost {
     const earlyAuth = await this.authorize({
       token,
       requiredScope: ["stage", "append", "promote"],
+      meter: null,
       expectedBedstoneId: existingBedstoneId,
     });
     if (!earlyAuth.ok) {
@@ -6797,8 +7085,26 @@ export class BedstoneRepositoryHost {
         const limitParam = url.searchParams.get("limit");
         const limit =
           limitParam !== null ? Number.parseInt(limitParam, 10) : undefined;
+        const acknowledgeRes = parseStrictBoolParam(
+          url.searchParams.get("acknowledgeWithoutSink"),
+          "acknowledgeWithoutSink",
+          false,
+        );
+        if (!acknowledgeRes.ok) return resultToHttpResponse(acknowledgeRes);
+        const deadLetters = url.searchParams.get("deadLetters");
+        if (deadLetters !== null && deadLetters !== "retry" && deadLetters !== "discard") {
+          return resultToHttpResponse(
+            err({
+              code: "InvalidManifest",
+              message: 'deadLetters must be "retry" or "discard"',
+              path: "deadLetters",
+            }),
+          );
+        }
         return resultToHttpResponse(
           await this.drainOutbox({
+            acknowledgeWithoutSink: acknowledgeRes.value,
+            ...(deadLetters !== null ? { deadLetters } : {}),
             ...(limit !== undefined && Number.isFinite(limit) ? { limit } : {}),
             token,
           }),
@@ -6935,7 +7241,7 @@ export class BedstoneRepositoryHost {
           method === "POST" &&
           (pathname === "/artifacts" || pathname === "/inception")
         ) {
-          await this.recordTelemetryRefusalAndNotify(
+          await this.recordRefusal(
             this.clock.now(),
             "ProtocolRejected",
             false,
@@ -6952,13 +7258,11 @@ export class BedstoneRepositoryHost {
           400,
         );
       }
+      console.error("Bedstone request failed", e);
       return jsonResponse(
         {
           ok: false,
-          error: {
-            code: "CorruptProjection",
-            message: "Internal server error",
-          },
+          error: { code: "InternalError", message: "Internal server error" },
         },
         500,
       );

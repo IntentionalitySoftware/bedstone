@@ -74,8 +74,10 @@ export class VerificationSnapshot {
     if (artifact.kind === "inception") return;
     const { context } = this;
     const lookups: Array<() => unknown> = [];
-    for (const parent of artifact.parents) {
-      lookups.push(() => context.getArtifact(parent), () => context.getPolicyAtArtifact(parent));
+    for (const parent of new Set(artifact.parents)) {
+      // One missing parent already makes the artifact invalid, so the rest are not worth reading.
+      if ((await this.run(() => context.getArtifact(parent))) === undefined) break;
+      lookups.push(() => context.getPolicyAtArtifact(parent));
     }
     if ("policy_ref" in artifact && artifact.policy_ref !== undefined) {
       const policyRef = artifact.policy_ref;

@@ -45,7 +45,7 @@ describe("storage", () => {
   });
 
   it("answers 507 and changes nothing when SQLite is full, then recovers", async (t) => {
-    const repo = await createRepo(await startHarness(t), { policy: ungated });
+    const repo = await createRepo(await startHarness(t, { outbox: "enabled" }), { policy: ungated });
     const tree = await makeTree({ "a.bin": randomBytes(200_000) });
     const commit = await makeCommit(repo, tree);
     const [pages] = await execSql<{ page_count: number }>(repo, "PRAGMA page_count");

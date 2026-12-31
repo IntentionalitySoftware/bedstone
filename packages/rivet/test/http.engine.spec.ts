@@ -32,7 +32,7 @@ const CLI = fileURLToPath(new URL("../../cli/dist/bin.js", import.meta.url));
 
 describe("HTTP API", () => {
   it("serves every read route with its validators", async (t) => {
-    const repo = await createRepo(await startHarness(t), {
+    const repo = await createRepo(await startHarness(t, { outbox: "enabled" }), {
       policy: ungated,
       files: { "docs/a b.md": "hello searchable\n" },
     });

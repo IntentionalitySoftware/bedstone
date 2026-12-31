@@ -30,8 +30,11 @@ export function invalidPathEncodingError(): BedstoneError {
 
 export type BodyResource = "json_body" | "blob_body";
 
-/** Bodies up to this size may push out any stalled body; every containment policy fits well inside it. */
-const PRIORITY_BODY_BYTES = 64 * 1024;
+/**
+ * A JSON body up to this size may use the bytes held back above `maxInFlightBytes` and push out any body that is still
+ * arriving. What a body holds is unknown until it is read, so this is sized for a key containment policy.
+ */
+export const PRIORITY_BODY_BYTES = 1024 * 1024;
 /** A larger body may only push out bodies that have been silent for at least this long. */
 const STALLED_BODY_MS = 1_000;
 /** Bodies that may be arriving at once, as a multiple of `maxConcurrentOperations`. */
@@ -176,6 +179,8 @@ export class RequestBodyIntake {
     const evicted = new Promise<void>((resolve) => {
       evict = resolve;
     });
+    const declaredBytes = Number(request.headers.get("content-length") ?? 0);
+    const mayBePriority = resource === "json_body" && !(declaredBytes > PRIORITY_BODY_BYTES);
     const startedAtMs = Date.now();
     const body: ArrivingBody = { reservation, lastChunkAtMs: startedAtMs, evict };
     this.arriving.add(body);
@@ -232,7 +237,7 @@ export class RequestBodyIntake {
         const reserved = this.reserve(
           body,
           chunk.value.byteLength,
-          totalBytes <= PRIORITY_BODY_BYTES,
+          mayBePriority && totalBytes <= PRIORITY_BODY_BYTES,
           limits,
           band,
         );
@@ -259,16 +264,16 @@ export class RequestBodyIntake {
   private reserve(
     body: ArrivingBody,
     byteLength: number,
-    small: boolean,
+    priority: boolean,
     limits: ResolvedBedstoneResourceLimits,
     band: CapacityBand,
   ): Result<void, BedstoneHostError> {
     const maxBytes =
-      limits.maxInFlightBytes + (small ? PRIORITY_IN_FLIGHT_BYTES : 0);
+      limits.maxInFlightBytes + (priority ? PRIORITY_IN_FLIGHT_BYTES : 0);
     let reserved = body.reservation.addBytes(byteLength, maxBytes, band);
     while (
       !reserved.ok &&
-      this.evictLongestIdle(small ? 0 : STALLED_BODY_MS, body)
+      this.evictLongestIdle(priority ? 0 : STALLED_BODY_MS, body)
     ) {
       reserved = body.reservation.addBytes(byteLength, maxBytes, band);
     }

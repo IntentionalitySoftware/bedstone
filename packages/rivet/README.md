@@ -37,24 +37,36 @@ registry.start();
 Create a repository by submitting its signed inception artifact. Your backend signs the token, and clients only ever see the token:
 
 ```ts
+import { repoKeyForActor } from "@bedstone/rivet";
 import { signCapabilityToken } from "@bedstone/rivet/tokens";
 import { createClient } from "rivetkit/client";
 import type { registry } from "./registry.js";
 
 const client = createClient<typeof registry>();
 
+const key = ["my-repo"];
 const token = await signCapabilityToken(
-  { bedstoneId, scopes: ["read", "promote"], keyId: "backend", ttlMs: 60_000 },
+  { bedstoneId, repoKey: repoKeyForActor(key), scopes: ["read", "promote"], keyId: "backend", ttlMs: 60_000 },
   { hmacSecret: process.env.BEDSTONE_TOKEN_HMAC_SECRET! },
 );
 if (!token.ok) throw new Error(token.error.message);
 
-const repo = client.bedstone.getOrCreate(["my-repo"]);
+const repo = client.bedstone.getOrCreate(key);
 const created = await repo.submitArtifact({ artifact: inception, blobs, token: token.value });
 if (!created.ok) throw new Error(created.error.message);
 ```
 
 Expected failures are returned as `{ ok: false, error }`. They are never thrown.
+
+### Bind tokens to an actor key
+
+A token always names a repository id (`bedstoneId`). Until an actor has an inception it has no id to compare with, so a `promote` token for repository A could submit A's inception under a different, unused actor key. The optional `repoKey` prevents that: the actor refuses a token whose `repoKey` is not its own with `403 BindingMismatch`, before and after the inception.
+
+`repoKeyForActor(key)` gives the value to sign. For a key with one part it is that part.
+
+**If several tenants share a deployment, set `requireRepoKeyBinding: true`.** The actor then also refuses tokens without a `repoKey`. It is off by default so that existing tokens keep working.
+
+`keyId` names the key that signed a token, not its holder. Many tokens can share one, and rate limits that apply to one token holder do not depend on it.
 
 ## Actions
 
@@ -87,7 +99,7 @@ The actor serves HTTP through `repo.fetch(path, init)`, with the token in `Autho
 | `GET /stages?status=&ref=&limit=&cursor=`, `GET /stages/:digest/gates` | Proposals and their approval status |
 | `GET /checkpoint`, `GET /bundle` | Latest signed checkpoint, and the offline-verifiable export |
 | `POST /gc-stages`, `POST /verify-and-rebuild` | Maintenance |
-| `GET /outbox`, `POST /drain-outbox` | Events waiting for `outboxEmitter`, and their delivery |
+| `GET /outbox`, `POST /drain-outbox?limit=&acknowledgeWithoutSink=&deadLetters=` | Events waiting for `outboxEmitter`, and their delivery (see [Outbox](#outbox)) |
 | `GET /resources` (or `/health`) | Storage use and limits |
 | `GET` or `DELETE /telemetry/proposal-activity` | Observer telemetry |
 
@@ -138,7 +150,22 @@ connection.on("bedstone:event", (event) => {
 });
 ```
 
-Events never contain file contents, comments, summaries, or signer names. The token is checked when the client subscribes, so its later expiry does not end the subscription. A disconnected client misses events, so read `/history` after reconnecting. For at-least-once delivery, set `outboxEmitter` and call `POST /drain-outbox`.
+Events never contain file contents, comments, summaries, or signer names. A disconnected client misses events, so read `/history` after reconnecting. For at-least-once delivery, use the [outbox](#outbox).
+
+When tokens are required, a client needs a valid token for this repository to open a connection at all, and `read` scope to subscribe. Before each event the actor checks every connection's token again and disconnects those that have expired or whose key was withdrawn, so reconnect with a fresh token.
+
+## Outbox
+
+With an `outboxEmitter`, every commit also queues an event in the database, and `POST /drain-outbox` (scope `promote`) hands the queued events to the emitter. **Nothing drains the queue on its own, so call that route on a schedule.** Once `maxPendingOutboxEvents` (50,000 by default) are waiting, the host refuses ordinary writes until it is drained.
+
+Without an `outboxEmitter` nothing is queued, so there is nothing to drain. The `outbox` option overrides this: `"enabled"` queues events for a sink you will add later, and `"disabled"` turns the queue off.
+
+| Parameter of `POST /drain-outbox` | Effect |
+| --- | --- |
+| `limit` | Events to handle in this call, from 1 to 1,000 (default 100) |
+| `acknowledgeWithoutSink=true` | Without an `outboxEmitter`, marks events as delivered although nothing received them. Use it to clear a queue you do not need |
+| `deadLetters=retry` | First queues events again that failed five times and were set aside |
+| `deadLetters=discard` | First deletes those events |
 
 ## Blob Storage
 
@@ -150,7 +177,7 @@ import { FsBlobStore } from "@bedstone/rivet/fs-blob-store";
 createBedstoneActor({ blobStore: new FsBlobStore("/var/lib/bedstone/blobs") });
 ```
 
-- `FsBlobStore` keeps files in a directory. Every machine that can run the actor must see the same directory.
+- `FsBlobStore` keeps files in a directory. Every machine that can run the actor must see the same directory. Files are readable only by the user that runs the actor, and symbolic links inside the directory are refused.
 - `MemoryBlobStore` is for tests. It loses everything when the process exits.
 - For S3 or another service, implement `BedstoneBlobStore`: `get`, `put`, `head`, and `delete`. Return a `version`, such as an ETag, so the host can skip reading blobs it has already checked.
 
@@ -166,8 +193,10 @@ The host hashes what it reads and refuses altered blobs. Keys include the actor 
 | `blobStore` | none | Storage for large blobs |
 | `resourceLimits` | see `BedstoneResourceLimits` | Request, rate, stage, and storage limits |
 | `broadcastEvents` | `false` | Send `bedstone:event` |
+| `requireRepoKeyBinding` | `false` | Refuse tokens without a `repoKey`. Recommended when several tenants share a deployment |
 | `outboxEmitter` | none | Receives events from `POST /drain-outbox` |
-| `telemetryThreshold` | none | Callback for unusual proposal activity |
+| `outbox` | `"enabled"` with an `outboxEmitter`, otherwise `"disabled"` | Whether commits queue events (see [Outbox](#outbox)) |
+| `telemetryThreshold` | none | Callback for unusual proposal activity. No request waits for it, and the actor stays awake for it for at most 10 seconds |
 | `orphanBlobGraceMs` | 1 hour | How long an unreferenced upload is kept |
 | `expectedOrigin` | the repository's allowed origins | Requires one WebAuthn origin |
 
@@ -176,6 +205,8 @@ An unknown or mistyped resource limit throws `ResourceLimitsConfigError` when th
 ## Behavior Worth Knowing
 
 - **Limits:** refusals are typed as `PayloadTooLarge` (413), `RateLimited` (429), or `CapacityExceeded` (usually 507), apart from protocol errors. As storage passes its thresholds, the host pauses new stages first and then most other writes. A reserve stays available for emergency key revocation. Rate limits are kept in memory and reset when the actor restarts.
+- **Busy database:** when too many transactions are waiting, the host answers `CapacityExceeded` with `resource: "database_busy"` (503). Nothing was written, so retry the same request. Emergency key revocation has its own places in that queue and goes first. Under heavy load Rivet's own gateway can also answer 503 (`x-rivet-error: guard.service_unavailable`) before a request reaches the actor. Retry those too, revocations included.
+- **Rate limits per token:** maintenance and telemetry calls, forged signatures, and repeated submissions each count against the token that made them. Reads share one limit per repository.
 - **Concurrency:** each commit runs in one serialized SQLite transaction. If the log changed while a write waited on the blob store, the host verifies that write again inside the transaction, so a withdrawn approval always blocks the promotion.
 - **Cleanup:** expired stages and unreferenced blobs are removed on a schedule through `c.schedule`. Collected stages leave a tombstone and cannot be submitted again.
 - **Telemetry:** proposal activity is kept outside signed history. It never appears in bundles, checkpoints, or `explain`, and purging it changes none of them.

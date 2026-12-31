@@ -357,6 +357,7 @@ export async function recordTelemetryRefusal(
     readonly capacityBand: CapacityBand;
     readonly category: TelemetryRefusalCategory;
     readonly preAuth: boolean;
+    readonly count: number;
   },
 ): Promise<{
   readonly windowStartMs: number;
@@ -378,17 +379,18 @@ export async function recordTelemetryRefusal(
     };
   }
   const col = refusalColumnForCategory(params.category);
-  const rateInc = params.category === "RateLimited" ? 1 : 0;
-  const preAuthInc = params.preAuth ? 1 : 0;
+  const rateInc = params.category === "RateLimited" ? params.count : 0;
+  const preAuthInc = params.preAuth ? params.count : 0;
   await sql.exec(
     `UPDATE telemetry_windows
      SET rate_limited = rate_limited + ?,
          pre_auth_refusals = pre_auth_refusals + ?,
-         ${col} = ${col} + 1,
+         ${col} = ${col} + ?,
          updated_at = ?
      WHERE window_start_ms = ?`,
     rateInc,
     preAuthInc,
+    params.count,
     Math.trunc(params.nowMs),
     bounds.windowStartMs,
   );
