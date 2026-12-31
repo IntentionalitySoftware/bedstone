@@ -15,7 +15,7 @@ Two independent implementations (TypeScript, Rust, Go, etc.) given identical rep
 ## Directory Layout
 
 - `vectors.json` — Machine-readable manifest (`schemaVersion: 1`, `protocolVersion: "0.2"`) listing all 60 conformance vectors with fixed inputs and exact expected JSON conclusions.
-- `fixtures/*.ndjson` — 35 static, self-contained canonical NDJSON bundles, including all 11 official refund & checkpoint fixtures (`base`, `staged`, `gated`, `blocked`, `blocked-gc`, `approved`, `promoted`, `promoted-gc`, `rejected`, `rejected-gc`, `checkpointed`) plus fixed positive and negative security/lifecycle fixtures.
+- `fixtures/*.ndjson` — 36 static, self-contained canonical NDJSON bundles, including all 11 official refund & checkpoint fixtures (`base`, `staged`, `gated`, `blocked`, `blocked-gc`, `approved`, `promoted`, `promoted-gc`, `rejected`, `rejected-gc`, `checkpointed`) plus fixed positive and negative security/lifecycle fixtures.
 
 ## Vector Evaluation Specification
 
@@ -75,6 +75,103 @@ Each entry in `vectors.json` has:
    - Verify the base fixture, then verify `input.candidateArtifact` incrementally against the verified state.
    - Assert `expected.errorCode === "QuorumNotMet"` and exact structural match on `stageDigest`, `evaluatedPolicy`, `unmetGates`, and `nextActions`.
 
+## Implementation Details
+
+These rules settle points that the sections above leave open. They were found by building the independent verifier in [`reference/rust-verifier`](../../reference/rust-verifier/README.md) and confirmed against `@bedstone/core`. The 60 vectors do not exercise all of them.
+
+### Digests and signed bytes
+
+- An artifact digest is the SHA-256 of the JCS manifest without its `signatures` member. A checkpoint digest is computed the same way. A delegation certificate digest omits `issuer_signature` instead. No domain-separation prefix is added.
+- `tree_digest` is the SHA-256 of the JCS file tree. `permanent_non_branch_digest` is the SHA-256 of the JCS array of `ticket_delta`, `note`, `alert`, and `approval` digests in log order.
+- Digests are written as 64 lowercase hex characters.
+- An Ed25519 signature covers the 64 ASCII characters of the hex digest. A WebAuthn `challenge` is the unpadded base64url encoding of the 32 raw digest bytes.
+- When the shortest decimal form of a number is an exact tie, RFC 8785 rounds to even. For example, `1424953923781206.25` serializes as `1424953923781206.2`. Some standard formatters round up.
+
+### Bundle decoding
+
+- The header comes first and the optional checkpoint last. Artifact records are in log order. Blob records may appear anywhere between and may repeat. One trailing newline is allowed.
+- A blank line, or a record that is valid JSON but not canonical, fails with `DigestMismatch`. Invalid JSON, unknown members, and schema violations fail with `InvalidManifest`.
+- Validate each manifest or checkpoint against its schema before comparing its digest.
+- `null` never stands in for an absent optional member. Only `ticket_delta.fields` values may be `null`.
+
+### Schema rules
+
+- `protectedRefs`, when present, must include `main` and `policy`. Both are protected even when it is absent.
+- A `policy` artifact may target only `main` or `policy`.
+- A `ticket_delta` needs at least one of `title`, `status`, `fields`, `linked_digests`, or `comment`.
+- `ttl_ms` and the delegation TTL limits range from 1 to 31,536,000,000 ms (one year).
+- String length limits count UTF-16 code units, so a character outside the Basic Multilingual Plane counts as two.
+- Each `allowed_origins` entry must be a serialized origin whose host is `rp_id` or a subdomain of it: lowercase, with no path and no default port. Plain HTTP is allowed only for `localhost`. A host whose last label is numeric must be a canonical dotted-quad IPv4 address.
+- `prev_checkpoint_digest` is required when `checkpoint_version` is greater than 1 and forbidden otherwise.
+
+### Signatures and keys
+
+- Every signature on an artifact must verify and be authorized. One invalid, unregistered, or under-privileged signature rejects the artifact even if the others meet the quorum.
+- `webauthn-es256` signatures must be strict ASN.1 DER. IEEE P1363 signatures fail with `InvalidManifest`.
+- Client data that is not a JSON object, or authenticator data shorter than 37 bytes, fails with `InvalidManifest`. One leading UTF-8 byte-order mark in client data is ignored.
+- A repository-wide `deviceBoundOnly` rejects backup-eligible WebAuthn keys on every artifact and checkpoint. It does not reject Ed25519 signatures there, but approvals it governs must use WebAuthn.
+- `notBefore` and `notAfter` are inclusive. A signer is revoked when `revoked` is `true` or `revokedAt` is at or before the evaluation time.
+- `SelfAuthorization` takes precedence over `KeyRevoked`, `KeyExpired`, and `InsufficientRole` when a policy signer relies on authority that the new policy grants or restores to it.
+
+### Roles, paths, and quorums
+
+- Default roles, when the policy does not override them:
+
+| Action | Roles |
+| --- | --- |
+| Promotion, policy update, or commit to a protected ref | `promoter` |
+| Commit to an unprotected ref | `contributor`, `steward`, `promoter` |
+| `stage` | `stage`, `contributor`, `steward`, `promoter` |
+| `note`, `ticket_delta` | `contributor`, `steward`, `promoter` |
+| `alert` | `observer`, `steward`, `promoter` |
+| `approval`, and approvals that count toward a gate | `approver`, `promoter` |
+
+- `policyQuorum` defaults to `promotionQuorum`. `checkpointPolicy.k` defaults to 1.
+- `kindRoles` overrides the defaults only for `stage`, `note`, `ticket_delta`, `alert`, and `approval`. Entries for `commit`, `policy`, and `promote` have no effect.
+- `promotionQuorum.roles` and `policyQuorum.roles` override the default for promotions and policy updates. Direct commits use `commitRolesByRef` instead. A direct commit to a gated ref fails with `InsufficientRole`.
+- Path prefixes match whole segments: `a` covers `a` and `a/b`, but not `a.json`. In `pathRules`, the prefix `a/` does not cover a file named `a`. In delegation prefixes the trailing slash is ignored, so it does.
+- An emergency revocation needs every signer to hold a role from `emergencyRevocation.roles` or the policy quorum. It passes when either group alone reaches its own `k`. The two groups are not added together.
+- A certificate must restate every limit its issuer's delegation authority carries, and may only narrow it.
+
+### Approvals and promotions
+
+- A signer without `approvalScopes` cannot approve any scope.
+- An unscoped rejection vetoes every scope. An unscoped approval satisfies no gate, but can count toward `promotionQuorum`.
+- A decision counts only if its signer is eligible for the gate. For example, an Ed25519 rejection has no effect on a gate that requires WebAuthn.
+- A promotion is judged only on the approvals listed in its `approval_digests`. Matching rejections in the log always count. Signer eligibility is evaluated at the promotion's `signed_at`.
+- A gated promotion that satisfies its gates needs one eligible executor instead of `promotionQuorum.k`.
+- A gate without `refs` applies to every protected ref.
+- Verification does not enforce `ttl_ms`. A promotion signed at or after expiry still verifies, although `explain` reports the open stage as `expired`.
+
+### Live mode
+
+All 60 vectors run in `offline` mode. `live` mode adds these checks against the host clock:
+
+- An artifact signed more than 300,000 ms ahead of the clock fails with `BindingMismatch`.
+- Signers and delegation certificates must be valid both at the signing time and now. This includes approvers whose decisions a promotion relies on.
+- Every artifact must cite the policy that is active at its position in the log.
+- A `prev_ticket_delta` that is not the ticket's latest delta fails with `HeadMismatch`. Offline, it only has to name an earlier delta of the same ticket.
+
+### Checkpoints
+
+- A checkpoint whose `refs` differ from the verified refs fails with `BindingMismatch`. A wrong permanent count or digest fails with `DigestMismatch`.
+- Against a pin, an older version or a ref that does not descend from its pinned head fails with `HeadMismatch`. A different checkpoint at the pinned version, or a broken `prev_checkpoint_digest` link, fails with `BindingMismatch`.
+
+### `explain`
+
+- A stage is `superseded` when a later stage in the log has the same `stage_id`.
+- An artifact kind that carries no tree inherits the tree of its first parent. This decides the `before` side of a diff when `base_commit` names such an artifact.
+- `basis.policySignerIds` lists the signers of the governing policy artifact, not the signers registered in it.
+- `rejectionDigests` lists every active rejection in log order, including repeats by one signer. `approvalDigests` lists each approval artifact once.
+- An empty side of a text hunk starts at line 1, so an added file begins `@@ -1,0 +1,n @@`. `diff -u` prints 0 there.
+- Each bound must be a positive safe integer, otherwise `explain` fails with `InvalidManifest`.
+- `*.json` matches without regard to case. Nesting depth counts the root value as 0. A JSON file over the size or depth limit is omitted, not shown as text. A file that does not parse as JSON is treated as text.
+- `maxTextPatchBytes` limits the size of each file and, separately, the UTF-8 length of the finished patch.
+- If two JSON files hold equal values but different text, the change is a text patch. If their text is also equal, as in a mode change, the change has `pointer: ""` with the same `before` and `after`.
+- One leading UTF-8 byte-order mark is dropped before a file is parsed or shown.
+- An oversized file gets `omittedReason: "oversized"` and sets `truncated`. A binary file gets `omittedReason: "binary"` and does not. When both apply, `binary` wins.
+- `maxChanges` also caps `decision.survivingRef.files`. Unavailable surviving files add `evidenceGaps` entries only when the decision's target is absent.
+
 ## Running the Reference Runner
 
 ```sh
@@ -86,3 +183,11 @@ bun scripts/run-conformance.mjs
 ```
 
 Both runtimes execute all 60 vectors against `@bedstone/core`, `@bedstone/cli` (`--json`), and the pure terminal renderer, verifying exact cross-layer and cross-runtime parity.
+
+The Rust verifier runs the same 60 vectors without using any TypeScript code:
+
+```sh
+cargo test --manifest-path reference/rust-verifier/Cargo.toml
+```
+
+`terminalMustContain` applies only to runners that render terminal output.
