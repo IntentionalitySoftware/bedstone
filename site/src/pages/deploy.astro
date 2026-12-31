@@ -211,6 +211,11 @@ bedstone verify demo-checkpointed.ndjson \
             <td>Set to <code>"true"</code> to enforce <code>bst1</code> bearer tokens on every repository endpoint.</td>
           </tr>
           <tr>
+            <td><code>BEDSTONE_REQUIRE_REPO_KEY_BINDING</code></td>
+            <td>Recommended for several tenants</td>
+            <td>Set to <code>"true"</code> to refuse tokens without a <code>repoKey</code>, so a token for one repository can never create another under a different key.</td>
+          </tr>
+          <tr>
             <td><code>BEDSTONE_RESOURCE_LIMITS</code></td>
             <td>Optional</td>
             <td>JSON object of <a href="/architecture/#resource-budgets">resource limits</a>, such as <code>&#123;"inlineBlobMaxBytes":262144&#125;</code>. A malformed value makes every repository request return <code>500</code>, so test a repository route after changing it; <code>/health</code> does not check it.</td>

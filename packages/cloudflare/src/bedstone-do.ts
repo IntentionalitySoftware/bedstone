@@ -49,6 +49,7 @@ import {
   isContainmentPolicyChange,
   isSignerRevokedAt,
   verifyArtifactAdmission,
+  withholdRoles,
 } from "./admission.js";
 import {
   callR2,
@@ -143,10 +144,12 @@ import {
   type TelemetryProposalGroupIdentity,
   type TelemetryRefusalCategory,
   type TelemetryThresholdHook,
+  type TelemetryThresholdNotification,
 } from "./telemetry.js";
 import {
   areTokensRequired,
   extractBearerToken,
+  fingerprintCapabilityToken,
   requiredScopeForArtifactKind,
   tokenVerifierConfigFromEnv,
   verifyCapabilityToken,
@@ -530,7 +533,11 @@ function resultToHttpResponse<T>(
   );
 }
 
-const MAX_REBUILD_ATTEMPTS = 4;
+const MAX_REBUILD_ATTEMPTS = 5;
+/** Failed passes after which a rebuild makes ordinary commits wait, so that steady writes cannot keep it from finishing. */
+const REBUILD_ATTEMPTS_BEFORE_PAUSE = 2;
+/** How long the Durable Object is kept running for one telemetry threshold callback. */
+const TELEMETRY_HOOK_TIMEOUT_MS = 10_000;
 const MAX_CHECKPOINT_TX_ATTEMPTS = 8;
 /** Kinds whose validity can change when another artifact is committed; the rest depend only on facts the commit rechecks. */
 const LOG_DEPENDENT_KINDS: ReadonlySet<ArtifactKind> = new Set<ArtifactKind>([
@@ -772,8 +779,13 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
   private readonly bodyIntake = new RequestBodyIntake(this.reservations);
   private readonly bundleReservations = new InFlightReservationManager();
   private readonly rebuildReservations = new InFlightReservationManager();
+  /** Rebuilds that ordinary commits and GC wait for, because the log kept changing under them. */
+  private readonly commitPauses = new Set<Promise<void>>();
   private readonly repoReadWindow = new SlidingWindowCounter();
+  /** The next three are keyed by token, so one token holder can only ever use up their own allowance. */
+  private readonly controlWindow = new BoundedKeyedSlidingWindow();
   private readonly unprovenWriteWindow = new BoundedKeyedSlidingWindow();
+  private readonly replayWindow = new BoundedKeyedSlidingWindow();
   private readonly repoRequestWindow = new SlidingWindowCounter();
   private readonly repoWriteWindow = new SlidingWindowCounter();
   private readonly repoIngressBytesWindow = new SlidingWindowCounter();
@@ -1092,6 +1104,31 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     return `${row?.seq ?? 0}:${row?.cnt ?? 0}`;
   }
 
+  /** Refuses an artifact that is already in the log, or that was collected from it and may not return. */
+  private findRepeatedArtifactSync(artifactDigest: string): Result<void, BedstoneError> {
+    const row = this.sql
+      .exec<{ committed: number; collected: number }>(
+        `SELECT EXISTS(SELECT 1 FROM artifacts WHERE digest = ?) AS committed,
+                EXISTS(SELECT 1 FROM gc_stage_tombstones WHERE digest = ?) AS collected`,
+        artifactDigest,
+        artifactDigest,
+      )
+      .toArray()[0];
+    if (!row?.committed && !row?.collected) return ok(undefined);
+    return err({
+      code: "BindingMismatch",
+      message: row.committed
+        ? `Artifact "${artifactDigest}" already exists in repository`
+        : `Stage "${artifactDigest}" was previously garbage-collected and cannot be re-submitted`,
+      artifactDigest,
+      field: "digest",
+    });
+  }
+
+  private async awaitCommitPauses(): Promise<void> {
+    while (this.commitPauses.size > 0) await Promise.all(this.commitPauses);
+  }
+
   /** Marks a submission as awaiting signature checks until the returned function is called (idempotent). */
   private beginAdmission(): () => void {
     let settle!: () => void;
@@ -1317,11 +1354,10 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: ["read", "telemetry"],
+      meter: "read",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
-    const initializedRes = this.refuseUninitialized(bedstoneId);
-    if (!initializedRes.ok) return initializedRes;
 
     const nowMs = this.resolveNowMs(req.nowMs);
     const bandState = this.refreshCapacityBandSync(nowMs);
@@ -1453,7 +1489,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     };
   }
 
-  private async maybeNotifyTelemetryThreshold(nowMs: number): Promise<void> {
+  private notifyTelemetryThreshold(nowMs: number): void {
     const hook = this.telemetryThresholdHook;
     if (hook === null) return;
     let activity: ProposalActivityResponse;
@@ -1475,16 +1511,34 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       maxWindows: this.resolvedLimits.maxTelemetryWindows,
     });
     if (trigger === null) return;
-    try {
-      await hook.onTelemetryThreshold({
+    // Nobody waits for the callback: a slow one must not hold the request or its operation slot.
+    this.ctx.waitUntil(
+      this.callTelemetryHook(hook, {
         trigger,
         windowStartMs: activity.windowStartMs,
         windowEndMs: activity.windowEndMs,
         activity,
         triggeredAt: Math.trunc(nowMs),
-      });
+      }),
+    );
+  }
+
+  private async callTelemetryHook(
+    hook: TelemetryThresholdHook,
+    notification: TelemetryThresholdNotification,
+  ): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        hook.onTelemetryThreshold(notification),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, TELEMETRY_HOOK_TIMEOUT_MS);
+        }),
+      ]);
     } catch {
       // Threshold notifications are strictly observational and must never fail writes or refusals.
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -1515,7 +1569,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     } catch {
       this.markTelemetryOverflowWindow(bounds.windowStartMs);
     }
-    await this.maybeNotifyTelemetryThreshold(nowMs);
+    this.notifyTelemetryThreshold(nowMs);
   }
 
   private async recordTelemetryStageAndNotify(params: {
@@ -1547,7 +1601,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     } catch {
       this.markTelemetryOverflowWindow(bounds.windowStartMs);
     }
-    await this.maybeNotifyTelemetryThreshold(params.nowMs);
+    this.notifyTelemetryThreshold(params.nowMs);
   }
 
   private async recordTelemetryBlobBytesAndNotify(
@@ -1698,12 +1752,11 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "telemetry",
+      meter: "control",
       expectedBedstoneId: bedstoneId ?? undefined,
       recordTelemetryOnFailure: false,
     });
     if (!authRes.ok) return authRes;
-    const initializedRes = this.refuseUninitialized(bedstoneId);
-    if (!initializedRes.ok) return initializedRes;
 
     if (
       req.windowSeconds !== undefined &&
@@ -1764,12 +1817,11 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "telemetry",
+      meter: "control",
       expectedBedstoneId: bedstoneId ?? undefined,
       recordTelemetryOnFailure: false,
     });
     if (!authRes.ok) return authRes;
-    const initializedRes = this.refuseUninitialized(bedstoneId);
-    if (!initializedRes.ok) return initializedRes;
 
     const nowMs = this.resolveNowMs(req.nowMs);
     const purged = this.ctx.storage.transactionSync(() =>
@@ -1922,18 +1974,6 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     return areTokensRequired(this.env, this.getTokenVerifierConfig());
   }
 
-  /** Without an inception there is nothing to bind a token to, so a token for any other repository would pass. */
-  private refuseUninitialized(
-    bedstoneId: string | null,
-  ): Result<void, BedstoneError> {
-    return bedstoneId === null && this.isTokenRequired()
-      ? err({
-          code: "InvalidManifest",
-          message:
-            "Repository has not been initialized with an inception artifact",
-        })
-      : ok(undefined);
-  }
   private getInitializedBedstoneIdSync(): string | null {
     const first = this.sql
       .exec<{ digest: string }>(
@@ -1947,6 +1987,10 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     readonly token?: string;
     readonly requiredScope: CapabilityScope | readonly CapabilityScope[];
     readonly expectedBedstoneId?: string;
+    /** Which request window pays for this call; `null` when the caller charges another one. */
+    readonly meter: "read" | "control" | null;
+    /** For creating a repository. Everything else needs one: without an inception, any repository's token would pass. */
+    readonly allowUninitialized?: boolean;
     readonly recordTelemetryOnFailure?: boolean;
     readonly telemetryNowMs?: number;
   }): Promise<Result<CapabilityTokenPayload | null, BedstoneHostError>> {
@@ -1961,7 +2005,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     };
     const required = this.isTokenRequired();
     if (!required && params.token === undefined) {
-      return this.chargeReadSync(params.requiredScope, null);
+      return this.chargeRequest(params.meter, null, undefined);
     }
     if (!params.token) {
       await recordAuthFailure();
@@ -1982,6 +2026,10 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     // Always enforce capability token expiry against the DO's own clock, never caller-supplied nowMs.
     const res = await verifyCapabilityToken(params.token, config, {
       expectedBedstoneId: params.expectedBedstoneId,
+      // The object's own id is the hash of its name, so this holds for direct RPC as well as behind the Worker.
+      expectedRepoKey: (repoKey) =>
+        this.env.BEDSTONE_DO.idFromName(repoKey).equals(this.ctx.id),
+      requireRepoKey: this.env.BEDSTONE_REQUIRE_REPO_KEY_BINDING === "true",
       requiredScope: params.requiredScope,
       nowMs: this.clockPort.now(),
     });
@@ -1989,38 +2037,55 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       await recordAuthFailure();
       return res;
     }
-    return this.chargeReadSync(params.requiredScope, res.value);
+    if (
+      required &&
+      params.expectedBedstoneId === undefined &&
+      params.allowUninitialized !== true
+    ) {
+      return err({
+        code: "InvalidManifest",
+        message: "Repository has not been initialized with an inception artifact",
+      });
+    }
+    return this.chargeRequest(params.meter, res.value, params.token);
   }
 
-  /** Reads have their own request window, so a read-only token can never use up what writers need. */
-  private chargeReadSync(
-    requiredScope: CapabilityScope | readonly CapabilityScope[],
-    token: CapabilityTokenPayload | null,
-  ): Result<CapabilityTokenPayload | null, BedstoneHostError> {
-    if (requiredScope !== "read") return ok(token);
-    const limits = this.resolvedLimits;
+  private async tokenKey(token: string | undefined): Promise<string> {
+    return token === undefined ? "anonymous" : fingerprintCapabilityToken(token);
+  }
+
+  /**
+   * Readers share one window, apart from writers, so they can never use up what writers need. Maintenance, telemetry,
+   * and status calls by tokens without `read` have a window per token, so none of them can lock an operator out.
+   */
+  private async chargeRequest(
+    meter: "read" | "control" | null,
+    payload: CapabilityTokenPayload | null,
+    token: string | undefined,
+  ): Promise<Result<CapabilityTokenPayload | null, BedstoneHostError>> {
+    if (meter === null) return ok(payload);
+    const { rateWindowMs, repoMaxRequestsPerWindow: limit } = this.resolvedLimits;
     const nowMs = this.clockPort.now();
-    const check = this.repoReadWindow.check(
-      nowMs,
-      limits.rateWindowMs,
-      1,
-      limits.repoMaxRequestsPerWindow,
-    );
+    const shared = meter === "read" && (payload === null || payload.scopes.includes("read"));
+    const check = shared
+      ? this.repoReadWindow.check(nowMs, rateWindowMs, 1, limit)
+      : this.controlWindow.reserve(await this.tokenKey(token), nowMs, rateWindowMs, 1, limit);
     if (!check.allowed) {
       return err(
         rateLimitedError({
           scope: "repository",
           retryAfterMs: check.retryAfterMs,
           capacityBand: this.readPersistedCapacityBandSync(),
-          limitCount: limits.repoMaxRequestsPerWindow,
-          message: `Repository read rate limit (${limits.repoMaxRequestsPerWindow} per ${limits.rateWindowMs}ms) exceeded`,
+          limitCount: limit,
+          message: `${shared ? "Repository read" : "Maintenance request"} rate limit (${limit} per ${rateWindowMs}ms) exceeded`,
           nextAction: "Wait for retryAfterMs and retry with backoff",
         }),
       );
     }
-    this.repoReadWindow.record(nowMs, limits.rateWindowMs, 1);
-    return ok(token);
+    if (shared) this.repoReadWindow.record(nowMs, rateWindowMs, 1);
+    return ok(payload);
   }
+
   private pinInFlightBlobs(shas: Iterable<string>): () => void {
     const pinned = Array.from(new Set(shas));
     for (const sha of pinned) {
@@ -2568,6 +2633,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const trace: {
       authPassed: boolean;
       authFailedRecorded: boolean;
+      callerCanRead: boolean;
       artifact?: SignedArtifact;
       artifactDigest?: string;
       canonicalJson?: string;
@@ -2580,13 +2646,15 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     } = {
       authPassed: externalReservation !== undefined,
       authFailedRecorded: false,
+      callerCanRead: true,
       ingressBytes: 0,
       nowMs: this.resolveNowMs(req.nowMs),
     };
 
-    const result = await this.withTypedR2Errors(() =>
+    let result = await this.withTypedR2Errors(() =>
       this.executeSubmitArtifact(req, externalReservation, trace),
     );
+    if (!result.ok && !trace.callerCanRead) result = err(withholdRoles(result.error));
 
     if (result.ok) {
       if (
@@ -2665,6 +2733,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     trace: {
       authPassed: boolean;
       authFailedRecorded: boolean;
+      callerCanRead: boolean;
       artifact?: SignedArtifact;
       artifactDigest?: string;
       canonicalJson?: string;
@@ -2800,6 +2869,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       const authRes = await this.authorize({
         token: req.token,
         requiredScope: requiredScopeForArtifactKind(artifact.kind),
+        meter: null,
         expectedBedstoneId: targetBedstoneId,
         telemetryNowMs: preNowMs,
       });
@@ -2808,6 +2878,8 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         return authRes;
       }
       trace.authPassed = true;
+      const callerCanRead = authRes.value === null || authRes.value.scopes.includes("read");
+      trace.callerCanRead = callerCanRead;
 
       const bandState = this.refreshCapacityBandSync(preNowMs);
       const ingressBytes = manifestBytes + reqBlobsTotalBytes;
@@ -2833,28 +2905,29 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
 
       // Until the signatures verify, a submission may only spend its own token's allowance: no pins, no R2, no
       // shared window, and no error that describes repository state to a token without read access.
-      const tokenKey = authRes.value?.keyId ?? "anonymous";
+      // The allowance is taken before the check and given back after it, so concurrent forgeries cannot all slip through.
+      // Policies have their own, so forged artifacts of other kinds never stop a revocation sent with the same token.
+      const tokenKey = await this.tokenKey(authRes.value === null ? undefined : req.token);
       const isPriorityWrite = artifact.kind === "policy";
-      if (!isPriorityWrite) {
-        const unprovenCheck = this.unprovenWriteWindow.check(
-          tokenKey,
-          preNowMs,
-          limits.rateWindowMs,
-          1,
-          limits.repoMaxWritesPerWindow,
+      const unprovenKey = isPriorityWrite ? `policy:${tokenKey}` : tokenKey;
+      const unprovenCheck = this.unprovenWriteWindow.reserve(
+        unprovenKey,
+        preNowMs,
+        limits.rateWindowMs,
+        1,
+        limits.repoMaxWritesPerWindow,
+      );
+      if (!unprovenCheck.allowed) {
+        return err(
+          rateLimitedError({
+            scope: "repository",
+            retryAfterMs: unprovenCheck.retryAfterMs,
+            capacityBand: bandState.band,
+            limitCount: limits.repoMaxWritesPerWindow,
+            message: `This token submitted too many artifacts with unverifiable signatures (${limits.repoMaxWritesPerWindow} per ${limits.rateWindowMs}ms)`,
+            nextAction: "Sign artifacts with a key registered in the active policy",
+          }),
         );
-        if (!unprovenCheck.allowed) {
-          return err(
-            rateLimitedError({
-              scope: "repository",
-              retryAfterMs: unprovenCheck.retryAfterMs,
-              capacityBand: bandState.band,
-              limitCount: limits.repoMaxWritesPerWindow,
-              message: `This token submitted too many artifacts with unverifiable signatures (${limits.repoMaxWritesPerWindow} per ${limits.rateWindowMs}ms)`,
-              nextAction: "Sign artifacts with a key registered in the active policy",
-            }),
-          );
-        }
       }
       const admissionRes = await verifyArtifactAdmission({
         artifact,
@@ -2863,18 +2936,33 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         requireActivePolicyHead,
         clockNowMs: liveClockEnabled ? clock.now() : undefined,
         expectedOrigin: this.env.BEDSTONE_EXPECTED_ORIGIN,
-        callerCanRead:
-          authRes.value === null || authRes.value.scopes.includes("read"),
+        callerCanRead,
         crypto: this.cryptoPort,
       });
-      if (!admissionRes.ok) {
-        this.unprovenWriteWindow.record(
+      if (!admissionRes.ok) return admissionRes;
+      this.unprovenWriteWindow.refund(unprovenKey, 1);
+
+      // Anyone who has seen an artifact can send it again, so a repeat must not spend what new writes share.
+      const repeatRes = this.findRepeatedArtifactSync(artifactDigest);
+      if (!repeatRes.ok) {
+        const replayCheck = this.replayWindow.reserve(
           tokenKey,
           preNowMs,
           limits.rateWindowMs,
           1,
+          limits.repoMaxWritesPerWindow,
         );
-        return admissionRes;
+        if (replayCheck.allowed) return repeatRes;
+        return err(
+          rateLimitedError({
+            scope: "repository",
+            retryAfterMs: replayCheck.retryAfterMs,
+            capacityBand: bandState.band,
+            limitCount: limits.repoMaxWritesPerWindow,
+            message: `This token repeated too many artifacts that were already submitted (${limits.repoMaxWritesPerWindow} per ${limits.rateWindowMs}ms)`,
+            nextAction: "Stop resubmitting artifacts that the repository already has",
+          }),
+        );
       }
 
       const candidateReferencedBlobs = collectArtifactTreeBlobHashes(artifact);
@@ -2905,8 +2993,9 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         if (!operationRes.ok) return operationRes;
       }
 
-      // Key containment is never refused by windows that other writers can fill.
-      if (!isContainmentPolicyChange(artifact, sqlCtx?.activePolicy)) {
+      // Key containment is never refused by windows that other writers can fill, and never waits for a rebuild.
+      const isContainment = isContainmentPolicyChange(artifact, sqlCtx?.activePolicy);
+      if (!isContainment) {
         const chargeRes = this.chargeRepoWriteSync(
           preNowMs,
           ingressBytes,
@@ -2990,20 +3079,6 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       }
 
       await this.awaitActiveR2Deletes(candidateReferencedBlobs);
-      const preTombstone = this.sql
-        .exec<{ digest: string }>(
-          "SELECT digest FROM gc_stage_tombstones WHERE digest = ? LIMIT 1",
-          artifactDigest,
-        )
-        .toArray()[0];
-      if (preTombstone) {
-        return err({
-          code: "BindingMismatch",
-          message: `Stage "${artifactDigest}" was previously garbage-collected and cannot be re-submitted`,
-          artifactDigest,
-          field: "digest",
-        });
-      }
 
       const overlayBlobs = new Map<string, Uint8Array>();
       const inlineBlobsToCommit = new Map<string, Uint8Array>();
@@ -3393,6 +3468,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         cpAttempt < MAX_CHECKPOINT_TX_ATTEMPTS;
         cpAttempt++
       ) {
+        if (!isContainment) await this.awaitCommitPauses();
         const ingestNowMs = clock.now();
         let preparedCheckpoint: PreparedCheckpointCommit | null = null;
 
@@ -3600,20 +3676,8 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
               });
             }
           } else {
-            const dup = this.sql
-              .exec<{ found: number }>(
-                "SELECT 1 AS found FROM artifacts WHERE digest = ? LIMIT 1",
-                artifactDigest,
-              )
-              .toArray()[0];
-            if (dup) {
-              return err({
-                code: "BindingMismatch",
-                message: `Artifact "${artifactDigest}" already exists in repository`,
-                artifactDigest,
-                field: "digest",
-              });
-            }
+            const repeatRes = this.findRepeatedArtifactSync(artifactDigest);
+            if (!repeatRes.ok) return repeatRes;
 
             for (const parentDigest of artifact.parents) {
               const pRow = this.sql
@@ -3849,20 +3913,6 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             }
           }
 
-          const txTombstone = this.sql
-            .exec<{ digest: string }>(
-              "SELECT digest FROM gc_stage_tombstones WHERE digest = ? LIMIT 1",
-              artifactDigest,
-            )
-            .toArray()[0];
-          if (txTombstone) {
-            return err({
-              code: "BindingMismatch",
-              message: `Stage "${artifactDigest}" was previously garbage-collected and cannot be re-submitted`,
-              artifactDigest,
-              field: "digest",
-            });
-          }
 
           // Atomic budget recheck inside transactionSync so concurrent submissions can NEVER overspend quota
           const newInlineBlobBytes: number[] = [];
@@ -4409,6 +4459,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: ["stage", "append", "promote"],
+      meter: null,
       expectedBedstoneId: targetBedstoneId,
       telemetryNowMs: nowMs,
     });
@@ -4695,6 +4746,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -4757,6 +4809,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -4807,6 +4860,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -4827,6 +4881,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -5105,6 +5160,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -5565,6 +5621,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -5605,6 +5662,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -5681,6 +5739,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -5704,6 +5763,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -5785,17 +5845,27 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "promote",
+      meter: "control",
       expectedBedstoneId: initialBedstoneId,
     });
     if (!authRes.ok) return authRes;
 
     const slotRes = this.acquireHeavySlot(this.rebuildReservations);
     if (!slotRes.ok) return slotRes;
+    let resumeCommits = () => {};
+    const pauseCommits = () => {
+      const pause = new Promise<void>((resolve) => {
+        resumeCommits = resolve;
+      });
+      this.commitPauses.add(pause);
+      void pause.then(() => this.commitPauses.delete(pause));
+    };
     try {
       return await this.withTypedR2Errors(() =>
-        this.executeVerifyAndRebuild(req, initialBedstoneId),
+        this.executeVerifyAndRebuild(req, initialBedstoneId, pauseCommits),
       );
     } finally {
+      resumeCommits();
       slotRes.value.release();
     }
   }
@@ -5817,10 +5887,12 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
   private async executeVerifyAndRebuild(
     req: AdminRequest,
     initialBedstoneId: string | undefined,
+    pauseCommits: () => void,
   ): Promise<Result<VerifyAndRebuildResult, BedstoneHostError>> {
     this.permanentNonBranchCache = null;
 
     for (let attempt = 0; attempt < MAX_REBUILD_ATTEMPTS; attempt++) {
+      if (attempt === REBUILD_ATTEMPTS_BEFORE_PAUSE) pauseCommits();
       const rows = this.readAllArtifactRowsSync();
       if (rows.length === 0) {
         return err({
@@ -5850,6 +5922,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         const reAuth = await this.authorize({
           token: req.token,
           requiredScope: "promote",
+          meter: null,
           expectedBedstoneId,
         });
         if (!reAuth.ok) return reAuth;
@@ -6035,6 +6108,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "promote",
+      meter: "control",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -6113,6 +6187,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     },
   ): Promise<Result<GcStagesResult, BedstoneHostError>> {
     await Promise.all(this.pendingAdmissions);
+    await this.awaitCommitPauses();
     let collected = false;
     try {
       const result = await this.collectGarbage(nowMs, orphanBlobGraceMs, options);
@@ -6693,6 +6768,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -6761,11 +6837,12 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "promote",
+      meter: "control",
       expectedBedstoneId: bedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
 
-    if (emitter === null && req.acknowledgeWithoutSink !== true) {
+    if (emitter === null && req.acknowledgeWithoutSink !== true && req.deadLetters !== "discard") {
       return err({
         code: "InvalidManifest",
         message:
@@ -6787,6 +6864,8 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const maxAttempts = req.maxAttempts ?? DEFAULT_OUTBOX_MAX_ATTEMPTS;
 
     const limit = Math.min(Math.max(Math.trunc(req.limit ?? 100), 1), 1000);
+    const deadLetters = this.settleDeadLettersSync(req.deadLetters, limit);
+    const canSettle = emitter !== null || req.acknowledgeWithoutSink === true;
     const rows = this.sql
       .exec<OutboxRow>(
         "SELECT id, bedstone_id, seq, digest, kind, ref, actor_key_id, delegation_json, summary, occurred_at, delivered_at, attempts, last_error, dead_lettered_at FROM event_outbox WHERE delivered_at IS NULL AND dead_lettered_at IS NULL ORDER BY id ASC LIMIT ?",
@@ -6799,7 +6878,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     let deadLetteredCount = 0;
     const deliveredAt = this.resolveNowMs(req.nowMs);
 
-    for (const row of rows) {
+    for (const row of canSettle ? rows : []) {
       const event = outboxRowToClaimCheck(row);
       if (emitter !== null) {
         try {
@@ -6850,9 +6929,32 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       deliveredCount: deliveredEvents.length,
       failedCount,
       deadLetteredCount,
+      ...deadLetters,
       remainingCount,
       events: deliveredEvents,
     });
+  }
+
+  /** Gives events that ran out of delivery attempts a fresh start, or deletes them, oldest first. */
+  private settleDeadLettersSync(
+    action: DrainOutboxRequest["deadLetters"],
+    limit: number,
+  ): { readonly redrivenCount?: number; readonly discardedCount?: number } {
+    if (action === undefined) return {};
+    const selected = `id IN (
+      SELECT id FROM event_outbox WHERE dead_lettered_at IS NOT NULL AND delivered_at IS NULL ORDER BY id ASC LIMIT ?
+    ) RETURNING id`;
+    if (action === "discard") {
+      const deleted = this.sql.exec(`DELETE FROM event_outbox WHERE ${selected}`, limit).toArray();
+      return { discardedCount: deleted.length };
+    }
+    const redriven = this.sql
+      .exec(
+        `UPDATE event_outbox SET dead_lettered_at = NULL, attempts = 0 WHERE ${selected}`,
+        limit,
+      )
+      .toArray();
+    return { redrivenCount: redriven.length };
   }
 
   /** Returns the latest host-signed checkpoint for this repository, if one has been emitted. */
@@ -6863,6 +6965,9 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
+      // It has its own 404 for a repository without an inception.
+      allowUninitialized: true,
       expectedBedstoneId: existingBedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -7007,6 +7112,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const authRes = await this.authorize({
       token: req.token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: existingBedstoneId ?? undefined,
     });
     if (!authRes.ok) return authRes;
@@ -7096,6 +7202,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const authRes = await this.authorize({
       token,
       requiredScope: "read",
+      meter: "read",
       expectedBedstoneId: existingBedstoneId ?? undefined,
     });
     if (!authRes.ok) return resultToHttpResponse(authRes);
@@ -7328,6 +7435,8 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       token,
       requiredScope:
         route === "/inception" ? "promote" : ["stage", "append", "promote"],
+      meter: null,
+      allowUninitialized: true,
       expectedBedstoneId:
         route === "/inception"
           ? undefined
@@ -7420,6 +7529,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     const earlyAuth = await this.authorize({
       token,
       requiredScope: ["stage", "append", "promote"],
+      meter: null,
       expectedBedstoneId: existingBedstoneId,
     });
     if (!earlyAuth.ok) {
@@ -7524,6 +7634,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           const authRes = await this.authorize({
             token,
             requiredScope: "read",
+            meter: "read",
             expectedBedstoneId: bedstoneId ?? undefined,
           });
           if (!authRes.ok) return resultToHttpResponse(authRes);
@@ -7863,8 +7974,19 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         const limitParam = url.searchParams.get("limit");
         const limit =
           limitParam !== null ? Number.parseInt(limitParam, 10) : undefined;
+        const deadLetters = url.searchParams.get("deadLetters");
+        if (deadLetters !== null && deadLetters !== "retry" && deadLetters !== "discard") {
+          return resultToHttpResponse(
+            err({
+              code: "InvalidManifest",
+              message: 'deadLetters must be "retry" or "discard"',
+              path: "deadLetters",
+            }),
+          );
+        }
         return resultToHttpResponse(
           await this.drainOutbox({
+            ...(deadLetters !== null ? { deadLetters } : {}),
             ...(limit !== undefined && Number.isFinite(limit) ? { limit } : {}),
             token,
           }),

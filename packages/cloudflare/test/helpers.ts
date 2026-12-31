@@ -171,7 +171,7 @@ export function makeLargeTextBlob(label: string, minBytes = 75_000): Uint8Array 
 export async function mintTestToken(
   bedstoneId: string,
   scopes: readonly CapabilityScope[],
-  opts?: { readonly keyId?: string; readonly ttlMs?: number; readonly nowMs?: number },
+  opts?: { readonly keyId?: string; readonly ttlMs?: number; readonly nowMs?: number; readonly repoKey?: string },
 ): Promise<string> {
   const res = await issueCapabilityTokenHs256(
     {
@@ -180,6 +180,7 @@ export async function mintTestToken(
       keyId: opts?.keyId ?? "test-key",
       ttlMs: opts?.ttlMs ?? 30_000,
       nowMs: opts?.nowMs,
+      ...(opts?.repoKey !== undefined ? { repoKey: opts.repoKey } : {}),
     },
     TEST_HMAC_SECRET,
   );

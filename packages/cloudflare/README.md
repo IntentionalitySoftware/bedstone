@@ -28,11 +28,12 @@ pnpm add @bedstone/cloudflare @bedstone/core
   - Checkpoint signing keeps an isolate-warm list of permanent non-branch digests, so a warm checkpointed write reads zero historical `artifacts` rows. The first checkpointed write after a cold start still scans the log once, and hashing the digest list remains linear in its length because the signed `permanent_non_branch_digest` format is unchanged.
 - **Scoped Capability Tokens (`@bedstone/cloudflare/tokens`):**
   - Short-lived `hs256` and `ed25519` bearer tokens with no 60-second TTL floor.
-  - Strictly scoped to `{ bedstoneId, scopes: ("read" | "stage" | "append" | "promote" | "telemetry")[], keyId, expiresAt }`.
+  - Strictly scoped to `{ bedstoneId, scopes: ("read" | "stage" | "append" | "promote" | "telemetry")[], keyId, expiresAt }`, and optionally to one `repoKey`.
   - `telemetry` is strictly isolated: `read`/`stage`/`append`/`promote` tokens cannot read or purge telemetry (`403 InsufficientRole`), and `telemetry`-only tokens cannot access repository files, bundles, blobs, or writes (`403 InsufficientRole`).
   - Enforced on every DO entrypoint in addition to `@bedstone/core` manifest cryptography.
 - **Transactional Claim-Check Outbox:**
   - Atomic `event_outbox` rows drained idempotently via Cloudflare Queue binding (`BEDSTONE_EVENTS`) or a pluggable host callback.
+  - `drainOutbox({ deadLetters: "retry" | "discard" })`, or `POST /drain-outbox?deadLetters=`, delivers or deletes events that ran out of delivery attempts.
 
 ## Quickstart
 
@@ -105,7 +106,7 @@ BEDSTONE_RESOURCE_LIMITS = '{"inlineBlobMaxBytes":262144,"maxOpenStagesPerRepo":
 
 ### Checking Tokens in the Worker
 
-When tokens are required, the Worker verifies the bearer token before it opens a Durable Object, so unauthenticated requests cannot create repository databases. The Durable Object still checks repository binding and scope.
+When tokens are required, the Worker verifies the bearer token before it opens a Durable Object, so unauthenticated requests cannot create repository databases. The Durable Object still checks the repository id and scope.
 
 By default the Worker uses `BEDSTONE_TOKEN_HMAC_SECRET` and `BEDSTONE_TOKEN_ED25519_PUBLIC_KEY`. If your Durable Object calls `setTokenVerifierConfig()` with other keys, pass the same config to the Worker, or it refuses their tokens:
 
@@ -125,6 +126,7 @@ import { issueCapabilityTokenHs256 } from "@bedstone/cloudflare/tokens";
 const tokenRes = await issueCapabilityTokenHs256(
   {
     bedstoneId: "bedstone:...",
+    repoKey: "my-repo",
     scopes: ["read", "stage"],
     keyId: "gateway-1",
     ttlMs: 30_000,
@@ -134,6 +136,14 @@ const tokenRes = await issueCapabilityTokenHs256(
 if (!tokenRes.ok) throw new Error(tokenRes.error.message);
 const bearerToken = tokenRes.value;
 ```
+
+### Binding Tokens to a Repository Key
+
+A token always names a repository id (`bedstoneId`). Until a repository has an inception there is no id to compare with, so a `promote` token for repository A could submit A's inception under a different, unused key. The optional `repoKey` prevents that. It is the `:repoKey` in `/repos/:repoKey/*`, percent-decoded, which is also the name passed to `idFromName()`. A token whose `repoKey` names another repository is refused with `403 BindingMismatch`, by the Worker before it opens a Durable Object and by the Durable Object for direct RPC.
+
+**If several tenants share a deployment, set `BEDSTONE_REQUIRE_REPO_KEY_BINDING = "true"`.** Tokens without a `repoKey` are then refused too. It is off by default so that existing tokens keep working. `createBedstoneWorker({ requireRepoKeyBinding: true })` does the same for HTTP requests through that Worker only.
+
+`keyId` names the key that signed a token, not its holder. Many tokens can share one, and limits on forged or repeated submissions are counted per token.
 
 ## Package Entrypoints
 

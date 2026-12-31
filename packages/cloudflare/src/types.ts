@@ -151,6 +151,8 @@ export interface CapabilityTokenPayload {
   readonly expiresAt: number;
   /** Optional epoch milliseconds when this token was issued. */
   readonly issuedAt?: number;
+  /** Limits the token to the repository stored under this key, even before that repository has an inception. */
+  readonly repoKey?: string;
 }
 
 export interface CapabilityTokenVerifierConfig {
@@ -213,6 +215,11 @@ export interface BedstoneEnv {
   /** Set to "true" to enable the Worker's post-auth edge cache for R2-backed blobs (see `edgeBlobCache`). */
   readonly BEDSTONE_EDGE_BLOB_CACHE?: string;
   readonly BEDSTONE_REQUIRE_TOKENS?: string;
+  /**
+   * Set to "true" to refuse capability tokens without a `repoKey`, so a token for one repository can never be used to
+   * create another one under a different key. Recommended when several tenants share a deployment.
+   */
+  readonly BEDSTONE_REQUIRE_REPO_KEY_BINDING?: string;
   readonly BEDSTONE_CHECKPOINT_ED25519_PRIVATE_KEY?: string;
   readonly BEDSTONE_CHECKPOINT_SIGNER_ID?: string;
 }
@@ -505,12 +512,19 @@ export interface DrainOutboxRequest extends AuthContext {
   readonly maxAttempts?: number;
   /** Explicit opt-in to mark events delivered when no emitter/queue binding is configured. */
   readonly acknowledgeWithoutSink?: boolean;
+  /**
+   * What to do first with up to `limit` events that ran out of delivery attempts: `"retry"` queues them again with
+   * fresh attempts, `"discard"` deletes them.
+   */
+  readonly deadLetters?: "retry" | "discard";
 }
 
 export interface DrainOutboxResult {
   readonly deliveredCount: number;
   readonly failedCount?: number;
   readonly deadLetteredCount?: number;
+  readonly redrivenCount?: number;
+  readonly discardedCount?: number;
   readonly remainingCount: number;
   readonly events: readonly ClaimCheckEvent[];
 }

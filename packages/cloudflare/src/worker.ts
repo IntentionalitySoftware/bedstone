@@ -45,6 +45,11 @@ export interface BedstoneWorkerOptions {
    * Set this when the DO uses `setTokenVerifierConfig()`, or to `null` to only require that a token is present.
    */
   readonly tokenVerifier?: CapabilityTokenVerifierConfig | null;
+  /**
+   * `true` refuses capability tokens without a `repoKey` at this Worker. Defaults to
+   * `BEDSTONE_REQUIRE_REPO_KEY_BINDING`, which the Durable Object enforces too, for direct RPC as well (default: off).
+   */
+  readonly requireRepoKeyBinding?: boolean;
 }
 
 export interface BedstoneWorkerHandler {
@@ -142,10 +147,11 @@ function errorResponse(
 
 /**
  * Opening a Durable Object creates its database, so a request without a genuine token must never get that far. The DO
- * still checks repository binding and scope, which the Worker cannot know.
+ * still checks the repository id and scope, which the Worker cannot know.
  */
 async function rejectUnauthenticated(
   request: Request,
+  repoKey: string,
   env: BedstoneEnv,
   options: BedstoneWorkerOptions | undefined,
 ): Promise<BedstoneError | null> {
@@ -161,7 +167,11 @@ async function rejectUnauthenticated(
     };
   }
   if (config === null) return null;
-  const verified = await verifyCapabilityToken(token, config);
+  const verified = await verifyCapabilityToken(token, config, {
+    expectedRepoKey: repoKey,
+    requireRepoKey:
+      options?.requireRepoKeyBinding ?? env.BEDSTONE_REQUIRE_REPO_KEY_BINDING === "true",
+  });
   return verified.ok ? null : verified.error;
 }
 
@@ -221,7 +231,7 @@ export function createBedstoneWorker(
         });
       }
 
-      const unauthenticated = await rejectUnauthenticated(request, env, options);
+      const unauthenticated = await rejectUnauthenticated(request, repoKey, env, options);
       if (unauthenticated !== null) return errorResponse(unauthenticated);
 
       if (env.BEDSTONE_RATE_LIMITER !== undefined) {

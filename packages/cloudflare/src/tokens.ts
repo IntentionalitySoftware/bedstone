@@ -7,6 +7,7 @@ import {
   importEd25519PublicKeyBase64Url,
   ok,
   parseBedstoneId,
+  sha256Hex,
   utf8Decode,
   utf8Encode,
   type ArtifactKind,
@@ -31,7 +32,9 @@ const PAYLOAD_ALLOWED_KEYS = new Set([
   "keyId",
   "expiresAt",
   "issuedAt",
+  "repoKey",
 ]);
+const MAX_REPO_KEY_CHARS = 1_024;
 
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   const copy = new Uint8Array(bytes.byteLength);
@@ -43,6 +46,8 @@ export interface IssueCapabilityTokenInput {
   readonly bedstoneId: string;
   readonly scopes: readonly CapabilityScope[];
   readonly keyId: string;
+  /** Limits the token to the repository stored under this key, even before that repository has an inception. */
+  readonly repoKey?: string;
   /** Lifetime in milliseconds (> 0; no 60s minimum floor). Mutually exclusive with expiresAt. */
   readonly ttlMs?: number;
   /** Explicit epoch ms expiration timestamp. */
@@ -53,6 +58,10 @@ export interface IssueCapabilityTokenInput {
 
 export interface VerifyCapabilityTokenRequirements {
   readonly expectedBedstoneId?: string;
+  /** The key this repository is stored under, or a check for it. A token whose `repoKey` names another one is refused. */
+  readonly expectedRepoKey?: string | ((repoKey: string) => boolean);
+  /** Refuses a token that has no `repoKey` (default: false). */
+  readonly requireRepoKey?: boolean;
   /** Single required scope or any-of scopes (at least one must be granted). */
   readonly requiredScope?: CapabilityScope | readonly CapabilityScope[];
   /** Reference current timestamp in epoch ms (defaults to Date.now()). */
@@ -172,12 +181,27 @@ function validateTokenPayload(
     }
   }
 
+  const repoKey = obj["repoKey"];
+  if (
+    repoKey !== undefined &&
+    (typeof repoKey !== "string" ||
+      repoKey.length === 0 ||
+      repoKey.length > MAX_REPO_KEY_CHARS)
+  ) {
+    return err({
+      code: "InvalidManifest",
+      message: `Capability token repoKey must be a string of 1 to ${MAX_REPO_KEY_CHARS} characters`,
+      path: "capability_token.repoKey",
+    });
+  }
+
   return ok({
     bedstoneId,
     scopes: dedupedScopes,
     keyId,
     expiresAt,
     ...(issuedAt !== undefined ? { issuedAt } : {}),
+    ...(repoKey !== undefined ? { repoKey } : {}),
   });
 }
 
@@ -215,6 +239,7 @@ function buildPayloadFromInput(
     keyId: input.keyId,
     expiresAt,
     issuedAt: Math.trunc(now),
+    ...(input.repoKey !== undefined ? { repoKey: input.repoKey } : {}),
   });
 }
 
@@ -311,7 +336,7 @@ export async function issueCapabilityTokenEd25519(
 
 /**
  * Verifies a scoped capability token's cryptographic signature, expiration (no 60s floor),
- * bedstoneId binding, and required scope.
+ * bedstoneId and repoKey binding, and required scope.
  */
 export async function verifyCapabilityToken(
   token: string,
@@ -548,6 +573,29 @@ export async function verifyCapabilityToken(
     });
   }
 
+  const { expectedRepoKey } = requirements;
+  if (payload.repoKey === undefined) {
+    if (requirements.requireRepoKey === true) {
+      return err({
+        code: "BindingMismatch",
+        message: "Capability token has no repoKey, and this host requires one",
+        field: "repoKey",
+      });
+    }
+  } else if (
+    expectedRepoKey !== undefined &&
+    !(typeof expectedRepoKey === "string"
+      ? payload.repoKey === expectedRepoKey
+      : expectedRepoKey(payload.repoKey))
+  ) {
+    return err({
+      code: "BindingMismatch",
+      message: `Capability token repoKey "${payload.repoKey}" names a different repository`,
+      field: "repoKey",
+      actual: payload.repoKey,
+    });
+  }
+
   if (requirements.requiredScope !== undefined) {
     const allowed = Array.isArray(requirements.requiredScope)
       ? requirements.requiredScope
@@ -585,6 +633,14 @@ export function areTokensRequired(
   if (env.BEDSTONE_REQUIRE_TOKENS === "false") return false;
   if (env.BEDSTONE_REQUIRE_TOKENS === "true") return true;
   return config !== null;
+}
+
+/**
+ * Identifies one token in memory without keeping it. Only the signed part counts, so re-encoding the signature does not
+ * produce a second identity.
+ */
+export function fingerprintCapabilityToken(token: string): Promise<string> {
+  return sha256Hex(token.slice(0, token.lastIndexOf(".")));
 }
 
 export function extractBearerToken(request: Request): string | null {
