@@ -62,6 +62,8 @@ bedstone verify repo.ndjson --json
 
 Pass `--remote <url> --token <bearer>` (or set `BEDSTONE_TOKEN`) on read, export, stage, approve, promote, policy, and append commands to interact with a `BedstoneDO` HTTP endpoint while still verifying fetched state locally via `@bedstone/core`. `bedstone verify` is always strictly offline.
 
+The remote URL can have a path prefix and query parameters, such as `--remote "https://example.com/gateway/request?token=..."`. The CLI sends those parameters with every request and removes their values from its error messages. If an endpoint sets the same parameter, the endpoint's value is used. Prefer `BEDSTONE_TOKEN` for secrets, because URLs often end up in shell history and server logs.
+
 ### Programmatic API
 
 ```ts

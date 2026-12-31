@@ -19,6 +19,7 @@ const PACKAGES = [
   { name: "@bedstone/core", dir: "packages/core" },
   { name: "@bedstone/cloudflare", dir: "packages/cloudflare" },
   { name: "@bedstone/cli", dir: "packages/cli" },
+  { name: "@bedstone/rivet", dir: "packages/rivet" },
 ];
 
 const FORBIDDEN_PATTERNS = [
@@ -153,6 +154,21 @@ try {
       assert(binContent.startsWith("#!/usr/bin/env node\n"), "@bedstone/cli dist/bin.js missing #!/usr/bin/env node shebang");
     }
 
+    if (pkg.name === "@bedstone/rivet") {
+      const deps = Object.keys(packedPkg.dependencies || {});
+      assert(
+        deps.length === 1 && deps[0] === "@bedstone/core" && packedPkg.dependencies["@bedstone/core"] === "^0.2.0",
+        `@bedstone/rivet dependencies mismatch: ${JSON.stringify(packedPkg.dependencies)}`,
+      );
+      assert(
+        packedPkg.peerDependencies?.rivetkit === "^3.1.7",
+        `@bedstone/rivet peerDependencies mismatch: ${JSON.stringify(packedPkg.peerDependencies)}`,
+      );
+      for (const target of Object.values(packedPkg.exports).flatMap((entry) => Object.values(entry))) {
+        assert(files.includes(target.replace("./", "package/")), `@bedstone/rivet missing exported file ${target}`);
+      }
+    }
+
     report.push({
       package: pkg.name,
       tarball: basename(tgzPath),
@@ -259,7 +275,45 @@ console.log(JSON.stringify({
   const esmResult = JSON.parse(run(process.execPath, [esmScript], { cwd: consumerDir }));
   assert(esmResult.ok === true && esmResult.bedstoneId.startsWith("bedstone:"), "ESM import smoke failed");
 
-  // 2. Installed bedstone CLI binary E2E: --help, keygen, init, policy admit, stage, promote, export, verify
+  // 2. Installed @bedstone/rivet: the entry points that do not load the rivetkit peer, which --offline cannot install
+  const rivetDir = mkdtempSync(join(WORK_DIR, "rivet-consumer-"));
+  writeFileSync(
+    join(rivetDir, "package.json"),
+    JSON.stringify({ name: "bedstone-rivet-external-smoke", private: true, type: "module" }, null, 2) + "\n",
+  );
+  run(
+    "npm",
+    [
+      "install",
+      "--no-audit",
+      "--no-fund",
+      "--offline",
+      "--legacy-peer-deps",
+      tarballs["@bedstone/core"],
+      tarballs["@bedstone/rivet"],
+    ],
+    { cwd: rivetDir },
+  );
+  const rivetScript = join(rivetDir, "rivet-smoke.mjs");
+  writeFileSync(
+    rivetScript,
+    `
+import { signCapabilityToken, verifyCapabilityToken } from "@bedstone/rivet/tokens";
+import { FsBlobStore } from "@bedstone/rivet/fs-blob-store";
+
+const hmacSecret = "pack-smoke-hmac-secret-0123456789abcdef";
+const bedstoneId = "bedstone:" + "a".repeat(64);
+const token = await signCapabilityToken({ bedstoneId, scopes: ["read"], keyId: "smoke", ttlMs: 60000 }, { hmacSecret });
+if (!token.ok) throw new Error(token.error.message);
+const verified = await verifyCapabilityToken(token.value, { hmacSecret }, { expectedBedstoneId: bedstoneId, requiredScope: "read" });
+if (!verified.ok) throw new Error(verified.error.message);
+console.log(JSON.stringify({ ok: typeof FsBlobStore === "function" }));
+`,
+  );
+  const rivetResult = JSON.parse(run(process.execPath, [rivetScript], { cwd: rivetDir }));
+  assert(rivetResult.ok === true, "@bedstone/rivet import smoke failed");
+
+  // 3. Installed bedstone CLI binary E2E: --help, keygen, init, policy admit, stage, promote, export, verify
   const bedstoneBin = join(consumerDir, "node_modules", ".bin", "bedstone");
   const repoDir = join(consumerDir, "smoke-repo");
   mkdirSync(repoDir, { recursive: true });
@@ -342,6 +396,7 @@ console.log(JSON.stringify({
         ok: true,
         tarballs: report,
         esmSmoke: esmResult,
+        rivetSmoke: rivetResult,
         cliSmoke: {
           bedstoneId: initRes.bedstoneId,
           admittedKey: keygenRes.keyId,

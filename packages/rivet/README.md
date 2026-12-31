@@ -113,7 +113,17 @@ It uses `get`, not `getOrCreate`, so a stranger cannot create actors by guessing
 bedstone explain main --remote https://example.com/repos/my-repo --token "$BEDSTONE_TOKEN"
 ```
 
-The CLI refuses a base URL with a query string, so it cannot use the result of `getGatewayUrl()` as it is. `<engine>/gateway/<actor id>@<rivet token>/request` works for actors in the `default` namespace. That URL contains your Rivet token, so keep it private.
+### Using the CLI through the Rivet gateway
+
+`@bedstone/cli` also accepts gateway URLs, and keeps their query parameters on every request. Rivet serves an actor's HTTP API under `/request`, so add that to the path:
+
+```ts
+const gateway = new URL(await client.bedstone.get(["my-repo"]).getGatewayUrl());
+gateway.pathname += "/request";
+console.log(gateway.href); // Pass this to --remote, in quotes.
+```
+
+**A gateway URL can contain your Rivet token.** The CLI leaves it out of its own error messages, but the URL can still end up in shell history, process lists, and proxy logs. Use it for local work and administration. For everyone else, serve repositories at your own URL as above: the Rivet token stays on your server, and the Bedstone token travels in the `Authorization` header.
 
 ## Realtime Events
 

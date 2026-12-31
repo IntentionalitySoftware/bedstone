@@ -143,62 +143,111 @@ const REMOTE_BLOB_UPLOAD_BASE_BACKOFF_MS = 50;
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
+export interface RemoteEndpoint {
+  /** Full request URL. It can carry secrets from the base URL, so never print it. */
+  readonly url: string;
+  /** The same URL without its query string or path tokens, for messages. */
+  readonly label: string;
+}
+
+/** Matches the token in a path segment such as `<actor id>@<token>`, the form some gateways use. */
+const PATH_TOKEN_RE = /(?<=[^/]@)[^/]+/g;
+const REDACTED = "[redacted]";
+
+/**
+ * Builds the URL of one endpoint under a remote base URL. Query parameters of the base URL are kept
+ * as written, except those that the endpoint sets itself.
+ */
 export function resolveRemoteEndpoint(
   baseUrl: string,
-  pathAndQuery: string,
-): Result<string, BedstoneError> {
-  if (baseUrl.includes("?") || baseUrl.includes("#")) {
-    return err({
-      code: "InvalidManifest",
-      message: `Remote base URL "${baseUrl}" must not contain query parameters or fragments`,
-    });
-  }
-  let parsed: URL;
+  path: string,
+  query: Readonly<Record<string, string>> = {},
+): Result<RemoteEndpoint, BedstoneError> {
+  const invalid = (message: string): Result<never, BedstoneError> =>
+    err({ code: "InvalidManifest", message });
+  let url: URL;
   try {
-    parsed = new URL(baseUrl);
+    url = new URL(baseUrl);
   } catch {
-    return err({
-      code: "InvalidManifest",
-      message: `Invalid remote URL "${baseUrl}"`,
-    });
+    return invalid(
+      "Invalid remote URL (expected an absolute URL such as https://example.com/repos/my-repo)",
+    );
   }
-  if (parsed.protocol === "http:") {
-    if (!LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
-      return err({
-        code: "InvalidManifest",
-        message: `Remote URL "${baseUrl}" must use https:// (http:// is permitted only for loopback hosts localhost, 127.0.0.1, or [::1])`,
-      });
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    return invalid(
+      `Unsupported remote URL scheme "${url.protocol}" (only https:// and loopback http:// are allowed)`,
+    );
+  }
+  if (url.protocol === "http:" && !LOOPBACK_HOSTS.has(url.hostname.toLowerCase())) {
+    return invalid(
+      `Remote URL for host "${url.host}" must use https:// (http:// is permitted only for loopback hosts localhost, 127.0.0.1, or [::1])`,
+    );
+  }
+  if (url.username !== "" || url.password !== "") {
+    return invalid("Remote URL must not contain embedded credentials");
+  }
+  if (baseUrl.includes("#")) {
+    return invalid("Remote URL must not contain a fragment (#...)");
+  }
+
+  url.pathname = `${url.pathname.replace(/\/+$/, "")}/${path.replace(/^\/+/, "")}`;
+  const kept = url.search
+    .slice(1)
+    .split("&")
+    .filter((pair) => {
+      const [name] = [...new URLSearchParams(pair).keys()];
+      return name !== undefined && !Object.hasOwn(query, name);
+    });
+  const added = new URLSearchParams(query).toString();
+  url.search = [...kept, ...(added ? [added] : [])].join("&");
+  return ok({
+    url: url.toString(),
+    label: `${url.origin}${url.pathname.replace(PATH_TOKEN_RE, REDACTED)}`,
+  });
+}
+
+/**
+ * Removes the base URL's query values and path tokens from text that a server or `fetch` produced,
+ * because either can echo the request URL. Short values are removed only as `name=value`, so that a
+ * value like `dev` does not blank out ordinary words.
+ */
+function redactRemoteSecrets<T>(value: T, baseUrl: string): T {
+  const { search, searchParams, pathname } = new URL(baseUrl);
+  const replacements = new Map<string, string>();
+  const add = (name: string, secret: string) => {
+    if (secret === "") return;
+    replacements.set(`${name}=${secret}`, `${name}=${REDACTED}`);
+    if (secret.length >= 8) replacements.set(secret, REDACTED);
+  };
+  for (const [name, secret] of searchParams) {
+    add(name, secret);
+    add(name, encodeURIComponent(secret));
+  }
+  for (const pair of search.slice(1).split("&")) {
+    const eq = pair.indexOf("=");
+    if (eq !== -1) add(pair.slice(0, eq), pair.slice(eq + 1));
+  }
+  for (const [token] of pathname.matchAll(PATH_TOKEN_RE)) {
+    replacements.set(`@${token}`, `@${REDACTED}`);
+    if (token.length >= 8) replacements.set(token, REDACTED);
+  }
+  const ordered = [...replacements].sort(([a], [b]) => b.length - a.length);
+
+  const visit = (node: unknown): unknown => {
+    if (typeof node === "string") {
+      return ordered.reduce((text, [from, to]) => text.replaceAll(from, () => to), node);
     }
-  } else if (parsed.protocol !== "https:") {
-    return err({
-      code: "InvalidManifest",
-      message: `Unsupported remote URL scheme "${parsed.protocol}" in "${baseUrl}" (only https:// and loopback http:// are allowed)`,
-    });
-  }
-  if (parsed.username !== "" || parsed.password !== "") {
-    return err({
-      code: "InvalidManifest",
-      message: `Remote URL "${baseUrl}" must not contain embedded credentials`,
-    });
-  }
-  if (parsed.search !== "" || parsed.hash !== "") {
-    return err({
-      code: "InvalidManifest",
-      message: `Remote base URL "${baseUrl}" must not contain query parameters or fragments`,
-    });
-  }
-  const qIdx = pathAndQuery.indexOf("?");
-  const rawSubpath = qIdx === -1 ? pathAndQuery : pathAndQuery.slice(0, qIdx);
-  const rawQuery = qIdx === -1 ? "" : pathAndQuery.slice(qIdx);
-  const normalizedBasePath = parsed.pathname.endsWith("/")
-    ? parsed.pathname.slice(0, -1)
-    : parsed.pathname;
-  const normalizedSubpath = rawSubpath.startsWith("/") ? rawSubpath : `/${rawSubpath}`;
-  parsed.pathname = `${normalizedBasePath}${normalizedSubpath}`;
-  if (rawQuery.length > 0) {
-    parsed.search = rawQuery;
-  }
-  return ok(parsed.toString());
+    if (Array.isArray(node)) return node.map(visit);
+    if (node !== null && typeof node === "object") {
+      return Object.fromEntries(Object.entries(node).map(([k, v]) => [k, visit(v)]));
+    }
+    return node;
+  };
+  return visit(value) as T;
+}
+
+function describeFetchError(e: unknown, baseUrl: string): string {
+  return redactRemoteSecrets(e instanceof Error ? e.message : String(e), baseUrl);
 }
 
 function buildHeaders(
@@ -215,6 +264,7 @@ function buildHeaders(
 function extractBedstoneError(
   body: unknown,
   fallbackMessage: string,
+  baseUrl: string,
 ): BedstoneError {
   if (body && typeof body === "object" && !Array.isArray(body)) {
     const obj = body as Record<string, unknown>;
@@ -226,7 +276,7 @@ function extractBedstoneError(
       typeof candidate["code"] === "string" &&
       typeof candidate["message"] === "string"
     ) {
-      return candidate as unknown as BedstoneError;
+      return redactRemoteSecrets(candidate, baseUrl) as unknown as BedstoneError;
     }
   }
   return {
@@ -252,7 +302,8 @@ function isUnknownRoute404(body: unknown): boolean {
 
 async function fetchRemoteJson<T>(
   remote: RemoteConfig,
-  pathAndQuery: string,
+  path: string,
+  query: Readonly<Record<string, string>>,
   io: CliIo,
 ): Promise<RemoteJsonOutcome<T>> {
   const fetchFn = io.fetch;
@@ -275,14 +326,14 @@ async function fetchRemoteJson<T>(
       },
     };
   }
-  const endpointRes = resolveRemoteEndpoint(remote.url, pathAndQuery);
+  const endpointRes = resolveRemoteEndpoint(remote.url, path, query);
   if (!endpointRes.ok) {
     return { status: "error", error: endpointRes.error };
   }
   const endpoint = endpointRes.value;
   let response: Response;
   try {
-    response = await fetchFn(endpoint, {
+    response = await fetchFn(endpoint.url, {
       method: "GET",
       headers: buildHeaders(remote.token, {
         Accept: "application/json",
@@ -293,7 +344,7 @@ async function fetchRemoteJson<T>(
       status: "error",
       error: {
         code: "InvalidManifest",
-        message: `Failed to reach remote endpoint "${endpoint}": ${e instanceof Error ? e.message : String(e)}`,
+        message: `Failed to reach remote endpoint "${endpoint.label}": ${describeFetchError(e, remote.url)}`,
       },
     };
   }
@@ -317,7 +368,8 @@ async function fetchRemoteJson<T>(
       status: "error",
       error: extractBedstoneError(
         parsed,
-        `Remote GET ${endpoint} failed with HTTP ${response.status}`,
+        `Remote GET ${endpoint.label} failed with HTTP ${response.status}`,
+        remote.url,
       ),
     };
   }
@@ -362,7 +414,8 @@ async function fetchRemoteJson<T>(
     status: "error",
     error: extractBedstoneError(
       parsed,
-      `Unexpected JSON response from GET ${endpoint}`,
+      `Unexpected JSON response from GET ${endpoint.label}`,
+      remote.url,
     ),
   };
 }
@@ -371,7 +424,7 @@ export async function fetchRemoteRefs(
   remote: RemoteConfig,
   io: CliIo,
 ): Promise<RemoteJsonOutcome<RemoteRefsSummary>> {
-  return fetchRemoteJson<RemoteRefsSummary>(remote, "/refs", io);
+  return fetchRemoteJson<RemoteRefsSummary>(remote, "/refs", {}, io);
 }
 
 export async function fetchRemoteStateWithoutTrees(
@@ -380,7 +433,8 @@ export async function fetchRemoteStateWithoutTrees(
 ): Promise<RemoteJsonOutcome<RemoteStateWithoutTrees>> {
   return fetchRemoteJson<RemoteStateWithoutTrees>(
     remote,
-    "/state?includeTrees=false",
+    "/state",
+    { includeTrees: "false" },
     io,
   );
 }
@@ -396,18 +450,18 @@ export async function fetchRemoteHistory(
   },
   io: CliIo,
 ): Promise<RemoteJsonOutcome<RemoteHistoryResponse>> {
-  const params = new URLSearchParams();
-  if (query.ref !== undefined) params.set("ref", query.ref);
+  const params: Record<string, string> = {};
+  if (query.ref !== undefined) params["ref"] = query.ref;
   if (query.kinds && query.kinds.length > 0) {
-    params.set("kind", query.kinds.join(","));
+    params["kind"] = query.kinds.join(",");
   }
-  if (query.limit !== undefined) params.set("limit", String(query.limit));
-  if (query.cursor !== undefined) params.set("cursor", String(query.cursor));
-  if (query.reverse === true) params.set("reverse", "true");
-  const qs = params.toString();
+  if (query.limit !== undefined) params["limit"] = String(query.limit);
+  if (query.cursor !== undefined) params["cursor"] = String(query.cursor);
+  if (query.reverse === true) params["reverse"] = "true";
   return fetchRemoteJson<RemoteHistoryResponse>(
     remote,
-    qs ? `/history?${qs}` : "/history",
+    "/history",
+    params,
     io,
   );
 }
@@ -418,10 +472,10 @@ export async function fetchRemoteStageGates(
   ref: string | undefined,
   io: CliIo,
 ): Promise<RemoteJsonOutcome<StageGateEvaluation>> {
-  const qs = ref !== undefined ? `?ref=${encodeURIComponent(ref)}` : "";
   return fetchRemoteJson<StageGateEvaluation>(
     remote,
-    `/stages/${encodeURIComponent(stageDigest)}/gates${qs}`,
+    `/stages/${encodeURIComponent(stageDigest)}/gates`,
+    ref !== undefined ? { ref } : {},
     io,
   );
 }
@@ -431,12 +485,10 @@ export async function fetchRemoteDiff(
   query: { readonly from: string; readonly to: string },
   io: CliIo,
 ): Promise<RemoteJsonOutcome<RemoteDiffResponse>> {
-  const params = new URLSearchParams();
-  params.set("from", query.from);
-  params.set("to", query.to);
   return fetchRemoteJson<RemoteDiffResponse>(
     remote,
-    `/diff?${params.toString()}`,
+    "/diff",
+    { from: query.from, to: query.to },
     io,
   );
 }
@@ -452,18 +504,18 @@ export async function fetchRemoteFiles(
   },
   io: CliIo,
 ): Promise<RemoteJsonOutcome<RemoteListFilesResponse>> {
-  const params = new URLSearchParams();
-  if (query.ref !== undefined) params.set("ref", query.ref);
+  const params: Record<string, string> = {};
+  if (query.ref !== undefined) params["ref"] = query.ref;
   if (query.prefix !== undefined && query.prefix.length > 0) {
-    params.set("prefix", query.prefix);
+    params["prefix"] = query.prefix;
   }
-  if (query.inline === true) params.set("inline", "true");
-  if (query.limit !== undefined) params.set("limit", String(query.limit));
-  if (query.cursor !== undefined) params.set("cursor", query.cursor);
-  const qs = params.toString();
+  if (query.inline === true) params["inline"] = "true";
+  if (query.limit !== undefined) params["limit"] = String(query.limit);
+  if (query.cursor !== undefined) params["cursor"] = query.cursor;
   return fetchRemoteJson<RemoteListFilesResponse>(
     remote,
-    qs ? `/files?${qs}` : "/files",
+    "/files",
+    params,
     io,
   );
 }
@@ -547,7 +599,7 @@ export async function fetchAndVerifyRemoteRepo(
   const endpoint = endpointRes.value;
   let response: Response;
   try {
-    response = await fetchFn(endpoint, {
+    response = await fetchFn(endpoint.url, {
       method: "GET",
       headers: buildHeaders(remote.token, {
         Accept: "application/x-ndjson, text/plain",
@@ -556,7 +608,7 @@ export async function fetchAndVerifyRemoteRepo(
   } catch (e) {
     return err({
       code: "InvalidManifest",
-      message: `Failed to reach remote endpoint "${endpoint}": ${e instanceof Error ? e.message : String(e)}`,
+      message: `Failed to reach remote endpoint "${endpoint.label}": ${describeFetchError(e, remote.url)}`,
     });
   }
 
@@ -570,7 +622,8 @@ export async function fetchAndVerifyRemoteRepo(
     return err(
       extractBedstoneError(
         parsed,
-        `Remote GET ${endpoint} failed with HTTP ${response.status}`,
+        `Remote GET ${endpoint.label} failed with HTTP ${response.status}`,
+        remote.url,
       ),
     );
   }
@@ -660,10 +713,7 @@ export async function uploadRemoteBlob(
       },
     };
   }
-  const endpointRes = resolveRemoteEndpoint(
-    remote.url,
-    `/blobs?sha256=${encodeURIComponent(sha256)}`,
-  );
+  const endpointRes = resolveRemoteEndpoint(remote.url, "/blobs", { sha256 });
   if (!endpointRes.ok) {
     return { status: "error", error: endpointRes.error };
   }
@@ -675,7 +725,7 @@ export async function uploadRemoteBlob(
     try {
       const payload = new Uint8Array(bytes.byteLength);
       payload.set(bytes);
-      response = await fetchFn(endpoint, {
+      response = await fetchFn(endpoint.url, {
         method: "PUT",
         headers: buildHeaders(remote.token, {
           "Content-Type": "application/octet-stream",
@@ -692,7 +742,7 @@ export async function uploadRemoteBlob(
         status: "error",
         error: {
           code: "InvalidManifest",
-          message: `Failed to upload blob "${sha256}" to "${endpoint}" after ${attempts} attempts: ${e instanceof Error ? e.message : String(e)}`,
+          message: `Failed to upload blob "${sha256}" to "${endpoint.label}" after ${attempts} attempts: ${describeFetchError(e, remote.url)}`,
         },
       };
     }
@@ -720,7 +770,8 @@ export async function uploadRemoteBlob(
         status: "error",
         error: extractBedstoneError(
           parsed,
-          `Remote PUT ${endpoint} failed with HTTP ${response.status}`,
+          `Remote PUT ${endpoint.label} failed with HTTP ${response.status}`,
+          remote.url,
         ),
       };
     }
@@ -735,6 +786,7 @@ export async function uploadRemoteBlob(
         error: extractBedstoneError(
           parsed,
           `Remote rejected blob upload "${sha256}"`,
+          remote.url,
         ),
       };
     }
@@ -746,7 +798,7 @@ export async function uploadRemoteBlob(
     status: "error",
     error: {
       code: "InvalidManifest",
-      message: `Failed to upload blob "${sha256}" to "${endpoint}"`,
+      message: `Failed to upload blob "${sha256}" to "${endpoint.label}"`,
     },
   };
 }
@@ -880,7 +932,7 @@ export async function submitRemoteArtifact(
   const endpoint = endpointRes.value;
   let response: Response;
   try {
-    response = await fetchFn(endpoint, {
+    response = await fetchFn(endpoint.url, {
       method: "POST",
       headers: buildHeaders(remote.token, {
         "Content-Type": "application/json",
@@ -891,7 +943,7 @@ export async function submitRemoteArtifact(
   } catch (e) {
     return err({
       code: "InvalidManifest",
-      message: `Failed to reach remote endpoint "${endpoint}": ${e instanceof Error ? e.message : String(e)}`,
+      message: `Failed to reach remote endpoint "${endpoint.label}": ${describeFetchError(e, remote.url)}`,
     });
   }
 
@@ -906,14 +958,15 @@ export async function submitRemoteArtifact(
     return err(
       extractBedstoneError(
         body,
-        `Remote POST ${endpoint} failed with HTTP ${response.status}`,
+        `Remote POST ${endpoint.label} failed with HTTP ${response.status}`,
+        remote.url,
       ),
     );
   }
 
   if (body && typeof body === "object" && (body as Record<string, unknown>)["ok"] === false) {
     return err(
-      extractBedstoneError(body, `Remote rejected artifact submission`),
+      extractBedstoneError(body, `Remote rejected artifact submission`, remote.url),
     );
   }
 

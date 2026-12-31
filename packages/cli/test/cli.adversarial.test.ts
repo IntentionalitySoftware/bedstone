@@ -754,7 +754,7 @@ describe("@bedstone/cli adversarial & tamper tests", () => {
     expect((await stat(regularOut)).mode & 0o777).toBe(0o600);
   });
 
-  it("R3-L-2 (inverted POC-CLI-REMOTE): rejects unsafe remote URL schemes, non-loopback http, credentials, and query/fragment before fetch while building clean pathname endpoints", async () => {
+  it("R3-L-2 (inverted POC-CLI-REMOTE): rejects unsafe remote URL schemes, non-loopback http, credentials, and fragments before fetch while building clean pathname endpoints", async () => {
     const root = await makeTempDir("bedstone-cli-r3-l2-");
     const capturedUrls: string[] = [];
     const captureFetch: typeof fetch = async (url) => {
@@ -775,10 +775,8 @@ describe("@bedstone/cli adversarial & tamper tests", () => {
       "http://example.com/repos/x",
       "http://10.0.0.5:8787/repos/x",
       "https://user:pass@bedstone.dev/repos/x",
-      "http://127.0.0.1:8787/repos/x?redirect=/other",
-      "https://bedstone.dev/repos/x?foo=bar",
-      "https://bedstone.dev/repos/x?",
       "https://bedstone.dev/repos/x#frag",
+      "https://bedstone.dev/repos/x?foo=bar#frag",
       "not a url",
     ];
 
@@ -806,6 +804,9 @@ describe("@bedstone/cli adversarial & tamper tests", () => {
       ["http://localhost:8787/repos/x", "http://localhost:8787/repos/x/bundle", "http://localhost:8787/repos/x/artifacts"],
       ["http://127.0.0.1:8787/repos/x", "http://127.0.0.1:8787/repos/x/bundle", "http://127.0.0.1:8787/repos/x/artifacts"],
       ["http://[::1]:8787/repos/x", "http://[::1]:8787/repos/x/bundle", "http://[::1]:8787/repos/x/artifacts"],
+      ["http://127.0.0.1:8787/repos/x?redirect=/other", "http://127.0.0.1:8787/repos/x/bundle?redirect=/other", "http://127.0.0.1:8787/repos/x/artifacts?redirect=/other"],
+      ["https://bedstone.dev/repos/x?foo=bar", "https://bedstone.dev/repos/x/bundle?foo=bar", "https://bedstone.dev/repos/x/artifacts?foo=bar"],
+      ["https://bedstone.dev/repos/x?", "https://bedstone.dev/repos/x/bundle", "https://bedstone.dev/repos/x/artifacts"],
     ];
     for (const [base, expectedBundle, expectedArtifacts] of allowedCases) {
       capturedUrls.length = 0;
