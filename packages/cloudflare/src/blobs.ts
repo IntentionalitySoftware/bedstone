@@ -16,8 +16,40 @@ export const EDGE_BLOB_LOOKUP_HEADER = "x-bedstone-edge-blob-lookup";
 export const EDGE_BLOB_BEDSTONE_ID_HEADER = "x-bedstone-edge-blob-bedstone-id";
 export const EDGE_BLOB_SIZE_HEADER = "x-bedstone-edge-blob-size";
 
+/** An R2 call failed for a host reason (network, throttling, outage); never evidence that a blob or artifact is invalid. */
+export class R2UnavailableError extends Error {
+  constructor(operation: string, cause: unknown) {
+    super(`R2 ${operation} failed`, { cause });
+    this.name = "R2UnavailableError";
+  }
+}
+
+export async function callR2<T>(
+  operation: string,
+  call: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await call();
+  } catch (cause) {
+    throw new R2UnavailableError(operation, cause);
+  }
+}
+
 export function formatR2BlobKey(bedstoneId: string, sha256: string): string {
   return `blobs/${bedstoneId}/${sha256}`;
+}
+
+/** Reads an R2 object with its `version`, which R2 changes on every overwrite of the key. */
+export function readR2Object(
+  bucket: R2Bucket,
+  r2Key: string,
+): Promise<{ readonly bytes: Uint8Array; readonly version: string } | null> {
+  return callR2("get", async () => {
+    const obj = await bucket.get(r2Key);
+    return obj === null
+      ? null
+      : { bytes: new Uint8Array(await obj.arrayBuffer()), version: obj.version };
+  });
 }
 
 export function readInlineBlobSync(
@@ -71,6 +103,10 @@ export function readInlineBlobLengthSync(
   return row ? row.len : null;
 }
 
+/**
+ * Runs `fn` over `items` with bounded concurrency. After the first rejection no further item starts, and the
+ * returned promise rejects only once every started call has settled, so callers never leave work running behind them.
+ */
 export async function mapWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
@@ -80,20 +116,44 @@ export async function mapWithConcurrency<T, R>(
   const limit = Math.max(1, Math.min(Math.trunc(concurrency), items.length));
   const results = new Array<R>(items.length);
   let nextIndex = 0;
+  let failure: { readonly error: unknown } | null = null;
   const workers: Promise<void>[] = [];
   for (let w = 0; w < limit; w++) {
     workers.push(
       (async () => {
-        while (true) {
+        while (failure === null) {
           const idx = nextIndex++;
           if (idx >= items.length) return;
-          results[idx] = await fn(items[idx]!, idx);
+          try {
+            results[idx] = await fn(items[idx]!, idx);
+          } catch (error) {
+            failure ??= { error };
+          }
         }
       })(),
     );
   }
   await Promise.all(workers);
+  const failed = failure as { readonly error: unknown } | null;
+  if (failed !== null) throw failed.error;
   return results;
+}
+
+/** Writes already-hashed bytes to R2, which checks them against `sha256` before storing the object. */
+export async function putR2Blob(
+  bucket: R2Bucket,
+  bedstoneId: string,
+  sha256: string,
+  bytes: Uint8Array,
+): Promise<{ readonly r2Key: string; readonly version: string }> {
+  const r2Key = formatR2BlobKey(bedstoneId, sha256);
+  const object = await callR2("put", () =>
+    bucket.put(r2Key, toExactArrayBuffer(bytes), {
+      sha256,
+      customMetadata: { sha256, bedstoneId },
+    }),
+  );
+  return { r2Key, version: object.version };
 }
 
 /**
@@ -151,13 +211,12 @@ export async function storeBlob(params: {
     });
   }
 
-  const r2Key = formatR2BlobKey(params.bedstoneId, actualSha);
-  await params.bucket.put(r2Key, toExactArrayBuffer(params.bytes), {
-    customMetadata: {
-      sha256: actualSha,
-      bedstoneId: params.bedstoneId,
-    },
-  });
+  const { r2Key } = await putR2Blob(
+    params.bucket,
+    params.bedstoneId,
+    actualSha,
+    params.bytes,
+  );
 
   return ok({
     sha256: actualSha,
@@ -211,12 +270,12 @@ export async function fetchVerifiedBlob(params: {
   }
 
   const r2Key = formatR2BlobKey(params.bedstoneId, params.sha256);
-  const obj = await params.bucket.get(r2Key);
-  if (obj === null) {
+  const object = await readR2Object(params.bucket, r2Key);
+  if (object === null) {
     return ok(null);
   }
+  const { bytes } = object;
 
-  const bytes = new Uint8Array(await obj.arrayBuffer());
   const actualSha = await sha256Hex(bytes, params.crypto);
   if (actualSha !== params.sha256) {
     return err({
@@ -270,13 +329,12 @@ export function createDoBlobStorePort(params: {
       }
 
       const r2Key = formatR2BlobKey(params.bedstoneId, sha256);
-      const obj = await params.bucket.get(r2Key);
-      if (obj === null) {
+      const object = await readR2Object(params.bucket, r2Key);
+      if (object === null) {
         return null;
       }
-      const bytes = new Uint8Array(await obj.arrayBuffer());
-      params.cache?.set(sha256, bytes);
-      return bytes;
+      params.cache?.set(sha256, object.bytes);
+      return object.bytes;
     },
 
     async put(sha256: string, bytes: Uint8Array): Promise<void> {
@@ -289,7 +347,9 @@ export function createDoBlobStorePort(params: {
         return;
       }
       const r2Key = formatR2BlobKey(params.bedstoneId, sha256);
-      await params.bucket.put(r2Key, toExactArrayBuffer(bytes));
+      await callR2("put", () =>
+        params.bucket.put(r2Key, toExactArrayBuffer(bytes)),
+      );
     },
 
     async has(sha256: string): Promise<boolean> {
@@ -302,9 +362,8 @@ export function createDoBlobStorePort(params: {
       if (!params.bedstoneId) {
         return false;
       }
-      const head = await params.bucket.head(
-        formatR2BlobKey(params.bedstoneId, sha256),
-      );
+      const r2Key = formatR2BlobKey(params.bedstoneId, sha256);
+      const head = await callR2("head", () => params.bucket.head(r2Key));
       return head !== null;
     },
   };

@@ -7,6 +7,7 @@ import {
   type Result,
   type SignedArtifact,
 } from "@bedstone/core";
+import { isContainmentPolicyChange } from "./admission.js";
 
 /**
  * Cloudflare Durable Object & Worker platform ceilings (checked December 30, 2026).
@@ -70,8 +71,19 @@ export const DEFAULT_MAX_OPEN_STAGES_PER_ISSUER = 500 as const;
 
 /** Default R2 upload byte budget per sliding window: 256 MiB (binary). */
 export const DEFAULT_MAX_R2_UPLOAD_BYTES_PER_WINDOW = 256 * 1024 * 1024;
-/** Default tracked unreferenced R2 orphan byte budget: 512 MiB (binary). */
+/** Default tracked unreferenced orphan byte budget across both tiers: 512 MiB (binary). */
 export const DEFAULT_MAX_R2_ORPHAN_BYTES = 512 * 1024 * 1024;
+/** Default ceiling for unreferenced inline blobs held in SQLite: 64 MiB (binary), or 10% of smaller operating budgets. */
+export const DEFAULT_MAX_INLINE_ORPHAN_BYTES = 64 * 1024 * 1024;
+
+/** Default longest pause between two chunks of a request body before the DO drops it: 10 seconds. */
+export const DEFAULT_BODY_IDLE_TIMEOUT_MS = 10_000 as const;
+/** Default longest total time a request body may take to arrive: 2 minutes. */
+export const DEFAULT_BODY_READ_TIMEOUT_MS = 120_000 as const;
+/** Operation slots above `maxConcurrentOperations` that only policy submissions may use. */
+export const PRIORITY_OPERATION_SLOTS = 4 as const;
+/** Bytes above `maxInFlightBytes` that only policy submissions and small request bodies may use: 1 MiB (binary). */
+export const PRIORITY_IN_FLIGHT_BYTES = 1024 * 1024;
 
 /** Default retention for delivered outbox rows before bounded cleanup prunes them: 7 days. */
 export const DEFAULT_DELIVERED_OUTBOX_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
@@ -141,6 +153,9 @@ export interface CapacityExceededError {
   readonly resource:
     | "storage"
     | "in_flight_bytes"
+    | "request_body"
+    | "r2_unavailable"
+    | "inline_orphans"
     | "open_stages_repo"
     | "open_stages_signer"
     | "open_stages_issuer"
@@ -149,7 +164,7 @@ export interface CapacityExceededError {
     | "outbox_pending";
   readonly nextAction: string;
   /** Optional explicit HTTP status override (defaults to 507 Insufficient Storage). */
-  readonly httpStatus?: 429 | 507;
+  readonly httpStatus?: 408 | 429 | 503 | 507;
 }
 
 export interface PayloadTooLargeError {
@@ -242,10 +257,14 @@ export interface BedstoneResourceLimits {
   readonly maxConcurrentOperations?: number;
   /** Max concurrent in-flight reserved bytes per DO instance (default: 48 MiB). */
   readonly maxInFlightBytes?: number;
+  /** Max pause between two request body chunks in ms before the body is dropped with 408 (default: 10,000 ms). */
+  readonly bodyIdleTimeoutMs?: number;
+  /** Max total time in ms for a request body to arrive before it is dropped with 408 (default: 120,000 ms). */
+  readonly bodyReadTimeoutMs?: number;
 
   /** Sliding-window duration in ms (default: 60,000 ms). */
   readonly rateWindowMs?: number;
-  /** Max authenticated requests per repository per window (default: 20,000). */
+  /** Max authenticated reads, and separately max authenticated write requests, per repository per window (default: 20,000 each). */
   readonly repoMaxRequestsPerWindow?: number;
   /** Max write requests (artifacts + blob uploads) per repository per window (default: 10,000). */
   readonly repoMaxWritesPerWindow?: number;
@@ -265,8 +284,10 @@ export interface BedstoneResourceLimits {
 
   /** Max R2 upload bytes per window (default: 256 MiB). */
   readonly maxR2UploadBytesPerWindow?: number;
-  /** Max unreferenced R2 orphan blob bytes tracked in uploaded_blobs (default: 512 MiB). */
+  /** Max unreferenced orphan blob bytes tracked in uploaded_blobs, both tiers together (default: 512 MiB). */
   readonly maxR2OrphanBytes?: number;
+  /** Max unreferenced orphan blob bytes stored inline in SQLite (default: 64 MiB, or 10% of smaller operating budgets). */
+  readonly maxInlineOrphanBytes?: number;
 
   /** Operating SQLite storage budget below provider ceiling (default: 8 GB decimal for 10 GB Paid). */
   readonly operatingStorageBudgetBytes?: number;
@@ -308,6 +329,8 @@ export interface ResolvedBedstoneResourceLimits {
   readonly maxPathMetadataBytes: number;
   readonly maxConcurrentOperations: number;
   readonly maxInFlightBytes: number;
+  readonly bodyIdleTimeoutMs: number;
+  readonly bodyReadTimeoutMs: number;
   readonly rateWindowMs: number;
   readonly repoMaxRequestsPerWindow: number;
   readonly repoMaxWritesPerWindow: number;
@@ -319,6 +342,7 @@ export interface ResolvedBedstoneResourceLimits {
   readonly maxOpenStagesPerIssuer: number;
   readonly maxR2UploadBytesPerWindow: number;
   readonly maxR2OrphanBytes: number;
+  readonly maxInlineOrphanBytes: number;
   readonly operatingStorageBudgetBytes: number;
   readonly recoveryReserveBytes: number;
   readonly bandThresholds: ResolvedStorageBandThresholds;
@@ -399,24 +423,121 @@ function ratio(value: unknown, fallback: number): number {
   return value;
 }
 
+const NUMERIC_LIMIT_KEYS: ReadonlySet<string> = new Set<
+  Exclude<keyof BedstoneResourceLimits, "bandThresholds">
+>([
+  "maxJsonRequestBytes",
+  "maxBlobRequestBytes",
+  "maxBlobMapEntries",
+  "inlineBlobMaxBytes",
+  "maxSqliteRowBytes",
+  "maxManifestBytes",
+  "maxTreeFiles",
+  "maxPathMetadataBytes",
+  "maxConcurrentOperations",
+  "maxInFlightBytes",
+  "bodyIdleTimeoutMs",
+  "bodyReadTimeoutMs",
+  "rateWindowMs",
+  "repoMaxRequestsPerWindow",
+  "repoMaxWritesPerWindow",
+  "repoMaxIngressBytesPerWindow",
+  "signerMaxWritesPerWindow",
+  "issuerMaxWritesPerWindow",
+  "maxOpenStagesPerRepo",
+  "maxOpenStagesPerSigner",
+  "maxOpenStagesPerIssuer",
+  "maxR2UploadBytesPerWindow",
+  "maxR2OrphanBytes",
+  "maxInlineOrphanBytes",
+  "operatingStorageBudgetBytes",
+  "recoveryReserveBytes",
+  "deliveredOutboxRetentionMs",
+  "maxPendingOutboxEvents",
+  "backgroundCleanupBatchSize",
+  "backgroundCleanupOutboxBatchSize",
+  "telemetryWindowSeconds",
+  "maxTelemetryWindows",
+  "maxTelemetrySignersPerWindow",
+  "maxTelemetryIssuersPerWindow",
+  "maxTelemetryProposalGroupsPerWindow",
+]);
+const BAND_THRESHOLD_KEYS: ReadonlySet<string> = new Set<
+  keyof StorageBandThresholds
+>([
+  "elevatedEnter",
+  "elevatedExit",
+  "constrainedEnter",
+  "constrainedExit",
+  "criticalEnter",
+  "criticalExit",
+]);
+
+/** Operator-supplied resource limits cannot be read; the host refuses to run on defaults the operator did not choose. */
+export class ResourceLimitsConfigError extends Error {
+  constructor(detail: string) {
+    super(`Invalid BEDSTONE_RESOURCE_LIMITS: ${detail}`);
+    this.name = "ResourceLimitsConfigError";
+  }
+}
+
+function assertPlainObject(value: unknown, label: string): Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new ResourceLimitsConfigError(`${label} must be a JSON object`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function assertValidLimits(value: unknown): BedstoneResourceLimits {
+  const limits = assertPlainObject(value, "value");
+  for (const [key, entry] of Object.entries(limits)) {
+    if (entry === undefined) continue;
+    if (key === "bandThresholds") {
+      for (const [band, threshold] of Object.entries(
+        assertPlainObject(entry, "bandThresholds"),
+      )) {
+        if (!BAND_THRESHOLD_KEYS.has(band)) {
+          throw new ResourceLimitsConfigError(`unknown key "bandThresholds.${band}"`);
+        }
+        if (
+          threshold !== undefined &&
+          (typeof threshold !== "number" || !(threshold > 0 && threshold <= 1))
+        ) {
+          throw new ResourceLimitsConfigError(
+            `"bandThresholds.${band}" must be a ratio above 0 and at most 1`,
+          );
+        }
+      }
+      continue;
+    }
+    if (!NUMERIC_LIMIT_KEYS.has(key)) {
+      throw new ResourceLimitsConfigError(`unknown key "${key}"`);
+    }
+    if (typeof entry !== "number" || !Number.isFinite(entry) || entry < 0) {
+      throw new ResourceLimitsConfigError(`"${key}" must be a non-negative number`);
+    }
+  }
+  return limits as BedstoneResourceLimits;
+}
+
+/**
+ * Reads limits from a JSON string or an object. JSON is operator configuration, so anything malformed, misspelled, or
+ * mistyped throws `ResourceLimitsConfigError` instead of silently falling back to the 8 GB defaults.
+ */
 export function parseResourceLimitsInput(
   raw?: BedstoneResourceLimits | string | null,
 ): BedstoneResourceLimits | null {
   if (raw === undefined || raw === null) return null;
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (trimmed.length === 0) return null;
-    try {
-      const parsed: unknown = JSON.parse(trimmed);
-      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed as BedstoneResourceLimits;
-      }
-      return null;
-    } catch {
-      return null;
-    }
+  if (typeof raw !== "string") return raw;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    throw new ResourceLimitsConfigError("value is not valid JSON");
   }
-  return raw;
+  return assertValidLimits(parsed);
 }
 
 export function resolveResourceLimits(
@@ -424,6 +545,7 @@ export function resolveResourceLimits(
   envDefault?: BedstoneResourceLimits | string | null,
 ): ResolvedBedstoneResourceLimits {
   const base = parseResourceLimitsInput(envDefault);
+  if (base !== null) assertValidLimits(base);
   const top = parseResourceLimitsInput(override);
   const merged: BedstoneResourceLimits = {
     ...(base ?? {}),
@@ -529,6 +651,14 @@ export function resolveResourceLimits(
       DEFAULT_MAX_IN_FLIGHT_BYTES,
       4_096,
     ),
+    bodyIdleTimeoutMs: posInt(
+      merged.bodyIdleTimeoutMs,
+      DEFAULT_BODY_IDLE_TIMEOUT_MS,
+    ),
+    bodyReadTimeoutMs: posInt(
+      merged.bodyReadTimeoutMs,
+      DEFAULT_BODY_READ_TIMEOUT_MS,
+    ),
     rateWindowMs: posInt(merged.rateWindowMs, DEFAULT_RATE_WINDOW_MS, 100),
     repoMaxRequestsPerWindow: posInt(
       merged.repoMaxRequestsPerWindow,
@@ -574,6 +704,13 @@ export function resolveResourceLimits(
     maxR2OrphanBytes: nonNegInt(
       merged.maxR2OrphanBytes,
       DEFAULT_MAX_R2_ORPHAN_BYTES,
+    ),
+    maxInlineOrphanBytes: nonNegInt(
+      merged.maxInlineOrphanBytes,
+      Math.min(
+        DEFAULT_MAX_INLINE_ORPHAN_BYTES,
+        Math.floor(operatingStorageBudgetBytes * 0.1),
+      ),
     ),
     operatingStorageBudgetBytes,
     recoveryReserveBytes,
@@ -897,6 +1034,12 @@ export interface InFlightReservation {
     maxInFlightBytes: number,
     band: CapacityBand,
   ): Result<void, CapacityExceededError>;
+  /** Takes an operation slot; `priority` may also use the slots held back for policy submissions. */
+  beginOperation(
+    limits: ResolvedBedstoneResourceLimits,
+    band: CapacityBand,
+    priority: boolean,
+  ): Result<void, RateLimitedError>;
   release(): void;
 }
 
@@ -917,60 +1060,24 @@ export class InFlightReservationManager {
     return this.bytes;
   }
 
-  acquire(
-    initialBytes: number,
-    limits: ResolvedBedstoneResourceLimits,
-    band: CapacityBand,
-  ): Result<InFlightReservation, RateLimitedError | CapacityExceededError> {
-    if (this.operations + 1 > limits.maxConcurrentOperations) {
-      return err(
-        rateLimitedError({
-          scope: "concurrency",
-          retryAfterMs: 250,
-          capacityBand: band,
-          limitCount: limits.maxConcurrentOperations,
-          message: `Repository exceeded maximum concurrent in-flight operations (${limits.maxConcurrentOperations})`,
-          nextAction: "Wait briefly and retry with backoff",
-        }),
-      );
-    }
-    const safeInitial = Math.max(0, Math.trunc(initialBytes));
-    if (this.bytes + safeInitial > limits.maxInFlightBytes) {
-      return err(
-        capacityExceededError({
-          resource: "in_flight_bytes",
-          capacityBand: band,
-          retryable: true,
-          retryAfterMs: 500,
-          limitBytes: limits.maxInFlightBytes,
-          message: `Repository exceeded maximum concurrent in-flight byte budget (${limits.maxInFlightBytes} bytes)`,
-          nextAction: "Wait for concurrent uploads to finish, reduce concurrency, and retry",
-        }),
-      );
-    }
-
-    this.operations += 1;
-    this.bytes += safeInitial;
-    let heldBytes = safeInitial;
+  /** Opens a byte-only reservation for a request body that is still arriving; it holds no operation slot. */
+  open(): InFlightReservation {
+    let heldBytes = 0;
+    let holdsOperation = false;
     let released = false;
     const manager = this;
-
-    return ok({
+    return {
       get reservedBytes(): number {
         return heldBytes;
       },
-      addBytes(
-        deltaBytes: number,
-        maxInFlightBytes: number,
-        currentBand: CapacityBand,
-      ): Result<void, CapacityExceededError> {
+      addBytes(deltaBytes, maxInFlightBytes, band) {
         if (released || deltaBytes <= 0) return ok(undefined);
-        const safeDelta = Math.trunc(deltaBytes);
-        if (manager.bytes + safeDelta > maxInFlightBytes) {
+        const delta = Math.trunc(deltaBytes);
+        if (manager.bytes + delta > maxInFlightBytes) {
           return err(
             capacityExceededError({
               resource: "in_flight_bytes",
-              capacityBand: currentBand,
+              capacityBand: band,
               retryable: true,
               retryAfterMs: 500,
               limitBytes: maxInFlightBytes,
@@ -979,18 +1086,61 @@ export class InFlightReservationManager {
             }),
           );
         }
-        manager.bytes += safeDelta;
-        heldBytes += safeDelta;
+        manager.bytes += delta;
+        heldBytes += delta;
         return ok(undefined);
       },
-      release(): void {
+      beginOperation(limits, band, priority) {
+        if (released || holdsOperation) return ok(undefined);
+        const ceiling =
+          limits.maxConcurrentOperations +
+          (priority ? PRIORITY_OPERATION_SLOTS : 0);
+        if (manager.operations + 1 > ceiling) {
+          return err(
+            rateLimitedError({
+              scope: "concurrency",
+              retryAfterMs: 250,
+              capacityBand: band,
+              limitCount: limits.maxConcurrentOperations,
+              message: `Repository exceeded maximum concurrent in-flight operations (${limits.maxConcurrentOperations})`,
+              nextAction: "Wait briefly and retry with backoff",
+            }),
+          );
+        }
+        manager.operations += 1;
+        holdsOperation = true;
+        return ok(undefined);
+      },
+      release() {
         if (released) return;
         released = true;
-        manager.operations = Math.max(0, manager.operations - 1);
-        manager.bytes = Math.max(0, manager.bytes - heldBytes);
+        if (holdsOperation) manager.operations -= 1;
+        manager.bytes -= heldBytes;
         heldBytes = 0;
       },
-    });
+    };
+  }
+
+  /** Takes an operation slot and its bytes together, for payloads that are already in memory. */
+  acquire(
+    initialBytes: number,
+    limits: ResolvedBedstoneResourceLimits,
+    band: CapacityBand,
+    priority = false,
+  ): Result<InFlightReservation, RateLimitedError | CapacityExceededError> {
+    const reservation = this.open();
+    const operation = reservation.beginOperation(limits, band, priority);
+    if (!operation.ok) return operation;
+    const bytes = reservation.addBytes(
+      initialBytes,
+      limits.maxInFlightBytes + (priority ? PRIORITY_IN_FLIGHT_BYTES : 0),
+      band,
+    );
+    if (!bytes.ok) {
+      reservation.release();
+      return bytes;
+    }
+    return ok(reservation);
   }
 }
 
@@ -1113,7 +1263,8 @@ export function checkArtifactPayloadBounds(
 
 /**
  * Checks whether a policy artifact appears to revoke one or more currently-active signers
- * without adding new signers (emergency key revocation candidate admitted in critical band).
+ * without adding new signers. It says nothing about the rest of the policy, so capacity decisions use
+ * `isContainmentPolicyChange` instead.
  * Full cryptographic emergency revocation verification still runs inside @bedstone/core.
  */
 export function isEmergencyRevocationCandidate(
@@ -1140,8 +1291,46 @@ export function isEmergencyRevocationCandidate(
 }
 
 /**
- * Operations admitted inside the critical storage band (when fitting within recoveryReserveBytes):
- * approvals, promotions, and emergency key revocations.
+ * Highest database size this write may grow to. Containment may use the whole operating budget, promotions may use
+ * three quarters of the recovery reserve, and every other write (approvals included) stops where the reserve begins.
+ */
+export function storageCeilingBytes(
+  artifact: SignedArtifact,
+  activePolicy: Policy | undefined,
+  limits: ResolvedBedstoneResourceLimits,
+): number {
+  const { operatingStorageBudgetBytes: budget, recoveryReserveBytes: reserve } = limits;
+  if (isContainmentPolicyChange(artifact, activePolicy)) return budget;
+  const held = artifact.kind === "promote" ? Math.ceil(reserve / 4) : reserve;
+  return Math.max(0, budget - held);
+}
+
+/** Manifest text is stored again in projection tables and FTS5; measured growth is about 2.2x plus page rounding. */
+const MANIFEST_GROWTH_FACTOR = 2.5;
+const FTS_GROWTH_FACTOR = 1.5;
+const SQLITE_WRITE_OVERHEAD_BYTES = 2_048;
+
+/** Projects how much a committed artifact grows the database, including projection and full-text copies. */
+export function projectArtifactGrowthBytes(
+  manifestBytes: number,
+  newInlineBlobBytes: readonly number[],
+  maxIndexedCharsPerBlob: number,
+): number {
+  let bytes =
+    Math.ceil(manifestBytes * MANIFEST_GROWTH_FACTOR) +
+    SQLITE_WRITE_OVERHEAD_BYTES;
+  for (const size of newInlineBlobBytes) {
+    bytes +=
+      size +
+      128 +
+      Math.ceil(Math.min(size, maxIndexedCharsPerBlob) * FTS_GROWTH_FACTOR);
+  }
+  return bytes;
+}
+
+/**
+ * Operations admitted inside the critical storage band, each up to its own `storageCeilingBytes`:
+ * approvals, promotions, and key containment policies.
  */
 export function isCriticalWrite(
   artifact: SignedArtifact,
@@ -1151,7 +1340,7 @@ export function isCriticalWrite(
     return true;
   }
   if (artifact.kind === "policy") {
-    return isEmergencyRevocationCandidate(artifact, activePolicy);
+    return isContainmentPolicyChange(artifact, activePolicy);
   }
   return false;
 }
@@ -1205,7 +1394,7 @@ export function capacityExceededError(params: {
   readonly limitBytes?: number;
   readonly limitCount?: number;
   readonly currentCount?: number;
-  readonly httpStatus?: 429 | 507;
+  readonly httpStatus?: 408 | 429 | 503 | 507;
 }): CapacityExceededError {
   return {
     code: "CapacityExceeded",

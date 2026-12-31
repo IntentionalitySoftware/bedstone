@@ -1483,7 +1483,7 @@ describe("Security Review #2 Regressions (@bedstone/cloudflare, BEDS-11)", () =>
     expect(bundle.status).toBe(200);
     expect((await offlineVerifyBundle(bundle.text)).ok).toBe(true);
 
-    // (b) submitArtifact pins inFlightBlobs synchronously before its first await (digestManifest)
+    // (b) submitArtifact takes no pins before the signature verifies; a GC that starts meanwhile waits for that check
     const earlyShared = await makeTreeWithBlobs({ "a-early.md": "pinned synchronously before digestManifest" });
     const earlySha = earlyShared.tree["a-early.md"]!.sha256;
     const sEarly1U: StageManifestUnsigned = {
@@ -1535,7 +1535,7 @@ describe("Security Review #2 Regressions (@bedstone/cloudflare, BEDS-11)", () =>
         remainingInFlightPins: instance.inFlightBlobs.size as number,
       };
     });
-    expect(earlyOutcome.pinBeforeFirstAwait).toBe(1);
+    expect(earlyOutcome.pinBeforeFirstAwait).toBe(0);
     expect(earlyOutcome.submitOk).toBe(true);
     expect(earlyOutcome.gcOk).toBe(true);
     expect(earlyOutcome.deletedStages).toContain(sEarly1Digest);

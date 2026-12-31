@@ -15,6 +15,7 @@ import {
 } from "@bedstone/core";
 import {
   CAPABILITY_SCOPES,
+  type BedstoneEnv,
   type CapabilityScope,
   type CapabilityTokenAlgorithm,
   type CapabilityTokenPayload,
@@ -562,6 +563,28 @@ export async function verifyCapabilityToken(
   }
 
   return ok(payload);
+}
+
+/** The verifier configured through Worker bindings, or null when no token key is bound. */
+export function tokenVerifierConfigFromEnv(
+  env: BedstoneEnv,
+): CapabilityTokenVerifierConfig | null {
+  const hmacSecret = env.BEDSTONE_TOKEN_HMAC_SECRET;
+  const ed25519PublicKey = env.BEDSTONE_TOKEN_ED25519_PUBLIC_KEY;
+  if (!hmacSecret && !ed25519PublicKey) return null;
+  return {
+    ...(hmacSecret ? { hmacSecret } : {}),
+    ...(ed25519PublicKey ? { ed25519PublicKey } : {}),
+  };
+}
+
+export function areTokensRequired(
+  env: BedstoneEnv,
+  config: CapabilityTokenVerifierConfig | null,
+): boolean {
+  if (env.BEDSTONE_REQUIRE_TOKENS === "false") return false;
+  if (env.BEDSTONE_REQUIRE_TOKENS === "true") return true;
+  return config !== null;
 }
 
 export function extractBearerToken(request: Request): string | null {
