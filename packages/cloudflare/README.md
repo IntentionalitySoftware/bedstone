@@ -13,8 +13,8 @@ pnpm add @bedstone/cloudflare @bedstone/core
 ## Highlights
 
 - **`BedstoneDO` (one SQLite Durable Object per repository):**
-  - Authoritative tables: `artifacts` and `inline_blobs` (`<= 64 KiB`).
-  - R2 spillover at `blobs/<bedstone_id>/<sha256>` for blobs `> 64 KiB` with fail-closed `DigestMismatch` verification on fetch.
+  - Authoritative tables: `artifacts` and `inline_blobs` (`<= 256 KiB` by default, configurable `4 KiB`–`1 MiB` via `inlineBlobMaxBytes`).
+  - R2 spillover at `blobs/<bedstone_id>/<sha256>` for blobs `> inlineBlobMaxBytes` (default `256 KiB`) with bounded parallel R2 I/O (`c = 6`) and fail-closed `DigestMismatch` verification on fetch.
   - Rebuildable derived projections: `refs`, `files`, `stages`, `tickets`, `notes`, `alerts`, `approvals`, `policy_state`, and `search_fts` (SQLite FTS5).
   - Strict Async / Sync Transaction Seam: R2 I/O, SHA-256 verification, capability token verification, and `@bedstone/core` V0–V7 WebCrypto checks complete before opening `ctx.storage.transactionSync(...)`.
   - Partial-hydration HTTP endpoints with `ETag` / `304 Not Modified`: `GET /refs`, `GET /files`, `GET /files/:path`, `GET /history`, `GET /diff`, `GET /search`, `GET /stages/:digest/gates`, `GET /checkpoint`, `GET /bundle`, authenticated `GET /resources` / `GET /health`, and separately authorized `GET /telemetry/proposal-activity` (`DELETE /telemetry/proposal-activity`).

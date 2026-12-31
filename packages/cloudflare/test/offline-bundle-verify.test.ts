@@ -220,9 +220,9 @@ describe("Node 24 Offline Bundle Verification (exported from real BedstoneDO in 
       };
       const mainHead = polJson.value.digest;
 
-      // 3. Upload >64 KiB R2 spillover blobs via PUT /blobs and submit competing stages
-      attempt1LargeBytes = makeLargeTextBlob("offline-attempt-1", 76_000);
-      const attempt2LargeBytes = makeLargeTextBlob("offline-attempt-2", 78_000);
+      // 3. Upload >256 KiB R2 spillover blobs via PUT /blobs and submit competing stages
+      attempt1LargeBytes = makeLargeTextBlob("offline-attempt-1", 270_000);
+      const attempt2LargeBytes = makeLargeTextBlob("offline-attempt-2", 272_000);
 
       const tree1 = await makeTreeWithBlobs({
         "seedspec/manifest.json": JSON.stringify({ version: 2, winner: "attempt-1" }),

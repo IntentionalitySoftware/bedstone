@@ -34,8 +34,8 @@ afterEach(async () => {
 });
 
 /**
- * Generates a deterministic 2,773-file (~38.3 MiB) directory tree mixing inline
- * (<= 64 KiB) blobs, R2 spillover (> 64 KiB) blobs, and duplicated shared blobs
+ * Generates a deterministic 2,773-file directory tree mixing inline
+ * (<= 256 KiB) blobs, R2 spillover (> 256 KiB) blobs, and duplicated shared blobs
  * so an inline base64url POST would exceed 51 MiB (> 16 MiB Worker JSON cap).
  */
 async function populateXlFixtureDir(rootDir: string): Promise<{
@@ -65,9 +65,9 @@ async function populateXlFixtureDir(rootDir: string): Promise<{
       // 150 pairs of identical files (300 files -> 150 unique blobs)
       const group = i % sharedGroupCount;
       content = makePayload(100_000 + group, 10_240);
-    } else if (i % 25 === 0) {
-      // R2 spillover files (> 64 KiB)
-      content = makePayload(i, 96 * 1024 + (i % 7) * 4096);
+    } else if (i % 50 === 0) {
+      // R2 spillover files (> 256 KiB)
+      content = makePayload(i, 264 * 1024 + (i % 7) * 4096);
     } else {
       // Inline blobs (~11 KiB average)
       content = makePayload(i, 10_800 + (i % 13) * 256);

@@ -34,6 +34,13 @@ export const FREE_TIER_OPERATING_STORAGE_BUDGET_BYTES = 800_000_000 as const;
 /** Default explicit reserve held inside the operating budget for critical completion, revocation, and GC: 64 MiB (binary). */
 export const DEFAULT_RECOVERY_RESERVE_BYTES = 64 * 1024 * 1024;
 
+/** Default inline blob threshold stored in DO SQLite: 256 KiB (binary = 262_144 B); larger blobs spill to R2. */
+export const DEFAULT_INLINE_BLOB_MAX_BYTES = 262_144 as const;
+/** Minimum allowed inline blob threshold: 4 KiB (binary = 4_096 B). */
+export const MIN_INLINE_BLOB_MAX_BYTES = 4_096 as const;
+/** Maximum allowed inline blob threshold: 1 MiB (binary = 1_048_576 B), well below SQLite's 8 MB row limit and 4 MiB projection cap. */
+export const MAX_INLINE_BLOB_MAX_BYTES = 1_048_576 as const;
+
 /** Default maximum projected SQLite row size: 4 MiB (binary = 4_194_304 B), leaving > 3.8 MB margin below the 8 MB (decimal) ceiling. */
 export const DEFAULT_MAX_SQLITE_ROW_BYTES = 4 * 1024 * 1024;
 /** Default maximum canonical JCS manifest size: 4 MiB (binary). */
@@ -220,6 +227,8 @@ export interface BedstoneResourceLimits {
   readonly maxBlobRequestBytes?: number;
   /** Max entries in a JSON blobs map (default: 4,096). */
   readonly maxBlobMapEntries?: number;
+  /** Max blob byte size stored inline in DO SQLite before spilling to R2 (default: 256 KiB, clamped to 4 KiB–1 MiB). */
+  readonly inlineBlobMaxBytes?: number;
   /** Max projected SQLite row bytes, safely below SQLite's 8 MB (decimal) ceiling (default: 4 MiB). */
   readonly maxSqliteRowBytes?: number;
   /** Max canonical JCS manifest UTF-8 bytes (default: 4 MiB). */
@@ -292,6 +301,7 @@ export interface ResolvedBedstoneResourceLimits {
   readonly maxJsonRequestBytes: number;
   readonly maxBlobRequestBytes: number;
   readonly maxBlobMapEntries: number;
+  readonly inlineBlobMaxBytes: number;
   readonly maxSqliteRowBytes: number;
   readonly maxManifestBytes: number;
   readonly maxTreeFiles: number;
@@ -364,6 +374,17 @@ function posInt(value: unknown, fallback: number, min = 1): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
   const truncated = Math.trunc(value);
   return truncated >= min ? truncated : fallback;
+}
+
+function clampedInt(
+  value: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  const truncated = Math.trunc(value);
+  return Math.min(max, Math.max(min, truncated));
 }
 
 function nonNegInt(value: unknown, fallback: number): number {
@@ -480,6 +501,12 @@ export function resolveResourceLimits(
       merged.maxBlobMapEntries,
       DEFAULT_MAX_BLOB_MAP_ENTRIES_INTERNAL,
       1,
+    ),
+    inlineBlobMaxBytes: clampedInt(
+      merged.inlineBlobMaxBytes,
+      DEFAULT_INLINE_BLOB_MAX_BYTES,
+      MIN_INLINE_BLOB_MAX_BYTES,
+      MAX_INLINE_BLOB_MAX_BYTES,
     ),
     maxSqliteRowBytes,
     maxManifestBytes: Math.min(

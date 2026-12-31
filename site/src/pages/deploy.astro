@@ -58,7 +58,7 @@ BEDSTONE_EXPECTED_ORIGIN = "https://your-app.example"
 # Optional: when using host-signed 1-of-1 checkpoints
 # BEDSTONE_CHECKPOINT_SIGNER_ID = "host-checkpoint"`;
 
-const provisionCommands = `# 1. Create the R2 bucket for > 64 KiB spillover blobs
+const provisionCommands = `# 1. Create the R2 bucket for > 256 KiB (default) spillover blobs
 npx wrangler r2 bucket create bedstone-blobs
 
 # 2. (Optional) Create the Claim-Check event queue
@@ -203,7 +203,7 @@ bedstone verify demo-checkpointed.ndjson \
           <tr>
             <td><code>BEDSTONE_BLOBS</code></td>
             <td>Yes</td>
-            <td>R2 bucket storing spillover blobs <code>&gt; 64 KiB</code> under <code>blobs/&lt;bedstone_id&gt;/&lt;sha256&gt;</code>.</td>
+            <td>R2 bucket storing spillover blobs <code>&gt; 256 KiB</code> by default (configurable via <code>inlineBlobMaxBytes</code>) under <code>blobs/&lt;bedstone_id&gt;/&lt;sha256&gt;</code>.</td>
           </tr>
           <tr>
             <td><code>BEDSTONE_REQUIRE_TOKENS</code></td>

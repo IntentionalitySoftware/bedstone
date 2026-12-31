@@ -46,7 +46,7 @@ async function setupRichRepo(repoKey: string) {
   const agent = await generateEd25519KeyPair();
 
   const binaryBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0xfe, 0xff, 0x01, 0x02]);
-  const r2Bytes = makeLargeTextBlob("ergonomics-r2", 70_000);
+  const r2Bytes = makeLargeTextBlob("ergonomics-r2", 270_000);
 
   const initialFiles = await makeTreeWithBlobs({
     "SPEC.md": "# Bedstone v0.1 Spec\n",
@@ -431,7 +431,7 @@ describe("v0.1 Partial-Hydration, HTTP Ergonomics & ETag/304 (@bedstone/cloudfla
     const repo = await setupRichRepo("v01-files-prefix");
     const auth = { authorization: `Bearer ${repo.readToken}` };
 
-    // 1. Prefix-filtered inline batch hydration (includes UTF-8 text, binary <= 64 KiB, and R2 > 64 KiB)
+    // 1. Prefix-filtered inline batch hydration (includes UTF-8 text, binary <= 256 KiB, and R2 > 256 KiB)
     const subRes = await SELF.fetch(
       `${repo.baseUrl}/files?ref=main&prefix=${encodeURIComponent("bundled/sub/")}&inline=true`,
       { headers: auth },

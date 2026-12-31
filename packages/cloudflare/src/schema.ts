@@ -53,7 +53,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     created_at INTEGER NOT NULL
   )`,
 
-  // Authoritative inline blobs (<= 64 KiB)
+  // Authoritative inline blobs (<= inlineBlobMaxBytes, default 256 KiB)
   `CREATE TABLE IF NOT EXISTS inline_blobs (
     sha256 TEXT PRIMARY KEY,
     bytes BLOB NOT NULL

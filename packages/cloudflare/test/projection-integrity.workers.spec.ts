@@ -23,7 +23,7 @@ describe("Section 7.2 Projection Integrity (BedstoneDO SQLite + FTS5)", () => {
     const steward = await generateEd25519KeyPair();
     const now = Date.now();
 
-    const largeSpec = makeLargeTextBlob("canon-spec", 72_000);
+    const largeSpec = makeLargeTextBlob("canon-spec", 270_000);
     const { tree, treeDigest, blobs } = await makeTreeWithBlobs({
       "canon/readme.md": "# Bedstone Canon\nCryptographic governance spec\n",
       "specs/large-seedspec.md": largeSpec,

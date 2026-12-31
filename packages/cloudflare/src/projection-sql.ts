@@ -118,14 +118,14 @@ function stageFtsBody(summary: string): string {
 
 /**
  * Deterministic FTS5 body builder for file entries:
- * - Inline blobs (<= 64 KiB): full-text UTF-8 indexed (specs, YAML, context modules, skills, policies).
- * - R2-spilled blobs (> 64 KiB): metadata-only indexing without pulling large R2 payloads back into SQLite FTS5.
+ * - Inline blobs (present in inline_blobs): full-text UTF-8 indexed (bounded by FTS_MAX_BODY_CHARS).
+ * - R2-spilled blobs (absent from inline_blobs): metadata-only indexing without pulling R2 payloads into SQLite FTS5.
  */
 export function buildFileFtsBody(
   entry: FileEntry,
   bytes: Uint8Array | undefined | null,
 ): string {
-  if (entry.size > INLINE_BLOB_MAX_BYTES) {
+  if (bytes === undefined || bytes === null) {
     return `r2 spillover size=${entry.size} mode=${entry.mode} sha256=${entry.sha256}`;
   }
   return decodeSearchableText(bytes);
@@ -142,10 +142,10 @@ export function buildExpectedFtsRows(
     const paths = Object.keys(tree).sort();
     for (const path of paths) {
       const entry = tree[path]!;
-      const bytes =
-        entry.size <= INLINE_BLOB_MAX_BYTES
-          ? blobs.get(entry.sha256) ??
-            (sql ? readInlineBlobSync(sql, entry.sha256) : null)
+      const bytes = sql
+        ? readInlineBlobSync(sql, entry.sha256) ?? blobs.get(entry.sha256) ?? null
+        : entry.size <= INLINE_BLOB_MAX_BYTES
+          ? blobs.get(entry.sha256) ?? null
           : null;
       rows.push({
         entity_kind: "file",
@@ -586,9 +586,7 @@ export function applyRefTreeDiffAndFtsSync(
     }
 
     const bytes =
-      entry.size <= INLINE_BLOB_MAX_BYTES
-        ? blobs.get(entry.sha256) ?? readInlineBlobSync(sql, entry.sha256)
-        : null;
+      blobs.get(entry.sha256) ?? readInlineBlobSync(sql, entry.sha256);
     insertFtsRowSync(sql, {
       entity_kind: "file",
       entity_id: change.path,

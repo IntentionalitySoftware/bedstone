@@ -52,6 +52,9 @@ import {
   fetchVerifiedBlob,
   formatR2BlobKey,
   hasInlineBlobSync,
+  mapWithConcurrency,
+  readInlineBlobLengthSync,
+  readInlineBlobSync,
   storeBlob,
   writeInlineBlobSync,
 } from "./blobs.js";
@@ -77,6 +80,7 @@ import {
   BoundedKeyedSlidingWindow,
   buildCapacityWarning,
   capacityExceededError,
+  CF_MAX_OUTGOING_CONNECTIONS,
   checkArtifactPayloadBounds,
   computeCapacityBand,
   InFlightReservationManager,
@@ -84,6 +88,7 @@ import {
   isHostCapacityError,
   isSqliteFullError,
   isValidCapacityBand,
+  MIN_INLINE_BLOB_MAX_BYTES,
   payloadTooLargeError,
   rateLimitedError,
   resolveResourceLimits,
@@ -101,7 +106,6 @@ import {
   computeStageExpiresAt,
   computeStageProtectedRefs,
   initializeSchema,
-  sqlBlobToUint8Array,
 } from "./schema.js";
 import {
   classifyTelemetryRefusal,
@@ -131,7 +135,6 @@ import {
   DEFAULT_ORPHAN_BLOB_GRACE_MS,
   DEFAULT_OUTBOX_MAX_ATTEMPTS,
   DEFAULT_PENDING_OUTBOX_LIMIT,
-  INLINE_BLOB_MAX_BYTES,
   LIST_FILES_DEFAULT_LIMIT,
   LIST_FILES_MAX_INLINE_BYTES,
   LIST_FILES_MAX_INLINE_FILES,
@@ -839,7 +842,7 @@ function decodeBase64UrlBlobMap(
  * - Authoritative append-only `artifacts` + `inline_blobs` tables
  * - Rebuildable derived projections (`refs`, `files`, `stages`, `tickets`, `notes`, `alerts`, `approvals`, `policy_state`, `search_fts`)
  * - Strict Async / Sync Transaction Seam (all crypto + R2 I/O completes before `ctx.storage.transactionSync`)
- * - R2 > 64 KiB blob spillover with SHA-256 verification on read
+ * - R2 > inlineBlobMaxBytes (default 256 KiB) blob spillover with SHA-256 verification on read
  * - Scoped capability token verification on every entrypoint in addition to manifest cryptography
  * - Alarm-driven `gcStages()` and transactional Claim-Check `event_outbox`
  */
@@ -850,6 +853,8 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
   private customOutboxEmitter: BedstoneOutboxEmitter | null = null;
   private customTokenVerifierConfig: CapabilityTokenVerifierConfig | null = null;
   private customCheckpointSigner: CheckpointSignerConfig | null = null;
+  private cachedCheckpointKeyMaterial: string | null = null;
+  private cachedCheckpointCryptoKey: CryptoKey | null = null;
   private readonly inFlightBlobs = new Map<string, number>();
   private readonly activeR2DeletePromises = new Map<string, Promise<void>>();
   private activeGcCount = 0;
@@ -1590,6 +1595,40 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
   /** Configures a host Ed25519 signer used to emit GC-safe TUF-style checkpoints atomically on permanent writes. */
   setCheckpointSigner(config: CheckpointSignerConfig | null): void {
     this.customCheckpointSigner = config;
+    this.cachedCheckpointKeyMaterial = null;
+    this.cachedCheckpointCryptoKey = null;
+  }
+
+  private rememberVerifiedBlobSize(sha256: string, byteLength: number): void {
+    if (
+      !this.verifiedBlobSizes.has(sha256) &&
+      this.verifiedBlobSizes.size >= BedstoneDO.MAX_VERIFIED_BLOB_CACHE
+    ) {
+      const oldestKey = this.verifiedBlobSizes.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.verifiedBlobSizes.delete(oldestKey);
+      }
+    }
+    this.verifiedBlobSizes.set(sha256, byteLength);
+  }
+
+  private async resolveCheckpointCryptoKey(
+    raw: CryptoKey | string,
+  ): Promise<Result<CryptoKey, BedstoneError>> {
+    if (typeof raw !== "string") {
+      return importCheckpointEd25519PrivateKey(raw);
+    }
+    if (
+      this.cachedCheckpointKeyMaterial === raw &&
+      this.cachedCheckpointCryptoKey !== null
+    ) {
+      return ok(this.cachedCheckpointCryptoKey);
+    }
+    const keyRes = await importCheckpointEd25519PrivateKey(raw);
+    if (!keyRes.ok) return keyRes;
+    this.cachedCheckpointKeyMaterial = raw;
+    this.cachedCheckpointCryptoKey = keyRes.value;
+    return keyRes;
   }
 
   private getCheckpointSignerConfig(): CheckpointSignerConfig | null {
@@ -2703,20 +2742,13 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             });
           }
           overlayBlobs.set(actualSha, bytes);
-          if (bytes.byteLength <= INLINE_BLOB_MAX_BYTES) {
+          if (bytes.byteLength <= limits.inlineBlobMaxBytes) {
             inlineBlobsToCommit.set(actualSha, bytes);
           } else {
             r2BlobsToCommit.set(actualSha, bytes);
           }
         }
       }
-
-      const blobPort = createDoBlobStorePort({
-        sql: this.sql,
-        bucket: this.env.BEDSTONE_BLOBS,
-        bedstoneId: targetBedstoneId,
-        overlay: overlayBlobs,
-      });
 
       const clock =
         req.nowMs !== undefined
@@ -2729,43 +2761,91 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         artifact.kind === "stage" ||
         artifact.kind === "promote";
       const stepVerifiedBlobs = isTreeBearing
-        ? new Map<string, number>(this.verifiedBlobSizes)
+        ? new Map<string, number>()
         : undefined;
-      const priorVerifiedCount = this.verifiedBlobSizes.size;
+      const verifiedInR2 = new Set<string>();
+      const knownMissingR2 = new Set<string>();
 
-      // L-3: Validate existence of any cached blobs referenced by this artifact before skipping reads.
-      if (stepVerifiedBlobs && stepVerifiedBlobs.size > 0) {
-        const referencedForCheck = collectArtifactTreeBlobHashes(artifact);
-        if (
-          artifact.kind === "promote" &&
-          artifact.tree === undefined &&
-          sqlCtx !== null
-        ) {
-          const st = sqlCtx.getStage(artifact.stage_digest);
-          if (st) {
-            for (const entry of Object.values(st.tree)) {
-              referencedForCheck.add(entry.sha256);
+      // L-3 & P0 parallel R2 verification:
+      // - Inline blobs are checked synchronously via SQLite PK lookup regardless of active inlineBlobMaxBytes.
+      // - External R2 cache hits run parallel R2.head() existence+size checks (c = 6), evicting and failing closed on null/size mismatch.
+      // - External R2 cache misses run parallel R2.get() + SHA-256 verification (c = 6).
+      if (stepVerifiedBlobs && (artifact.kind === "inception" || sqlCtx !== null)) {
+        const r2HeadChecks: Array<{ readonly sha: string; readonly cachedSize: number }> = [];
+        const r2MissChecks: string[] = [];
+
+        for (const sha of candidateReferencedBlobs) {
+          if (overlayBlobs.has(sha)) continue;
+          const cachedSize = this.verifiedBlobSizes.get(sha);
+          const inlineLen = readInlineBlobLengthSync(this.sql, sha);
+          if (inlineLen !== null) {
+            if (cachedSize !== undefined) {
+              if (cachedSize === inlineLen) {
+                stepVerifiedBlobs.set(sha, cachedSize);
+              } else {
+                this.verifiedBlobSizes.delete(sha);
+              }
             }
+          } else if (cachedSize !== undefined) {
+            stepVerifiedBlobs.set(sha, cachedSize);
+            r2HeadChecks.push({ sha, cachedSize });
+          } else {
+            r2MissChecks.push(sha);
           }
         }
-        for (const sha of referencedForCheck) {
-          if (overlayBlobs.has(sha)) continue;
-          const cachedSize = stepVerifiedBlobs.get(sha);
-          if (cachedSize === undefined) continue;
-          if (cachedSize > INLINE_BLOB_MAX_BYTES) {
-            const head = await this.env.BEDSTONE_BLOBS.head(
-              formatR2BlobKey(targetBedstoneId, sha),
-            );
-            if (head === null || head.size !== cachedSize) {
-              this.verifiedBlobSizes.delete(sha);
-              stepVerifiedBlobs.delete(sha);
-            }
-          } else if (!hasInlineBlobSync(this.sql, sha)) {
-            this.verifiedBlobSizes.delete(sha);
-            stepVerifiedBlobs.delete(sha);
-          }
+
+        if (r2HeadChecks.length > 0) {
+          await mapWithConcurrency(
+            r2HeadChecks,
+            CF_MAX_OUTGOING_CONNECTIONS,
+            async ({ sha, cachedSize }) => {
+              const head = await this.env.BEDSTONE_BLOBS.head(
+                formatR2BlobKey(targetBedstoneId, sha),
+              );
+              if (head === null || head.size !== cachedSize) {
+                this.verifiedBlobSizes.delete(sha);
+                stepVerifiedBlobs.delete(sha);
+                if (head === null) {
+                  knownMissingR2.add(sha);
+                }
+              } else {
+                verifiedInR2.add(sha);
+              }
+            },
+          );
+        }
+
+        if (r2MissChecks.length > 0) {
+          await mapWithConcurrency(
+            r2MissChecks,
+            CF_MAX_OUTGOING_CONNECTIONS,
+            async (sha) => {
+              const obj = await this.env.BEDSTONE_BLOBS.get(
+                formatR2BlobKey(targetBedstoneId, sha),
+              );
+              if (obj === null) {
+                knownMissingR2.add(sha);
+                return;
+              }
+              const bytes = new Uint8Array(await obj.arrayBuffer());
+              const actualSha = await sha256Hex(bytes, this.cryptoPort);
+              if (actualSha === sha) {
+                stepVerifiedBlobs.set(sha, bytes.byteLength);
+                verifiedInR2.add(sha);
+              }
+            },
+          );
         }
       }
+
+      const blobPort = createDoBlobStorePort({
+        sql: this.sql,
+        bucket: this.env.BEDSTONE_BLOBS,
+        bedstoneId: targetBedstoneId,
+        overlay: overlayBlobs,
+        inlineBlobMaxBytes: limits.inlineBlobMaxBytes,
+        knownMissingR2,
+      });
 
       const liveClockEnabled = req.enforceClockWindow !== false;
       const requireActivePolicyHead = req.requireActivePolicyHead ?? true;
@@ -2905,11 +2985,13 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         }
       }
 
-      // L-4 & M-5: Persist >64 KiB R2 blobs only AFTER cryptographic verification and quota pre-checks succeed
+      // L-4 & M-5: Persist > inlineBlobMaxBytes R2 blobs only AFTER cryptographic verification and quota pre-checks succeed
       // and only when referenced by the verified artifact's tree.
+      const r2ToUpload: Array<readonly [string, Uint8Array]> = [];
       let r2BatchBytes = 0;
       for (const [sha, bytes] of r2BlobsToCommit.entries()) {
         if (verifiedReferencedBlobs.has(sha)) {
+          r2ToUpload.push([sha, bytes]);
           r2BatchBytes += bytes.byteLength;
         }
       }
@@ -2930,29 +3012,42 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
               limitBytes: limits.maxR2UploadBytesPerWindow,
               message: `Repository R2 upload byte budget (${limits.maxR2UploadBytesPerWindow} bytes per ${limits.rateWindowMs}ms) exceeded`,
               nextAction:
-                "Wait for retryAfterMs and upload only changed >64 KiB blobs",
+                `Wait for retryAfterMs and upload only changed >${limits.inlineBlobMaxBytes} byte blobs`,
             }),
           );
         }
       }
-      for (const [sha, bytes] of r2BlobsToCommit.entries()) {
-        if (!verifiedReferencedBlobs.has(sha)) continue;
-        const putRes = await storeBlob({
-          sql: this.sql,
-          bucket: this.env.BEDSTONE_BLOBS,
-          bytes,
-          bedstoneId: verifiedBedstoneId,
-          expectedSha256: sha,
-          precomputedSha256: sha,
-          crypto: this.cryptoPort,
-          deferInlineWrite: true,
-        });
-        if (!putRes.ok) return putRes;
-        this.r2UploadBytesWindow.record(
-          verifiedNowMs,
-          limits.rateWindowMs,
-          bytes.byteLength,
+      if (r2ToUpload.length > 0) {
+        const putResults = await mapWithConcurrency(
+          r2ToUpload,
+          CF_MAX_OUTGOING_CONNECTIONS,
+          async ([sha, bytes]) => {
+            const putRes = await storeBlob({
+              sql: this.sql,
+              bucket: this.env.BEDSTONE_BLOBS,
+              bytes,
+              bedstoneId: verifiedBedstoneId,
+              expectedSha256: sha,
+              precomputedSha256: sha,
+              crypto: this.cryptoPort,
+              deferInlineWrite: true,
+              inlineBlobMaxBytes: limits.inlineBlobMaxBytes,
+            });
+            if (putRes.ok) {
+              this.rememberVerifiedBlobSize(sha, bytes.byteLength);
+              verifiedInR2.add(sha);
+            }
+            return { byteLength: bytes.byteLength, putRes };
+          },
         );
+        for (const item of putResults) {
+          if (!item.putRes.ok) return item.putRes;
+          this.r2UploadBytesWindow.record(
+            verifiedNowMs,
+            limits.rateWindowMs,
+            item.byteLength,
+          );
+        }
       }
 
       const isPermanentWrite = artifact.kind !== "stage";
@@ -2960,13 +3055,6 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         ? this.getCheckpointSignerConfig()
         : null;
       let importedCpPrivateKey: CryptoKey | null = null;
-      if (cpSignerConfig !== null) {
-        const keyRes = await importCheckpointEd25519PrivateKey(
-          cpSignerConfig.privateKey,
-        );
-        if (!keyRes.ok) return keyRes;
-        importedCpPrivateKey = keyRes.value;
-      }
 
       type PreparedCheckpointCommit = {
         readonly expectedPrevVersion: number;
@@ -3006,7 +3094,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         const ingestNowMs = clock.now();
         let preparedCheckpoint: PreparedCheckpointCommit | null = null;
 
-        if (isPermanentWrite && cpSignerConfig !== null && importedCpPrivateKey !== null) {
+        if (isPermanentWrite && cpSignerConfig !== null) {
           let nextActivePolicy: Policy | undefined;
           let nextActivePolicyDigest: string | undefined;
 
@@ -3074,6 +3162,13 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             canChainCheckpoint &&
             nextActivePolicyDigest !== undefined
           ) {
+            if (importedCpPrivateKey === null) {
+              const keyRes = await this.resolveCheckpointCryptoKey(
+                cpSignerConfig.privateKey,
+              );
+              if (!keyRes.ok) return keyRes;
+              importedCpPrivateKey = keyRes.value;
+            }
             const prevRefs =
               artifact.kind === "inception" ? {} : readCurrentRefsMapSync();
             const prevRefsJcsRes = canonicalizeJcs(prevRefs);
@@ -3408,11 +3503,12 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
             }
           }
 
-          // M-5: Re-verify every referenced inline blob (<= 64 KiB) is present inside commit transaction.
+          // M-5: Re-verify every referenced inline blob is present inside commit transaction
+          // (tier-agnostic across inlineBlobMaxBytes changes: any blob not confirmed in R2 and not newly written inline must exist in inline_blobs).
           if (resultingTree !== undefined) {
             for (const [path, fileEntry] of Object.entries(resultingTree)) {
               if (
-                fileEntry.size <= INLINE_BLOB_MAX_BYTES &&
+                !verifiedInR2.has(fileEntry.sha256) &&
                 !inlineBlobsToCommit.has(fileEntry.sha256) &&
                 !hasInlineBlobSync(this.sql, fileEntry.sha256)
               ) {
@@ -3735,7 +3831,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
               ...(treeUpdate ? { treeUpdate } : {}),
               ...(inceptionState ? { inceptionState } : {}),
             },
-            overlayBlobs,
+            inlineBlobsToCommit,
           );
 
           if (artifact.kind !== "inception") {
@@ -3889,12 +3985,9 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         );
       }
 
-      if (stepVerifiedBlobs && stepVerifiedBlobs.size > priorVerifiedCount) {
-        if (stepVerifiedBlobs.size > BedstoneDO.MAX_VERIFIED_BLOB_CACHE) {
-          this.verifiedBlobSizes.clear();
-        }
+      if (stepVerifiedBlobs && stepVerifiedBlobs.size > 0) {
         for (const [sha, size] of stepVerifiedBlobs) {
-          this.verifiedBlobSizes.set(sha, size);
+          this.rememberVerifiedBlobSize(sha, size);
         }
       }
 
@@ -3936,7 +4029,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
     }
   }
 
-  /** Stores a content-addressed blob: <= 64 KiB inline in SQLite, > 64 KiB in R2. */
+  /** Stores a content-addressed blob: <= inlineBlobMaxBytes (default 256 KiB) inline in SQLite, larger in R2. */
   async putBlob(
     req: PutBlobRequest,
   ): Promise<Result<PutBlobResponse, BedstoneHostError>> {
@@ -4125,7 +4218,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         });
       }
 
-      const isR2Blob = bytes.byteLength > INLINE_BLOB_MAX_BYTES;
+      const isR2Blob = bytes.byteLength > limits.inlineBlobMaxBytes;
       const alreadyTrackedOrphan =
         this.sql
           .exec<{ found: number }>(
@@ -4188,6 +4281,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           precomputedSha256: actualSha,
           crypto: this.cryptoPort,
           deferInlineWrite: true,
+          inlineBlobMaxBytes: limits.inlineBlobMaxBytes,
         });
         if (!stored.ok) return stored;
         if (isR2Blob) {
@@ -4319,6 +4413,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         }
 
         if (!txBlobRes.ok) return txBlobRes;
+        this.rememberVerifiedBlobSize(actualSha, bytes.byteLength);
 
         let postBand = this.refreshCapacityBandSync(nowMs);
         if (postBand.band === "elevated") {
@@ -4575,10 +4670,10 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         sha256: string;
         size: number;
         mode: string;
-        inline_bytes: ArrayBuffer | null;
+        has_inline: number;
       }>(
         `SELECT f.path, f.sha256, f.size, f.mode,
-                CASE WHEN f.size <= ${INLINE_BLOB_MAX_BYTES} THEN b.bytes ELSE NULL END AS inline_bytes
+                CASE WHEN b.sha256 IS NOT NULL THEN 1 ELSE 0 END AS has_inline
          FROM files f
          LEFT JOIN inline_blobs b ON b.sha256 = f.sha256
          WHERE ${clauses.join(" AND ")}
@@ -4598,10 +4693,11 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       readonly mode: string;
       readonly bytes: Uint8Array | null;
     }> = [];
+    const inlineByteCache = new Map<string, Uint8Array>();
     let inlineBytes = 0;
 
     for (const row of candidateRows) {
-      if (row.size <= INLINE_BLOB_MAX_BYTES) {
+      if (row.has_inline === 1) {
         if (
           selectedRows.length > 0 &&
           inlineBytes + row.size > LIST_FILES_MAX_INLINE_BYTES
@@ -4609,15 +4705,20 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           hasMore = true;
           break;
         }
-        if (row.inline_bytes === null) {
-          return err({
-            code: "DigestMismatch",
-            message: `Missing inline blob ${row.sha256} for file "${row.path}" on ref "${ref}"`,
-            expected: row.sha256,
-            target: `file:${ref}:${row.path}`,
-          });
+        let bytes = inlineByteCache.get(row.sha256);
+        if (bytes === undefined) {
+          const loaded = readInlineBlobSync(this.sql, row.sha256);
+          if (loaded === null) {
+            return err({
+              code: "DigestMismatch",
+              message: `Missing inline blob ${row.sha256} for file "${row.path}" on ref "${ref}"`,
+              expected: row.sha256,
+              target: `file:${ref}:${row.path}`,
+            });
+          }
+          bytes = loaded;
+          inlineByteCache.set(row.sha256, bytes);
         }
-        const bytes = sqlBlobToUint8Array(row.inline_bytes);
         if (bytes.byteLength !== row.size) {
           return err({
             code: "DigestMismatch",
@@ -4634,6 +4735,13 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
           size: row.size,
           mode: row.mode,
           bytes,
+        });
+      } else if (row.size <= MIN_INLINE_BLOB_MAX_BYTES) {
+        return err({
+          code: "DigestMismatch",
+          message: `Missing inline blob ${row.sha256} for file "${row.path}" on ref "${ref}"`,
+          expected: row.sha256,
+          target: `file:${ref}:${row.path}`,
         });
       } else {
         selectedRows.push({
@@ -5456,6 +5564,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
         sql: this.sql,
         bucket: this.env.BEDSTONE_BLOBS,
         bedstoneId: expectedBedstoneId,
+        inlineBlobMaxBytes: this.resolvedLimits.inlineBlobMaxBytes,
       });
       const verifiedBlobs = new Map<string, number>();
 
@@ -6612,6 +6721,7 @@ export class BedstoneDO extends DurableObject<BedstoneEnv> {
       sql: this.sql,
       bucket: this.env.BEDSTONE_BLOBS,
       bedstoneId,
+      inlineBlobMaxBytes: this.resolvedLimits.inlineBlobMaxBytes,
     });
     return {
       async get(sha256: string): Promise<Uint8Array | null> {

@@ -52,8 +52,48 @@ export function hasInlineBlobSync(sql: SqlStorage, sha256: string): boolean {
   return rows.length > 0;
 }
 
+export function readInlineBlobLengthSync(
+  sql: SqlStorage,
+  sha256: string,
+): number | null {
+  const rows = sql
+    .exec<{ len: number }>(
+      "SELECT LENGTH(bytes) AS len FROM inline_blobs WHERE sha256 = ? LIMIT 1",
+      sha256,
+    )
+    .toArray();
+  const row = rows[0];
+  return row ? row.len : null;
+}
+
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, Math.min(Math.trunc(concurrency), items.length));
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workers: Promise<void>[] = [];
+  for (let w = 0; w < limit; w++) {
+    workers.push(
+      (async () => {
+        while (true) {
+          const idx = nextIndex++;
+          if (idx >= items.length) return;
+          results[idx] = await fn(items[idx]!, idx);
+        }
+      })(),
+    );
+  }
+  await Promise.all(workers);
+  return results;
+}
+
 /**
- * Stores a blob: <= 64 KiB inline in DO SQLite, > 64 KiB in R2 at blobs/<bedstone_id>/<sha256>.
+ * Stores a blob: <= inlineBlobMaxBytes (default 256 KiB) inline in DO SQLite,
+ * larger blobs in R2 at blobs/<bedstone_id>/<sha256>.
  * Async R2 spillover happens BEFORE any SQLite transactionSync commit.
  */
 export async function storeBlob(params: {
@@ -67,7 +107,10 @@ export async function storeBlob(params: {
   readonly crypto?: CryptoPort;
   /** When true, skips SQLite write for inline blobs (caller writes inside transactionSync). */
   readonly deferInlineWrite?: boolean;
+  /** Optional active inline blob byte threshold (defaults to INLINE_BLOB_MAX_BYTES = 256 KiB). */
+  readonly inlineBlobMaxBytes?: number;
 }): Promise<Result<PutBlobResponse, BedstoneError>> {
+  const inlineMax = params.inlineBlobMaxBytes ?? INLINE_BLOB_MAX_BYTES;
   const actualSha =
     params.precomputedSha256 ?? (await sha256Hex(params.bytes, params.crypto));
   if (
@@ -83,7 +126,7 @@ export async function storeBlob(params: {
     });
   }
 
-  if (params.bytes.byteLength <= INLINE_BLOB_MAX_BYTES) {
+  if (params.bytes.byteLength <= inlineMax) {
     if (!params.deferInlineWrite) {
       writeInlineBlobSync(params.sql, actualSha, params.bytes);
     }
@@ -98,21 +141,18 @@ export async function storeBlob(params: {
     return err({
       code: "InvalidManifest",
       message:
-        "Cannot spill > 64 KiB blob to R2 without bedstoneId (initialize repository or pass bedstoneId)",
+        `Cannot spill > ${inlineMax} byte blob to R2 without bedstoneId (initialize repository or pass bedstoneId)`,
       path: "bedstoneId",
     });
   }
 
   const r2Key = formatR2BlobKey(params.bedstoneId, actualSha);
-  const existing = await params.bucket.head(r2Key);
-  if (existing === null) {
-    await params.bucket.put(r2Key, toExactArrayBuffer(params.bytes), {
-      customMetadata: {
-        sha256: actualSha,
-        bedstoneId: params.bedstoneId,
-      },
-    });
-  }
+  await params.bucket.put(r2Key, toExactArrayBuffer(params.bytes), {
+    customMetadata: {
+      sha256: actualSha,
+      bedstoneId: params.bedstoneId,
+    },
+  });
 
   return ok({
     sha256: actualSha,
@@ -197,7 +237,10 @@ export function createDoBlobStorePort(params: {
   readonly bedstoneId: string | null;
   readonly overlay?: ReadonlyMap<string, Uint8Array>;
   readonly cache?: Map<string, Uint8Array>;
+  readonly inlineBlobMaxBytes?: number;
+  readonly knownMissingR2?: ReadonlySet<string>;
 }): BlobStorePort {
+  const inlineMax = params.inlineBlobMaxBytes ?? INLINE_BLOB_MAX_BYTES;
   return {
     async get(sha256: string): Promise<Uint8Array | null> {
       const fromOverlay = params.overlay?.get(sha256);
@@ -217,7 +260,7 @@ export function createDoBlobStorePort(params: {
         return inline;
       }
 
-      if (!params.bedstoneId) {
+      if (!params.bedstoneId || params.knownMissingR2?.has(sha256)) {
         return null;
       }
 
@@ -233,7 +276,7 @@ export function createDoBlobStorePort(params: {
 
     async put(sha256: string, bytes: Uint8Array): Promise<void> {
       params.cache?.set(sha256, new Uint8Array(bytes));
-      if (bytes.byteLength <= INLINE_BLOB_MAX_BYTES) {
+      if (bytes.byteLength <= inlineMax) {
         writeInlineBlobSync(params.sql, sha256, bytes);
         return;
       }

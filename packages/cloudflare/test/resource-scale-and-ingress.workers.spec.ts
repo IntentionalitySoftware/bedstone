@@ -970,9 +970,10 @@ describe("Wave 3 (@bedstone/cloudflare workerd): Indexed O(1) Expiry Alarms, O(1
       }
     }
 
-    // --- 4. R2 Upload Rate Budget & R2 Orphan Byte Budget (> 64 KiB blobs) ---
+    // --- 4. R2 Upload Rate Budget & R2 Orphan Byte Budget (configured inlineBlobMaxBytes: 64 KiB) ---
     await runInDurableObject(repo.stub, (inst) => {
       inst.setResourceLimits({
+        inlineBlobMaxBytes: 65_536,
         maxManifestBytes: 4 * 1024 * 1024,
         maxSqliteRowBytes: 4 * 1024 * 1024,
         maxBlobRequestBytes: 4 * 1024 * 1024,
@@ -1010,6 +1011,7 @@ describe("Wave 3 (@bedstone/cloudflare workerd): Indexed O(1) Expiry Alarms, O(1
     // Raise orphan budget above 300 KiB, keep upload window budget at 120 KiB -> 2nd 70 KiB upload (70 + 70 = 140 > 120) hits r2_uploads!
     await runInDurableObject(repo.stub, (inst) => {
       inst.setResourceLimits({
+        inlineBlobMaxBytes: 65_536,
         maxR2OrphanBytes: 500 * 1024,
         maxR2UploadBytesPerWindow: 120 * 1024,
       });

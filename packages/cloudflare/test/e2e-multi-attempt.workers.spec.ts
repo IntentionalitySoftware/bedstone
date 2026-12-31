@@ -30,7 +30,7 @@ import {
 } from "./helpers.js";
 
 describe("Section 7.3 End-to-End Multi-Attempt Cloudflare Workflow", () => {
-  it("runs WebAuthn inception -> policy -> competing stages (>64 KiB R2 spillover) -> promote CAS -> gcStages (preserving promoted stage past ttl_ms) -> outbox drain -> exportBundle", async () => {
+  it("runs WebAuthn inception -> policy -> competing stages (>256 KiB R2 spillover) -> promote CAS -> gcStages (preserving promoted stage past ttl_ms) -> outbox drain -> exportBundle", async () => {
     const founder = await generateP256KeyPair();
     const attempt1 = await generateEd25519KeyPair();
     const attempt2 = await generateEd25519KeyPair();
@@ -146,9 +146,9 @@ describe("Section 7.3 End-to-End Multi-Attempt Cloudflare Workflow", () => {
     if (!policyRes.ok) return;
     const mainHeadAfterPolicy = policyRes.value.digest;
 
-    // 3. Both attempt-1 and attempt-2 stage competing SeedSpec updates with >64 KiB R2 spillover blobs
-    const attempt1Large = makeLargeTextBlob("attempt-1-seedspec", 80_000);
-    const attempt2Large = makeLargeTextBlob("attempt-2-seedspec", 82_000);
+    // 3. Both attempt-1 and attempt-2 stage competing SeedSpec updates with >256 KiB R2 spillover blobs
+    const attempt1Large = makeLargeTextBlob("attempt-1-seedspec", 270_000);
+    const attempt2Large = makeLargeTextBlob("attempt-2-seedspec", 272_000);
 
     const tree1 = await makeTreeWithBlobs({
       "seedspec/manifest.json": JSON.stringify({ version: 2, author: "attempt-1" }),
@@ -162,8 +162,8 @@ describe("Section 7.3 End-to-End Multi-Attempt Cloudflare Workflow", () => {
     const a1LargeSha = tree1.tree["seedspec/spec-body.md"]!.sha256;
     const a2LargeSha = tree2.tree["seedspec/spec-body.md"]!.sha256;
     const a2InlineSha = tree2.tree["seedspec/manifest.json"]!.sha256;
-    expect(attempt1Large.byteLength).toBeGreaterThan(65_536);
-    expect(attempt2Large.byteLength).toBeGreaterThan(65_536);
+    expect(attempt1Large.byteLength).toBeGreaterThan(262_144);
+    expect(attempt2Large.byteLength).toBeGreaterThan(262_144);
 
     const agent1Token = await mintTestToken(bedstoneId, ["stage", "append"], {
       keyId: "attempt-1",
@@ -233,7 +233,7 @@ describe("Section 7.3 End-to-End Multi-Attempt Cloudflare Workflow", () => {
     expect(s2Res.ok).toBe(true);
     if (!s2Res.ok) return;
 
-    // Confirm >64 KiB blobs spilled to R2 at blobs/<bedstone_id>/<sha256>
+    // Confirm >256 KiB blobs spilled to R2 at blobs/<bedstone_id>/<sha256>
     expect(await env.BEDSTONE_BLOBS.head(formatR2BlobKey(bedstoneId, a1LargeSha))).not.toBeNull();
     expect(await env.BEDSTONE_BLOBS.head(formatR2BlobKey(bedstoneId, a2LargeSha))).not.toBeNull();
 
@@ -514,7 +514,7 @@ describe("Section 7.3 End-to-End Multi-Attempt Cloudflare Workflow", () => {
     // Stage 1: short TTL (expired when alarm runs with advanced clock)
     const expTree = await makeTreeWithBlobs({
       "canon/a.txt": "hello",
-      "tmp/expired-large.bin": makeLargeTextBlob("expired-stage", 70_000),
+      "tmp/expired-large.bin": makeLargeTextBlob("expired-stage", 270_000),
     });
     const expSha = expTree.tree["tmp/expired-large.bin"]!.sha256;
     const expStageU: StageManifestUnsigned = {

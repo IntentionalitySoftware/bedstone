@@ -132,7 +132,7 @@ const toc = [
       where you only need bucket IAM and key-value reads. They do not provide atomic multi-file tree
       snapshots, compare-and-swap ref promotion, FTS5 search, cryptographic quorum enforcement, or
       rollback-resistant checkpoints. Bedstone uses R2 where object storage shines—storing spillover
-      blobs <code>&gt; 64 KiB</code> content-addressed by SHA-256—while letting a per-repository
+      blobs <code>&gt; 256 KiB</code> (configurable) content-addressed by SHA-256—while letting a per-repository
       SQLite Durable Object enforce atomic CAS, incremental verification, and indexing.
     </p>
   </section>

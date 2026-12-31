@@ -284,7 +284,7 @@ describe("Capability Tokens, Live V4 Clock, R2 Tamper, FTS5, and HTTP Worker Rou
   it("fails closed with DigestMismatch on R2 object byte tamper and inline SQLite blob tamper", async () => {
     const founder = await generateP256KeyPair();
     const t0 = Date.now();
-    const largeBlob = makeLargeTextBlob("r2-tamper-test", 74_000);
+    const largeBlob = makeLargeTextBlob("r2-tamper-test", 270_000);
     const { tree, treeDigest, blobs } = await makeTreeWithBlobs({
       "small.txt": "small inline payload",
       "large.txt": largeBlob,

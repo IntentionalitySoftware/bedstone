@@ -70,7 +70,7 @@ async function setupRepo(
   const agent = await generateEd25519KeyPair();
   const baseTree = includeLargeBlob
     ? await makeTreeWithBlobs({
-        "large.bin": makeLargeTextBlob("inception-large", 70_000),
+        "large.bin": makeLargeTextBlob("inception-large", 270_000),
       })
     : undefined;
   const incUnsigned: InceptionManifestUnsigned = {
@@ -412,17 +412,17 @@ describe("Security Review #1 Regressions (@bedstone/cloudflare)", () => {
     expect(outcome.divergent).toEqual([]);
   });
 
-  it("M-2: gcStages preserves >64KiB R2 blob referenced by concurrent submitArtifact", async () => {
+  it("M-2: gcStages preserves >inlineBlobMaxBytes R2 blob referenced by concurrent submitArtifact", async () => {
     const t0 = Date.now();
     const repo = await setupRepo("reg-m2-gc-r2-race", t0);
 
     const files: Record<string, Uint8Array> = {};
     const targetName = "zz-last.bin";
-    const targetBytes = makeLargeTextBlob("shared-target", 70_000);
-    for (let i = 0; i < 30; i++) {
+    const targetBytes = makeLargeTextBlob("shared-target", 270_000);
+    for (let i = 0; i < 20; i++) {
       files[`a-${String(i).padStart(2, "0")}.bin`] = makeLargeTextBlob(
         `filler-${i}`,
-        66_000,
+        265_000,
       );
     }
     files[targetName] = targetBytes;
@@ -923,17 +923,17 @@ describe("Security Review #1 Regressions (@bedstone/cloudflare)", () => {
     expect(outcome.divergentFields).toEqual([]);
   });
 
-  it("Wave 2: putBlob pins >64KiB R2 blob and awaits active R2 deletes against concurrent gcStages", async () => {
+  it("Wave 2: putBlob pins >inlineBlobMaxBytes R2 blob and awaits active R2 deletes against concurrent gcStages", async () => {
     const t0 = Date.now();
     const repo = await setupRepo("reg-w2-putblob-gc-race", t0);
 
     const files: Record<string, Uint8Array> = {};
     const targetName = "zz-putblob-target.bin";
-    const targetBytes = makeLargeTextBlob("putblob-gc-target", 70_000);
+    const targetBytes = makeLargeTextBlob("putblob-gc-target", 270_000);
     for (let i = 0; i < 20; i++) {
       files[`a-${String(i).padStart(2, "0")}.bin`] = makeLargeTextBlob(
         `putblob-filler-${i}`,
-        66_000,
+        265_000,
       );
     }
     files[targetName] = targetBytes;
@@ -1396,7 +1396,7 @@ describe("Security Review #2 Regressions (@bedstone/cloudflare, BEDS-11)", () =>
     // Pre-upload 4 R2 blobs so verifying s2 performs real async R2 I/O
     const files: Record<string, Uint8Array | string> = { "a-shared.md": "shared inline blob protected across concurrent GC" };
     for (let i = 0; i < 4; i++) {
-      const big = new Uint8Array(80_000).fill(0x30 + i);
+      const big = new Uint8Array(270_000).fill(0x30 + i);
       files[`r${i}.bin`] = big;
       expect((await repo.stub.putBlob({ bytes: big, token: repo.agentToken })).ok).toBe(true);
     }
@@ -1429,7 +1429,7 @@ describe("Security Review #2 Regressions (@bedstone/cloudflare, BEDS-11)", () =>
       instance.__m5Overlap = overlap;
       const wrapped = new Proxy(realBucket, {
         get(target: any, prop: any) {
-          if (prop === "get") {
+          if (prop === "get" || prop === "head") {
             return async (k: string, ...rest: any[]) => {
               if (!overlap.triggered) {
                 overlap.triggered = true;
@@ -1443,7 +1443,7 @@ describe("Security Review #2 Regressions (@bedstone/cloudflare, BEDS-11)", () =>
                 overlap.gcStatus = gcHttpRes.status;
                 overlap.gcJson = await gcHttpRes.json();
               }
-              return target.get(k, ...rest);
+              return target[prop](k, ...rest);
             };
           }
           const v = target[prop];
@@ -1548,7 +1548,7 @@ describe("Security Review #2 Regressions (@bedstone/cloudflare, BEDS-11)", () =>
     const vanishBytes = new TextEncoder().encode("inline blob deleted between verify and transactionSync");
     const putVanish = await repo2.stub.putBlob({ bytes: vanishBytes, token: repo2.agentToken });
     expect(putVanish.ok).toBe(true);
-    const r2Big = new Uint8Array(80_000).fill(0x55);
+    const r2Big = new Uint8Array(270_000).fill(0x55);
     expect((await repo2.stub.putBlob({ bytes: r2Big, token: repo2.agentToken })).ok).toBe(true);
     const vanishTree = await makeTreeWithBlobs({ "a-vanish.md": vanishBytes, "r0.bin": r2Big });
     const vanishSha = vanishTree.tree["a-vanish.md"]!.sha256;
@@ -1573,13 +1573,13 @@ describe("Security Review #2 Regressions (@bedstone/cloudflare, BEDS-11)", () =>
       instance.__m5RealBucket = realBucket;
       const wrapped = new Proxy(realBucket, {
         get(target: any, prop: any) {
-          if (prop === "get") {
+          if (prop === "get" || prop === "head") {
             return async (k: string, ...rest: any[]) => {
               if (!deleted) {
                 deleted = true;
                 state.storage.sql.exec("DELETE FROM inline_blobs WHERE sha256 = ?", vanishSha);
               }
-              return target.get(k, ...rest);
+              return target[prop](k, ...rest);
             };
           }
           const v = target[prop];
@@ -1708,7 +1708,7 @@ describe("Security Review #2 Regressions (@bedstone/cloudflare, BEDS-11)", () =>
     const t0 = Date.now() - 60_000;
     const repo = await setupRepo(repoKey, t0, ["read", "stage", "append", "promote"], 600_000);
 
-    const big = new Uint8Array(70_000).fill(0x42);
+    const big = new Uint8Array(270_000).fill(0x42);
     const t1 = await makeTreeWithBlobs({ "big.bin": big });
     const c1U: CommitManifestUnsigned = {
       format: 1,
@@ -1754,13 +1754,13 @@ describe("Security Review #2 Regressions (@bedstone/cloudflare, BEDS-11)", () =>
     if (!c2Res.ok) expect(c2Res.error.code).toBe("DigestMismatch");
   });
 
-  it("L-4 (POC-W9a): forged artifact with >64 KiB blob writes ZERO objects to R2", async () => {
+  it("L-4 (POC-W9a): forged artifact with >inlineBlobMaxBytes blob writes ZERO objects to R2", async () => {
     const repoKey = "reg2-l4-defer-r2";
     const t0 = Date.now() - 60_000;
     const repo = await setupRepo(repoKey, t0, ["read", "stage", "append", "promote"], 600_000);
     const stranger = await generateEd25519KeyPair();
 
-    const junk = new Uint8Array(70_000).fill(0x5a);
+    const junk = new Uint8Array(270_000).fill(0x5a);
     const jt = await makeTreeWithBlobs({ "junk.bin": junk });
     const forgedU: StageManifestUnsigned = {
       format: 1,
@@ -2562,7 +2562,7 @@ describe("Security Review #3 Regressions (@bedstone/cloudflare, BEDS-17)", () =>
     // 5. Unreferenced blobs supplied in submitArtifact({ blobs }) are NOT persisted to inline_blobs or R2
     const orphanInline = new Uint8Array(1024).fill(0x42);
     const orphanInlineSha = await sha256Hex(orphanInline);
-    const orphanR2 = new Uint8Array(70 * 1024).fill(0x44);
+    const orphanR2 = new Uint8Array(270 * 1024).fill(0x44);
     const orphanR2Sha = await sha256Hex(orphanR2);
     const stageTree = await makeTreeWithBlobs({ "staged.txt": "referenced" });
     const stageU: StageManifestUnsigned = {
@@ -2596,8 +2596,8 @@ describe("Security Review #3 Regressions (@bedstone/cloudflare, BEDS-17)", () =>
     expect(orphanSqlCount).toBe(0);
     expect(await env.BEDSTONE_BLOBS.head(formatR2BlobKey(repo.bedstoneId, orphanR2Sha))).toBeNull();
 
-    // 6. Standalone PUT /blobs (R2 > 64 KiB + inline) uploaded with stage-only token are reclaimed by gcStages past grace period
-    const standaloneR2 = new Uint8Array(128 * 1024).fill(0x43);
+    // 6. Standalone PUT /blobs (R2 > 256 KiB + inline) uploaded with stage-only token are reclaimed by gcStages past grace period
+    const standaloneR2 = new Uint8Array(270 * 1024).fill(0x43);
     const standaloneR2Sha = await sha256Hex(standaloneR2);
     const putR2Res = await SELF.fetch(
       `https://bedstone.test/repos/${repoKey}/blobs?sha256=${standaloneR2Sha}`,

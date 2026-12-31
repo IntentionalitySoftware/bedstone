@@ -85,8 +85,9 @@ curl -H "Authorization: Bearer $TOKEN" \
         <h3>Authoritative tables</h3>
         <p>
           <code>artifacts</code> (append-only log ordered by monotonic <code>seq</code>) and
-          <code>inline_blobs</code> for payloads <code>&lt;= 64 KiB</code>. Blobs
-          <code>&gt; 64 KiB</code> spill over to R2 at
+          <code>inline_blobs</code> for payloads <code>&lt;= 256 KiB</code> by default (configurable
+          <code>4 KiB</code>–<code>1 MiB</code> via <code>inlineBlobMaxBytes</code>). Larger blobs
+          spill over to R2 at
           <code>blobs/&lt;bedstone_id&gt;/&lt;sha256&gt;</code> with fail-closed SHA-256 verification
           on every read.
         </p>
@@ -297,7 +298,7 @@ curl -H "Authorization: Bearer $TOKEN" \
           <tr>
             <td><code>PUT /blobs</code></td>
             <td><code>stage</code>, <code>append</code>, <code>promote</code></td>
-            <td>Pre-uploads raw binary blobs (inline &lt;= 64 KiB, R2 &gt; 64 KiB) with optional <code>?sha256=</code> check.</td>
+            <td>Pre-uploads raw binary blobs (inline &lt;= 256 KiB default, configurable 4 KiB–1 MiB; larger to R2) with optional <code>?sha256=</code> check.</td>
           </tr>
           <tr>
             <td><code>GET /blobs/:sha256</code></td>

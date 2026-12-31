@@ -15,11 +15,12 @@ import type {
   VerifiedDelegationAttribution,
   VerifiedRepoState,
 } from "@bedstone/core";
-import type {
-  BedstoneHostError,
-  BedstoneRateLimitBinding,
-  BedstoneResourceLimits,
-  CapacityWarning,
+import {
+  DEFAULT_INLINE_BLOB_MAX_BYTES,
+  type BedstoneHostError,
+  type BedstoneRateLimitBinding,
+  type BedstoneResourceLimits,
+  type CapacityWarning,
 } from "./resources.js";
 
 export {
@@ -44,6 +45,7 @@ export {
   DEFAULT_DELIVERED_OUTBOX_RETENTION_MS,
   DEFAULT_ELEVATED_ENTER_RATIO,
   DEFAULT_ELEVATED_EXIT_RATIO,
+  DEFAULT_INLINE_BLOB_MAX_BYTES,
   DEFAULT_ISSUER_MAX_WRITES_PER_WINDOW,
   DEFAULT_MAX_CONCURRENT_OPERATIONS,
   DEFAULT_MAX_IN_FLIGHT_BYTES,
@@ -66,6 +68,8 @@ export {
   DEFAULT_SIGNER_MAX_WRITES_PER_WINDOW,
   FREE_TIER_OPERATING_STORAGE_BUDGET_BYTES,
   HOST_CAPACITY_ERROR_CODES,
+  MAX_INLINE_BLOB_MAX_BYTES,
+  MIN_INLINE_BLOB_MAX_BYTES,
   isHostCapacityError,
   resolveResourceLimits,
   type BedstoneHostError,
@@ -85,8 +89,8 @@ export {
   type StorageBandThresholds,
 } from "./resources.js";
 
-/** Blobs <= 64 KiB store inline in DO SQLite; blobs > 64 KiB spill to R2. */
-export const INLINE_BLOB_MAX_BYTES = 65_536 as const;
+/** Default threshold for blobs stored inline in DO SQLite (256 KiB); blobs > inlineBlobMaxBytes spill to R2. */
+export const INLINE_BLOB_MAX_BYTES = DEFAULT_INLINE_BLOB_MAX_BYTES;
 
 /** Default page size for GET /files prefix listing. */
 export const LIST_FILES_DEFAULT_LIMIT = 256 as const;
@@ -262,7 +266,7 @@ export interface SubmitArtifactResponse {
 export interface PutBlobRequest extends AuthContext {
   readonly bytes: Uint8Array;
   readonly expectedSha256?: string;
-  /** Required only when spilling a > 64 KiB blob to R2 before inception has run. */
+  /** Required only when spilling a > inlineBlobMaxBytes blob to R2 before inception has run. */
   readonly bedstoneId?: string;
 }
 
