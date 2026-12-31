@@ -1,6 +1,6 @@
 # Bedstone
 
-Lightweight, open-source, Fossil-inspired **cryptographic artifact repository** for Cloudflare Durable Objects (SQLite) and R2.
+Lightweight, open-source, Fossil-inspired **cryptographic artifact repository** for Cloudflare Durable Objects (SQLite + R2) and Rivet Actors.
 
 > **Core invariant:** Validity lives in the signed artifact DAG, not the host. Any consumer or offline CLI can verify an entire repository from its signed `inception` artifact without trusting the hosting platform.
 
@@ -10,6 +10,7 @@ Lightweight, open-source, Fossil-inspired **cryptographic artifact repository** 
 | --- | --- | --- |
 | `@bedstone/core` | Implemented | Zero-dependency TypeScript core: RFC 8785 JCS, standard WebCrypto (`SHA-256`, `Ed25519`, `ECDSA P-256` WebAuthn assertions), V0–V7 verification engine, pure `explainArtifact`, 1-hop delegated issuers, scoped approval gates, GC-safe TUF-style checkpoints, pure reducer, deterministic tree diff, streaming NDJSON bundle codec, and `@bedstone/core/tools.json` (17 tools, 72 `$defs`). |
 | `@bedstone/cloudflare` | Implemented | `BedstoneDO` (SQLite + FTS5 + R2 spillover), configurable `BedstoneResourceLimits` with 4-band hysteresis and typed `413`/`429`/`507` capacity refusals, separately authorized `GET /telemetry/proposal-activity` (`telemetry` scope), partial-hydration HTTP endpoints with ETag/304, atomic checkpoint signing (`GET /checkpoint`), stage gate status (`GET /stages/:digest/gates`), scoped `bst1` capability tokens, and transactional Claim-Check outbox emitter. |
+| [`@bedstone/rivet`](packages/rivet/README.md) | Implemented | `createBedstoneActor()` for Rivet Actors (`rivetkit`): the same HTTP API, capability tokens, approval gates, checkpoints, resource limits, and telemetry on per-actor SQLite + FTS5, plus typed actions, a pluggable `BedstoneBlobStore`, and optional realtime `bedstone:event` broadcasts. |
 | `@bedstone/cli` | Implemented | Offline-first Unix CLI with `--json` output for signing, inspecting, single-call `bedstone explain <digest-or-ref> --json`, delegated certificates, scoped approvals, bounded remote staging (`PUT /blobs`), promoting, policy management, exporting, and zero-network bundle + checkpoint pin verification. |
 
 ## Policy Separation
@@ -70,6 +71,7 @@ pnpm test              # Node 24 Vitest (core + CLI)
 pnpm test:conformance  # 83 language-agnostic protocol conformance vectors (conformance/v0.2/)
 pnpm test:cli          # CLI tests only
 pnpm test:cloudflare   # Cloudflare Workers (workerd) Durable Object suite
+pnpm test:rivet        # Rivet Actors host against the real rivetkit engine
 pnpm test:bun          # Bun runtime tests + Node/Bun core & CLI byte-parity checks
 
 # Fuzzing, evaluations & benchmarks

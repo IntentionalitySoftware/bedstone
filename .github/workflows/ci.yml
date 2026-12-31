@@ -62,6 +62,9 @@ jobs:
       - name: Test (Cloudflare Workers / workerd)
         run: pnpm test:cloudflare
 
+      - name: Test (Rivet Actors / real rivetkit engine)
+        run: pnpm test:rivet
+
       - name: Protocol conformance suite (Node 24 + Bun)
         run: pnpm test:conformance && bun scripts/run-conformance.mjs
 
