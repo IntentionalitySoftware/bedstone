@@ -22,7 +22,7 @@ import type { Context } from "../context.js";
 import { readInput, writeFileAtomic } from "../files.js";
 import { answer, openHost, openReader, openRepo, readPin, renderValue, verifyFullBundle, writePin, type Repo } from "../repo.js";
 import { fail, type CliResult, type Output } from "../result.js";
-import { ensureStoreDirectories, openStore, saveBlobs, storePaths, writeStore, type OpenStore } from "../store.js";
+import { ensureStoreDirectories, inspectStore, saveBlobs, storePaths, writeStore, type OpenStore } from "../store.js";
 
 /** The checkpoints that go into a bundle: the latest, and with a version the ones after it (§16.6). */
 function selectCheckpoints(checkpoints: readonly PlacedCheckpoint[], after: number | undefined): readonly PlacedCheckpoint[] {
@@ -272,10 +272,11 @@ export const sync = command({
     const { io, globals } = context;
     const { remote, bundle, dir, expectedId } = globals;
     if (!remote && bundle === undefined) return fail("Name where to sync from: --remote <url> or --bundle <file>");
-    const opened = await openStore(dir, expectedId);
-    // `--full` also repairs a store that no longer opens, and then nothing in it can be relied on.
-    if (!opened.ok && !(values.full && opened.error.code === "CorruptProjection")) return opened;
-    const store = opened.ok ? opened.value : undefined;
+    const inspected = await inspectStore(dir, expectedId);
+    if (!inspected.ok) return inspected;
+    // `--full` also repairs a store whose header is damaged. Its log verified, so the new one still has to continue it.
+    if (inspected.value?.damage && !values.full) return inspected.value.damage;
+    const store = inspected.value?.store;
     const fingerprint = values["expect-fingerprint"];
     const evidence: Evidence = { requireCheckpoint: values["require-checkpoint"], ...(fingerprint !== undefined ? { expectedHeadFingerprint: fingerprint } : {}) };
     const wantsFull = values.full || !store;

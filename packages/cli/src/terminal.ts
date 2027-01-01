@@ -1,8 +1,9 @@
 /**
- * Characters that can move the cursor, restyle, hide, or visually reorder terminal text:
- * C0 and C1 controls, DEL, Unicode bidirectional controls, and line/paragraph separators.
+ * Characters that can move the cursor, restyle, hide, or visually reorder terminal text, or that do not show at all:
+ * C0 and C1 controls, DEL, line and paragraph separators, and every Unicode format character, such as
+ * bidirectional controls, zero-width characters, and tags.
  */
-const TERMINAL_UNSAFE_RE = /[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu;
+const TERMINAL_UNSAFE_RE = /[\p{Cc}\p{Cf}\p{Bidi_Control}\u2028\u2029]/gu;
 
 const SHORT_ESCAPES: Readonly<Record<string, string>> = {
   "\t": "\\t",
@@ -13,13 +14,9 @@ const SHORT_ESCAPES: Readonly<Record<string, string>> = {
 /** Makes one line of untrusted text safe to print by showing each unsafe character as a visible escape. */
 export function escapeTerminalLine(text: string): string {
   return text.replace(TERMINAL_UNSAFE_RE, (ch) => {
-    const code = ch.charCodeAt(0);
-    return (
-      SHORT_ESCAPES[ch] ??
-      (code <= 0xff
-        ? `\\x${code.toString(16).padStart(2, "0")}`
-        : `\\u${code.toString(16).padStart(4, "0")}`)
-    );
+    const code = ch.codePointAt(0)!;
+    const hex = code.toString(16);
+    return SHORT_ESCAPES[ch] ?? (code <= 0xff ? `\\x${hex.padStart(2, "0")}` : code <= 0xffff ? `\\u${hex.padStart(4, "0")}` : `\\u{${hex}}`);
   });
 }
 

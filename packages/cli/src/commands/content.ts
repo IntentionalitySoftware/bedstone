@@ -24,6 +24,7 @@ import {
 import { command, readPairs, type Values } from "../args.js";
 import type { Context } from "../context.js";
 import { readInput } from "../files.js";
+import { ALLOW_PRIVATE_KEYS, refusePrivateKey } from "../private-keys.js";
 import { resolveDigest, resolveDigests, type Repo } from "../repo.js";
 import { fail, reasonOf, type CliResult } from "../result.js";
 import { overlayFiles, scanDirectory } from "../tree.js";
@@ -41,9 +42,10 @@ const CONTENT = {
   entry: "list",
   "full-tree": "flag",
   delta: "flag",
+  ...ALLOW_PRIVATE_KEYS,
 } as const;
 const CONTENT_USAGE = `(--from <dir> | --file [<path>=]<file>... | --remove <path>... | --entry [<type>=]<file>...)
-       [--ref <name>] [--root <dir>] [--full-tree | --delta]`;
+       [--ref <name>] [--root <dir>] [--full-tree | --delta] [--allow-private-keys]`;
 
 type ContentValues = Values<typeof CONTENT>;
 type Blobs = ReadonlyMap<string, Uint8Array>;
@@ -86,13 +88,16 @@ async function writeTree(
   return ok(forced || difference.value.length < whole.value.length ? { treeDigest, treeDelta } : { treeDigest, tree });
 }
 
-async function readEntries(context: Context, specs: readonly string[]): Promise<CliResult<{ entries: readonly LogEntry[]; blobs: Blobs }>> {
+async function readEntries(context: Context, specs: readonly string[], allowPrivateKeys: boolean): Promise<CliResult<{ entries: readonly LogEntry[]; blobs: Blobs }>> {
   const entries: LogEntry[] = [];
   const blobs = new Map<string, Uint8Array>();
   for (const spec of specs) {
     const at = spec.indexOf("=");
-    const bytes = await readInput(context.io, at > 0 ? spec.slice(at + 1) : spec, "log entry");
+    const path = at > 0 ? spec.slice(at + 1) : spec;
+    const bytes = await readInput(context.io, path, "log entry");
     if (!bytes.ok) return bytes;
+    const refused = refusePrivateKey(resolve(context.io.cwd, path), bytes.value, allowPrivateKeys);
+    if (refused) return refused;
     const sha256 = await sha256Hex(bytes.value);
     blobs.set(sha256, bytes.value);
     entries.push({ sha256, size: bytes.value.length, ...(at > 0 ? { type: spec.slice(0, at) } : {}) });
@@ -119,7 +124,7 @@ async function readContent(
   const treeOptions = values.from !== undefined || values.file.length > 0 || values.remove !== undefined;
   if (established?.mode === "log") {
     if (treeOptions || values.entry.length === 0) return fail(`${ref} is a log ref: pass --entry [<type>=]<file>`);
-    const read = await readEntries(context, values.entry);
+    const read = await readEntries(context, values.entry, values["allow-private-keys"]);
     if (!read.ok) return read;
     const { entries, blobs } = read.value;
     const entriesDigest = await digestJson(entries);
@@ -129,15 +134,15 @@ async function readContent(
   if (!treeOptions) return fail("Name the content with --from <dir>, --file <file>, or --remove <path>");
   const base = resolveTree(repo.state, baseDigest!);
   if (!base.ok) return base;
-  const limit = repo.host ? MAX_REMOTE_BLOB_BYTES : undefined;
-  const whole = values.from !== undefined ? await scanDirectory(resolve(context.io.cwd, values.from), limit) : ok({ tree: base.value, blobs: new Map() as Blobs });
+  const scanOptions = { allowPrivateKeys: values["allow-private-keys"], ...(repo.host ? { maxFileBytes: MAX_REMOTE_BLOB_BYTES } : {}) };
+  const whole = values.from !== undefined ? await scanDirectory(resolve(context.io.cwd, values.from), scanOptions) : ok({ tree: base.value, blobs: new Map() as Blobs });
   if (!whole.ok) return whole;
   const overlaid = await overlayFiles(whole.value.tree, {
     files: values.file,
     removals: values.remove ?? [],
     root: resolve(context.io.cwd, values.root ?? "."),
     cwd: context.io.cwd,
-    maxFileBytes: limit,
+    ...scanOptions,
   });
   if (!overlaid.ok) return overlaid;
   const { tree } = overlaid.value;

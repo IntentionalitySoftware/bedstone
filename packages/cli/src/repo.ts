@@ -167,7 +167,14 @@ export async function answer<T>(
   render: (value: T) => readonly string[] = renderValue,
 ): Promise<CliResult<Output>> {
   const value = reader.repo ? await compute(reader.repo) : ((await reader.host.get(route.path, route.query)) as CliResult<T>);
-  return value.ok ? ok({ value: value.value, lines: render(inCanonicalOrder(value.value)) }) : value;
+  if (!value.ok) return value;
+  try {
+    return ok({ value: value.value, lines: render(inCanonicalOrder(value.value)) });
+  } catch (cause) {
+    // Only the members that commands compute with were checked. The text for people needs more of them.
+    if (reader.host && cause instanceof TypeError) return fail(`Unexpected response from GET ${route.path}`);
+    throw cause;
+  }
 }
 
 /** Orders the members of every object, so that text for people does not depend on who built the value. */

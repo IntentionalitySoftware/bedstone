@@ -2,9 +2,9 @@
 
 The command line for [Bedstone](https://bedstone.dev) v0.3: signed, verifiable artifact repositories.
 
-- **No dependencies** besides `@bedstone/core`. It runs on Node 24 or later and on Bun, with the WebCrypto that they ship.
+- **No dependencies** besides `@bedstone/core`. It runs on Node 24.7 or later and on Bun, with the WebCrypto that they ship.
 - **Canonical JSON** from every command with `--json`, errors included. A store, a bundle, and a host that hold the same log print the same bytes. Only `explain` names where it read from, in `basis.source`.
-- **Post-quantum keys by default.** `keygen` and `init` create ML-DSA-65 keys. Key files have mode `0600`, and no command sends or exports one.
+- **Post-quantum keys by default.** `keygen` and `init` create ML-DSA-65 keys. Key files have mode `0600`, and no command sends or exports one. A command that would add a file with a private key to a repository refuses, unless you pass `--allow-private-keys`. You get a warning when others can read a key file.
 - **Offline verification.** `bedstone verify` never uses the network.
 
 Version 0.3 does not read or write repositories, bundles, or key files of v0.2.
@@ -68,7 +68,7 @@ bedstone sign draft.json --key reviewer --out reviewer.sig.json
 bedstone submit draft.json --key founder --signature-file reviewer.sig.json
 ```
 
-The draft holds `webauthnChallenge`, the challenge for a passkey to sign.
+`sign` shows the digest, the repository, and the content of the draft before it signs. To sign only what you expect, pass `--expect-digest <digest>` or `--expected-id <repoId>`. The draft holds `webauthnChallenge`, the challenge for a passkey to sign.
 
 ### Hosts
 
@@ -84,6 +84,8 @@ bedstone sync --remote https://host.example/repos/demo --dir ./copy
 - Reads print the host's answer. With `--verify-remote` or `--expected-id <repoId>`, the CLI downloads the log, verifies it, and computes the answer itself.
 - Before a write, the CLI verifies the log and checks the artifact against it. The private key stays on your machine.
 - `sync` fetches only what follows the last position. The copy is read-only: write with `--remote`, then sync again.
+- A host that stops answering is given up after 30 seconds without data (`--timeout-ms`). An answer may have 64 MiB, and a bundle 1 GiB (`--max-response-bytes`). Redirects are not followed, so pass the address of the host itself.
+- `sync --full` repairs a damaged copy, and only from the repository that the copy held.
 - The URL can have a path prefix and query parameters, such as `https://example.com/gateway/request?token=...`. The CLI sends the parameters with every request and hides their values in its errors. If an endpoint sets the same parameter, the endpoint's value is used. URLs often end up in shell history and server logs, so prefer `BEDSTONE_TOKEN` for secrets.
 
 ### Checkpoints

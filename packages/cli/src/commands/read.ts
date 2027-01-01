@@ -445,7 +445,7 @@ export const diff = command({
     const tree = resolveTree(opened.value.state, from.value);
     if (!tree.ok) return tree;
     const workTree = resolve(context.io.cwd, values["work-tree"]);
-    const scanned = await scanDirectory(workTree);
+    const scanned = await scanDirectory(workTree, { allowPrivateKeys: true });
     if (!scanned.ok) return scanned;
     const found = diffTrees(tree.value, scanned.value.tree);
     return ok({ value: { from: from.value, workTree, ...found }, lines: [`${from.value} -> ${workTree}`, ...renderTreeChanges(found)] });

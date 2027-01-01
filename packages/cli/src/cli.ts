@@ -15,10 +15,13 @@ import { record } from "./commands/record.js";
 import { search } from "./commands/search.js";
 import { sign, submit } from "./commands/signing.js";
 import { createProcessIo, type CliIo, type CliRunResult, type Context, type Globals } from "./context.js";
+import { defined } from "./repo.js";
 import { Failed, reasonOf, type Failure, type Output } from "./result.js";
 import { escapeTerminalLine } from "./terminal.js";
 
 export const CLI_VERSION = "0.3.0";
+/** A longer timer fires at once. */
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 const GROUPS: Readonly<Record<string, Readonly<Record<string, Command>>>> = {
   "Keys and governance": {
@@ -58,6 +61,8 @@ const GLOBALS = {
   bundle: "text",
   remote: "text",
   token: "text",
+  "timeout-ms": "integer",
+  "max-response-bytes": "integer",
   "expected-id": "text",
   "verify-remote": "flag",
   help: "flag",
@@ -71,6 +76,8 @@ const GLOBAL_HELP = [
   "  --bundle <file>        Read from a bundle instead of the store (- for standard input)",
   "  --remote <url>         Use a host: the base URL of one repository, such as https://host/repos/<repo>",
   "  --token <token>        Access token for --remote (better: the BEDSTONE_TOKEN variable)",
+  "  --timeout-ms <ms>      Longest wait for an answer of --remote, and for each further part of it (default: 30000)",
+  "  --max-response-bytes <n>  Largest answer to take from --remote (default: 64 MiB, and 1 GiB for a bundle)",
   "  --verify-remote        Compute reads from a verified copy of the remote log",
   "  --expected-id <id>     Fail unless the repository is bedstone:<sha256>. Implies --verify-remote.",
   "  -h, --help             Show help. Works after a command too.",
@@ -111,7 +118,7 @@ function findCommand(argv: readonly string[]): Invocation {
   let at = 0;
   while (at < argv.length && argv[at]!.startsWith("-")) {
     const name = argv[at]!.slice(2);
-    at += Object.hasOwn(GLOBALS, name) && GLOBALS[name as keyof typeof GLOBALS] === "text" ? 2 : 1;
+    at += Object.hasOwn(GLOBALS, name) && GLOBALS[name as keyof typeof GLOBALS] !== "flag" ? 2 : 1;
   }
   const first = argv[at];
   if (first === undefined) return { name: "", command: undefined, args: argv };
@@ -193,7 +200,9 @@ export async function runCli(argv: readonly string[], overrides: Partial<CliIo> 
       return succeed({ value: { version: CLI_VERSION, commands: [...COMMANDS.keys()] }, lines: helpLines() });
     }
     if (!command) return refuse(unknownCommand(name));
-    const { bundle, remote, "expected-id": expectedId } = values;
+    const { bundle, remote, "expected-id": expectedId, "timeout-ms": timeoutMs, "max-response-bytes": maxResponseBytes } = values;
+    if (timeoutMs !== undefined && (timeoutMs < 1 || timeoutMs > MAX_TIMEOUT_MS)) return refuse(usageError(`--timeout-ms takes 1 to ${MAX_TIMEOUT_MS}`));
+    if (maxResponseBytes === 0) return refuse(usageError("--max-response-bytes takes an integer of at least 1"));
     if (bundle !== undefined && remote !== undefined) return refuse(usageError("--bundle and --remote exclude each other"));
     const token = values.token ?? io.env["BEDSTONE_TOKEN"];
     const globals: Globals = {
@@ -201,7 +210,7 @@ export async function runCli(argv: readonly string[], overrides: Partial<CliIo> 
       dir: resolve(io.cwd, values.dir ?? "."),
       verifyRemote: values["verify-remote"],
       ...(bundle !== undefined ? { bundle } : {}),
-      ...(remote !== undefined ? { remote: { url: remote, ...(token ? { token } : {}) } } : {}),
+      ...(remote !== undefined ? { remote: { url: remote, ...(token ? { token } : {}), ...defined({ timeoutMs, maxResponseBytes }) } } : {}),
       ...(expectedId !== undefined ? { expectedId } : {}),
     };
     const context: Context = { io, globals, warn: (line) => printLines([line], stderr) };

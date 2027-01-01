@@ -11,7 +11,7 @@ import {
   type Signer,
   type SoftwareKeyType,
 } from "@bedstone/core";
-import type { CliIo } from "./context.js";
+import type { CliIo, Context } from "./context.js";
 import { parseJsonObject, readInput, readRegularFile, writeFileAtomic } from "./files.js";
 import { fail, type CliResult } from "./result.js";
 
@@ -44,7 +44,13 @@ export function isKeyId(id: string): boolean {
   return KEY_ID.test(id);
 }
 
+/** No two IDs share a name. A key ID has no percent sign, so the encoding is its own. */
 export function keyFileName(id: string): string {
+  return `${id.replace(/[^A-Za-z0-9._-]/g, encodeURIComponent)}.json`;
+}
+
+/** The name that releases up to 0.3.0 gave the file. IDs could share one, so what is in the file decides. */
+function formerKeyFileName(id: string): string {
   return `${id.replace(/[^A-Za-z0-9._-]/g, "_")}.json`;
 }
 
@@ -106,7 +112,14 @@ export function materialOf({ type, publicKey, companion }: KeyFile): KeyMaterial
   return { type, publicKey, ...(companion ? { companion: { type: companion.type, publicKey: companion.publicKey } } : {}) };
 }
 
-export function saveKeyFile(path: string, file: KeyFile, overwrite: boolean): Promise<CliResult<string>> {
+/** Saves a key. Only a file with the same key ID is ever replaced, because a private key cannot be had again. */
+export async function saveKeyFile(path: string, file: KeyFile, overwrite: boolean): Promise<CliResult<string>> {
+  const label = `key file "${path}"`;
+  const existing = await readRegularFile(path, "key file");
+  const held = existing.ok && existing.value ? parseKeyFile(existing.value.bytes, label) : undefined;
+  if (held?.ok && held.value.id !== file.id) {
+    return fail(`The ${label} already holds the key "${held.value.id}". Save "${file.id}" under another name.`);
+  }
   return writeFileAtomic(path, `${JSON.stringify(file, null, 2)}\n`, { label: "key file", mode: 0o600, overwrite });
 }
 
@@ -170,16 +183,27 @@ function parseKeyFile(bytes: Uint8Array, label: string): CliResult<KeyFile> {
   return valid ? ok(file) : fail(`The ${label} is not a Bedstone v0.3 key file`);
 }
 
+/** Whether anyone besides its owner can open a file. Windows does not say so in the mode. */
+function isShared(mode: number): boolean {
+  return process.platform !== "win32" && (mode & 0o077) !== 0;
+}
+
 /** Finds a key by its ID in the store's key directory, or by the path of its file. */
-export async function readKeyFile(spec: string, keysDir: string, cwd: string): Promise<CliResult<KeyFile>> {
+export async function readKeyFile(spec: string, keysDir: string, { io: { cwd }, warn }: Context): Promise<CliResult<KeyFile>> {
   const isPath = spec.includes("/") || spec.endsWith(".json");
-  const candidates = isPath ? [resolve(cwd, spec)] : [join(keysDir, keyFileName(spec)), resolve(cwd, keyFileName(spec))];
+  const names = [...new Set([keyFileName(spec), formerKeyFileName(spec)])];
+  const candidates = isPath ? [resolve(cwd, spec)] : [keysDir, resolve(cwd)].flatMap((directory) => names.map((name) => join(directory, name)));
   for (const path of candidates) {
     const label = `key file "${path}"`;
     const file = await readRegularFile(path, "key file");
     if (!file.ok) return file;
     if (!file.value) continue;
     const key = parseKeyFile(file.value.bytes, label);
+    const isFormerName = !isPath && !path.endsWith(keyFileName(spec));
+    if (key.ok && isFormerName && key.value.id !== spec) continue;
+    if (key.ok && isShared(file.value.mode)) {
+      warn(`Warning: others on this machine can open the ${label}. Run \`chmod 600\` on it, and replace the key if someone may have read it.`);
+    }
     if (key.ok && !isPath && key.value.id !== spec) return fail(`The ${label} holds the key "${key.value.id}", not "${spec}"`);
     return key;
   }

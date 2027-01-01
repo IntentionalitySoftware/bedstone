@@ -134,7 +134,7 @@ export const policyAdmit = command({
     } else {
       const choice = chooseKey(values.type, values["hybrid-with"], values.companion);
       if (!choice.ok) return choice;
-      const file = values.generate ? await generateKeyFile(id, choice.value) : await readKeyFile(id, paths.keys, io.cwd);
+      const file = values.generate ? await generateKeyFile(id, choice.value) : await readKeyFile(id, paths.keys, context);
       if (!file.ok) return file;
       if (values.generate) generated = file.value;
       material = materialOf(file.value);

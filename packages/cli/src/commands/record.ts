@@ -1,4 +1,4 @@
-import { basename } from "node:path";
+import { basename, resolve } from "node:path";
 import {
   laneKey,
   ok,
@@ -11,7 +11,8 @@ import {
 } from "@bedstone/core";
 import { command } from "../args.js";
 import type { CliIo } from "../context.js";
-import { parseJsonObject, readInput, readJsonInput } from "../files.js";
+import { parseJsonObject, readInput } from "../files.js";
+import { ALLOW_PRIVATE_KEYS, refusePrivateKey } from "../private-keys.js";
 import { resolveDigest, resolveDigests } from "../repo.js";
 import { fail, type CliResult } from "../result.js";
 import { DELEGATED_SIGNING, SIGNING_USAGE, commonMembers, openForWrite, write, type ArtifactDraft } from "../write.js";
@@ -28,16 +29,19 @@ function readExternalTargets(items: readonly string[]): CliResult<readonly Exter
 }
 
 /** Reads a payload from a file, from standard input (`-`), or from JSON on the command line. */
-async function readPayload(io: CliIo, payload: string | undefined): Promise<CliResult<Readonly<Record<string, JsonValue>>>> {
+async function readPayload(io: CliIo, payload: string | undefined, allowPrivateKeys: boolean): Promise<CliResult<Readonly<Record<string, JsonValue>>>> {
   if (payload === undefined) return ok({});
-  return payload.trimStart().startsWith("{")
-    ? parseJsonObject(new TextEncoder().encode(payload), "payload")
-    : readJsonInput(io, payload, "payload");
+  const isInline = payload.trimStart().startsWith("{");
+  const bytes = isInline ? ok(new TextEncoder().encode(payload)) : await readInput(io, payload, "payload");
+  if (!bytes.ok) return bytes;
+  const refused = refusePrivateKey(isInline ? "--payload" : resolve(io.cwd, payload), bytes.value, allowPrivateKeys);
+  return refused ?? parseJsonObject(bytes.value, "payload");
 }
 
 async function readAttachments(
   io: CliIo,
   items: readonly string[],
+  allowPrivateKeys: boolean,
 ): Promise<CliResult<{ readonly attachments: readonly Attachment[]; readonly blobs: ReadonlyMap<string, Uint8Array> }>> {
   const attachments: Attachment[] = [];
   const blobs = new Map<string, Uint8Array>();
@@ -46,6 +50,8 @@ async function readAttachments(
     const path = at > 0 ? item.slice(at + 1) : item;
     const bytes = await readInput(io, path, "attachment");
     if (!bytes.ok) return bytes;
+    const refused = refusePrivateKey(resolve(io.cwd, path), bytes.value, allowPrivateKeys);
+    if (refused) return refused;
     const sha256 = await sha256Hex(bytes.value);
     blobs.set(sha256, bytes.value);
     attachments.push({ sha256, size: bytes.value.length, name: at > 0 ? item.slice(0, at) : basename(path) });
@@ -57,7 +63,7 @@ export const record = command({
   summary: "Append a signed record: a note, an alert, a tag, a receipt",
   usage: `record --topic <topic> [--payload <file|json>] [--schema <name>] [--series <series> [--prev <digest>]]
        [--target <digest>]... [--external-target <repoId>/<digest>]... [--ephemeral]
-       [--attach [<name>=]<file>]... [--delegation <digest>] ${SIGNING_USAGE}`,
+       [--attach [<name>=]<file>]... [--allow-private-keys] [--delegation <digest>] ${SIGNING_USAGE}`,
   options: {
     ...DELEGATED_SIGNING,
     topic: "text",
@@ -69,16 +75,17 @@ export const record = command({
     "external-target": "csv",
     ephemeral: "flag",
     attach: "list",
+    ...ALLOW_PRIVATE_KEYS,
   },
   async run(context, values, positionals) {
     if (positionals.length > 0) return fail("record takes no arguments, only options");
     const { topic, series, schema } = values;
     if (topic === undefined) return fail("Name the topic of the record with --topic");
-    const payload = await readPayload(context.io, values.payload);
+    const payload = await readPayload(context.io, values.payload, values["allow-private-keys"]);
     if (!payload.ok) return payload;
     const external = readExternalTargets(values["external-target"] ?? []);
     if (!external.ok) return external;
-    const attached = await readAttachments(context.io, values.attach);
+    const attached = await readAttachments(context.io, values.attach, values["allow-private-keys"]);
     if (!attached.ok) return attached;
     const opened = await openForWrite(context);
     if (!opened.ok) return opened;

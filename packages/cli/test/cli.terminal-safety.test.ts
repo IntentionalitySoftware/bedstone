@@ -144,13 +144,14 @@ describe("terminal output cannot be forged by signed text", () => {
     expect(stderr).not.toMatch(UNSAFE);
   });
 
-  it("escapes every control and bidirectional character and leaves other text alone", () => {
+  it("escapes every control, bidirectional, and format character and leaves other text alone", () => {
     for (let code = 0; code <= 0xffff; code++) {
       if (code >= 0xd800 && code <= 0xdfff) continue;
       const ch = String.fromCharCode(code);
-      const mustEscape = code === 0x0a || UNSAFE.test(ch);
+      const mustEscape = code === 0x0a || UNSAFE.test(ch) || /\p{Cf}/u.test(ch);
       expect(escapeTerminalLine(ch) !== ch, code.toString(16)).toBe(mustEscape);
     }
+    expect(escapeTerminalLine("a\u200bb\ufeffc\u{e0041}d\u00ade\u0085")).toBe("a\\u200bb\\ufeffc\\u{e0041}d\\xade\\x85");
     expect(escapeTerminalText(`naïve 😀 "q" \\ ${ESC}\nnext`)).toBe('naïve 😀 "q" \\ \\x1b\nnext');
   });
 });

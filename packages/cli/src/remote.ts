@@ -14,11 +14,21 @@ import {
 } from "@bedstone/core";
 import type { CliIo } from "./context.js";
 import { Failed, fail, reasonOf, type CliResult, type Failure } from "./result.js";
+import { isAnswerTo } from "./shapes.js";
 
 export interface RemoteConfig {
   readonly url: string;
   readonly token?: string;
+  /** The longest wait for an answer, and then for each further part of it. */
+  readonly timeoutMs?: number;
+  /** The most bytes one answer may have. */
+  readonly maxResponseBytes?: number;
 }
+
+export const DEFAULT_TIMEOUT_MS = 30_000;
+/** Above what a host holds in memory for one answer by default (§21.6), and above its largest blob. */
+const MAX_ANSWER_BYTES = 67_108_864;
+const MAX_BUNDLE_BYTES = 1_073_741_824;
 
 export type Query = Readonly<Record<string, string | number | boolean | undefined>>;
 
@@ -121,6 +131,33 @@ export function encodePath(path: string): string {
   return path.split("/").map(encodeURIComponent).join("/");
 }
 
+/** Bounds how long each step of one request may take, and ends the request when a step takes longer. */
+class Patience {
+  private readonly controller = new AbortController();
+
+  constructor(private readonly timeoutMs: number) {}
+
+  get signal(): AbortSignal {
+    return this.controller.signal;
+  }
+
+  async wait<T>(step: Promise<T>): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const reason = new Error(`nothing arrived for ${this.timeoutMs} ms (--timeout-ms)`);
+        reject(reason);
+        this.controller.abort(reason);
+      }, this.timeoutMs);
+    });
+    try {
+      return await Promise.race([step, late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
 /** The HTTP interface of a host (§21.1), under the base URL of one repository. */
 export class RemoteHost {
   /** Blobs are fetched one at a time, when something reads them. */
@@ -146,7 +183,9 @@ export class RemoteHost {
   /** The value of a JSON route. */
   async get(path: string, query: Query = {}): Promise<CliResult<JsonValue>> {
     const sent = await this.send("GET", path, query);
-    return sent.ok ? this.readEnvelope("GET", sent.value) : sent;
+    if (!sent.ok) return sent;
+    const value = await this.readEnvelope("GET", sent.value);
+    return !value.ok || isAnswerTo(path, value.value) ? value : unexpectedAnswer("GET", sent.value.label);
   }
 
   async post(path: string, body: string): Promise<CliResult<JsonValue>> {
@@ -160,8 +199,8 @@ export class RemoteHost {
   async getBytes(path: string, query: Query = {}): Promise<CliResult<Uint8Array>> {
     const sent = await this.send("GET", path, query);
     if (!sent.ok) return sent;
-    const { response, label } = sent.value;
-    const bytes = await this.readBody(response, label);
+    const { response } = sent.value;
+    const bytes = await this.readBody(sent.value, path === "/bundle" ? MAX_BUNDLE_BYTES : MAX_ANSWER_BYTES);
     return bytes.ok && !response.ok ? this.refusal("GET", sent.value, bytes.value) : bytes;
   }
 
@@ -186,6 +225,7 @@ export class RemoteHost {
       const status = sent.ok ? sent.value.response.status : 0;
       const transient = status === 0 || status === 408 || status === 429 || status >= 500;
       if (transient && attempt < UPLOAD_ATTEMPTS) {
+        if (sent.ok) void sent.value.response.body?.cancel().catch(() => undefined);
         await new Promise((resolve) => setTimeout(resolve, UPLOAD_BACKOFF_MS * attempt));
         continue;
       }
@@ -220,25 +260,53 @@ export class RemoteHost {
     const headers: Record<string, string> = {};
     if (this.config.token) headers["Authorization"] = `Bearer ${this.config.token}`;
     if (payload) headers["Content-Type"] = payload.type;
+    const patience = new Patience(this.config.timeoutMs ?? DEFAULT_TIMEOUT_MS);
     try {
-      const response = await this.io.fetch(url, { method, headers, ...(payload ? { body: payload.body } : {}) });
-      return ok({ response, label });
+      const response = await patience.wait(
+        this.io.fetch(url, { method, headers, redirect: "manual", signal: patience.signal, ...(payload ? { body: payload.body } : {}) }),
+      );
+      if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+        void response.body?.cancel().catch(() => undefined);
+        return fail(`"${label}" redirects elsewhere (HTTP ${response.status}). Redirects are not followed: pass the address of the host itself to --remote.`);
+      }
+      return ok({ response, label, patience });
     } catch (cause) {
       return fail(`Failed to reach the remote endpoint "${label}": ${this.redact(reasonOf(cause))}`);
     }
   }
 
-  private async readBody(response: Response, label: string): Promise<CliResult<Uint8Array>> {
+  private async readBody({ response, label, patience }: Sent, defaultMax: number): Promise<CliResult<Uint8Array>> {
+    const max = this.config.maxResponseBytes ?? defaultMax;
+    const reader = response.body?.getReader();
+    if (!reader) return ok(new Uint8Array());
+    const tooLarge = (): { readonly ok: false; readonly error: Failure } => {
+      void reader.cancel().catch(() => undefined);
+      return fail(`The response of "${label}" has more than ${max} bytes. Raise --max-response-bytes if you expect that.`);
+    };
+    if (Number(response.headers.get("content-length") ?? 0) > max) return tooLarge();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
     try {
-      return ok(new Uint8Array(await response.arrayBuffer()));
+      for (let part = await patience.wait(reader.read()); !part.done; part = await patience.wait(reader.read())) {
+        total += part.value.length;
+        if (total > max) return tooLarge();
+        chunks.push(part.value);
+      }
     } catch (cause) {
       return fail(`The response of "${label}" ended early: ${this.redact(reasonOf(cause))}`);
     }
+    const body = new Uint8Array(total);
+    let at = 0;
+    for (const chunk of chunks) {
+      body.set(chunk, at);
+      at += chunk.length;
+    }
+    return ok(body);
   }
 
   private async readEnvelope(method: string, sent: Sent): Promise<CliResult<JsonValue>> {
-    const { response, label } = sent;
-    const body = await this.readBody(response, label);
+    const { response } = sent;
+    const body = await this.readBody(sent, MAX_ANSWER_BYTES);
     if (!body.ok) return body;
     const envelope = parseBody(body.value);
     if (response.ok && isObject(envelope) && envelope["ok"] === true && "value" in envelope) {
@@ -255,7 +323,7 @@ export class RemoteHost {
       return err(this.redact(error) as unknown as BedstoneError);
     }
     return response.ok
-      ? fail(`Unexpected response from ${method} ${label}`)
+      ? unexpectedAnswer(method, label)
       : fail(`Remote ${method} ${label} failed with HTTP ${response.status}`);
   }
 
@@ -272,6 +340,11 @@ export class RemoteHost {
 interface Sent {
   readonly response: Response;
   readonly label: string;
+  readonly patience: Patience;
+}
+
+function unexpectedAnswer(method: string, label: string): { readonly ok: false; readonly error: Failure } {
+  return fail(`Unexpected response from ${method} ${label}`);
 }
 
 function parseBody(body: Uint8Array): unknown {

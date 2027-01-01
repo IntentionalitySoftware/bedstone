@@ -91,7 +91,7 @@ export const delegateIssue = command({
       const { credentialId: _, ...rest } = key.value;
       material = rest;
     } else {
-      const file = await readKeyFile(delegateKeyId, paths.keys, io.cwd);
+      const file = await readKeyFile(delegateKeyId, paths.keys, context);
       if (!file.ok) return file;
       material = materialOf(file.value);
     }

@@ -63,7 +63,7 @@ export async function loadKeys(context: Context, specs: readonly string[]): Prom
   const { dir } = context.globals;
   const keys: SigningKey[] = [];
   for (const spec of specs) {
-    const file = await readKeyFile(spec, keysDirectory(dir), context.io.cwd);
+    const file = await readKeyFile(spec, keysDirectory(dir), context);
     const key = file.ok ? await loadSigningKey(file.value) : file;
     if (!key.ok) return key;
     keys.push(key.value);

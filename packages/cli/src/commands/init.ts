@@ -13,6 +13,7 @@ import {
 } from "@bedstone/core";
 import { command, readPairs } from "../args.js";
 import { chooseKey, generateKeyFile, keyFileName, loadSigningKey, readKeyFile, saveKeyFile } from "../keys.js";
+import { ALLOW_PRIVATE_KEYS } from "../private-keys.js";
 import { openHost } from "../repo.js";
 import { fail } from "../result.js";
 import { blobsOf, ensureStoreDirectories, newLogId, openStore, saveBlobs, storePaths, writeConfig, writeStore } from "../store.js";
@@ -42,6 +43,7 @@ export const init = command({
     key: "text",
     roles: "csv",
     "initial-dir": "text",
+    ...ALLOW_PRIVATE_KEYS,
     quorum: "integer",
     "distinct-from-author": "flag",
     metadata: "list",
@@ -70,13 +72,13 @@ export const init = command({
     if (!ready.ok) return ready;
     const file =
       values.key !== undefined
-        ? await readKeyFile(values.key, paths.keys, io.cwd)
+        ? await readKeyFile(values.key, paths.keys, context)
         : await generateKeyFile(values["key-id"] ?? "founder", choice.value);
     if (!file.ok) return file;
     const key = await loadSigningKey(file.value);
     if (!key.ok) return key;
 
-    const scanned = values["initial-dir"] !== undefined ? await scanDirectory(resolve(io.cwd, values["initial-dir"])) : undefined;
+    const scanned = values["initial-dir"] !== undefined ? await scanDirectory(resolve(io.cwd, values["initial-dir"]), { allowPrivateKeys: values["allow-private-keys"] }) : undefined;
     if (scanned && !scanned.ok) return scanned;
     const { tree, blobs } = scanned?.value ?? { tree: {}, blobs: new Map<string, Uint8Array>() };
     const treeDigest = await digestJson(tree);

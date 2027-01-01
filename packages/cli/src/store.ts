@@ -1,4 +1,4 @@
-import { lstat, mkdir, open } from "node:fs/promises";
+import { chmod, lstat, mkdir, open } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import {
   bytesToHex,
@@ -20,7 +20,7 @@ import {
   type VerifiedEntry,
 } from "@bedstone/core";
 import { parseJsonObject, readRegularFile, writeFileAtomic } from "./files.js";
-import { Failed, errnoOf, fail, reasonOf, type CliResult } from "./result.js";
+import { Failed, errnoOf, fail, reasonOf, type CliResult, type Failure } from "./result.js";
 
 export const STORE_DIR = ".bedstone";
 
@@ -94,6 +94,8 @@ async function ensureDirectory(path: string, mode?: number): Promise<CliResult<v
   }
   try {
     await mkdir(path, { recursive: true, ...(mode !== undefined ? { mode } : {}) });
+    // A directory that was there before keeps its mode otherwise.
+    if (mode !== undefined) await chmod(path, mode);
     return ok(undefined);
   } catch (cause) {
     return fail(`Cannot create the directory "${path}": ${reasonOf(cause)}`);
@@ -154,8 +156,20 @@ function readLog(text: string, path: string): CliResult<{ readonly header: Store
   });
 }
 
+/** A store whose log verifies. `damage` says what is wrong when the header does not match the log. */
+export interface InspectedStore {
+  readonly store: OpenStore;
+  readonly damage?: { readonly ok: false; readonly error: Failure };
+}
+
 /** Opens and verifies a store. Returns undefined when the directory has none. */
 export async function openStore(dir: string, expectedId?: string): Promise<CliResult<OpenStore | undefined>> {
+  const inspected = await inspectStore(dir, expectedId);
+  return inspected.ok ? (inspected.value?.damage ?? ok(inspected.value?.store)) : inspected;
+}
+
+/** Like `openStore`, for a caller that replaces a damaged store and still has to know which repository it held. */
+export async function inspectStore(dir: string, expectedId?: string): Promise<CliResult<InspectedStore | undefined>> {
   const paths = storePaths(dir);
   const file = await readRegularFile(paths.log, "log");
   if (!file.ok) return file;
@@ -173,10 +187,7 @@ export async function openStore(dir: string, expectedId?: string): Promise<CliRe
   const intact =
     header.repoId === state.repoId &&
     (!mirror || (last <= header.lastSeq && computeStateFingerprint(state).stateFingerprint === stateFingerprint));
-  if (!intact) {
-    return { ok: false, error: { code: "CorruptProjection", message: `The log "${paths.log}" does not match its header. Run \`bedstone sync --full\`.` } };
-  }
-  return ok({
+  const store: OpenStore = {
     paths,
     state,
     logId,
@@ -186,7 +197,10 @@ export async function openStore(dir: string, expectedId?: string): Promise<CliRe
     blobs: new BlobDirectory(paths.blobs),
     logBytes: file.value.bytes.length,
     ...(pinnedCheckpoint ? { pinnedCheckpoint } : {}),
-  });
+  };
+  if (intact) return ok({ store });
+  const message = `The log "${paths.log}" does not match its header. Run \`bedstone sync --full\`.`;
+  return ok({ store, damage: { ok: false, error: { code: "CorruptProjection", message } } });
 }
 
 export function newLogId(): string {

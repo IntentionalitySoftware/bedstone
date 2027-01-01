@@ -103,7 +103,8 @@ describe("the conformance suite through the command line", () => {
     for (const { id, fixture, input, expected } of vectors.filter(({ category }) => category === "verify")) {
       const evidence = "requireCheckpoint" in input ? "--require-checkpoint" : "--allow-missing-checkpoint";
       const bundle = fileURLToPath(new URL(fixture, SUITE));
-      const { exitCode, json, stdout } = await work.run(["verify", bundle, evidence, "--json"]);
+      const expectedId = "expectedId" in input ? ["--expected-id", input["expectedId"]!] : [];
+      const { exitCode, json, stdout } = await work.run(["verify", bundle, evidence, ...expectedId, "--json"]);
       const actual = exitCode === 0 ? undefined : (json as { error: { code: string } }).error.code;
       expect(actual, `${id}\n${stdout}`).toBe(expected.errorCode);
     }
