@@ -235,7 +235,7 @@ BEDSTONE_EDGE_BLOB_CACHE = "true"`;
           <tr>
             <td><code>BEDSTONE_EDGE_BLOB_CACHE</code></td>
             <td>Variable</td>
-            <td><code>"true"</code> keeps files from R2 in the cache of the data center. Each request is still authorized first. Off by default.</td>
+            <td><code>"true"</code> keeps files from R2 in the cache of the data center for up to a day. Each request is still authorized first. Off by default.</td>
           </tr>
           <tr>
             <td><code>BEDSTONE_EVENTS</code></td>
@@ -256,10 +256,10 @@ BEDSTONE_EDGE_BLOB_CACHE = "true"`;
   <section class="guide-section" id="operations">
     <h2>Running it</h2>
     <ul>
-      <li><strong>Names:</strong> a repository lives at <code>/repos/&lt;name&gt;/</code>, where the name is its ID or an alias of lowercase letters, digits, and hyphens. It answers only to the name it was created with.</li>
-      <li><strong>Cleanup:</strong> expired stages that nothing permanent refers to are collected on a schedule. No fingerprint changes.</li>
+      <li><strong>Names:</strong> a repository lives at <code>/repos/&lt;name&gt;/</code>, where the name is its ID or an alias of lowercase letters, digits, and hyphens. One created under an alias <a href="/architecture/#names">answers to its ID too</a>, and the host holds each repository once.</li>
+      <li><strong>Cleanup:</strong> expired stages are collected on a schedule, once nothing permanent and no unexpired stage refers to them. No fingerprint changes.</li>
       <li><strong>Repair:</strong> <code>POST /verify-and-rebuild</code> verifies the log and rebuilds every derived table and the search index from it.</li>
-      <li><strong>Erasure:</strong> <code>POST /erase</code> removes a repository from this host for good. Cloudflare keeps point-in-time recovery data of a Durable Object for up to 30 days, and the host cannot clear it.</li>
+      <li><strong>Erasure:</strong> <code>POST /erase</code> removes a repository from this host for good. Cloudflare keeps point-in-time recovery data of a Durable Object for up to 30 days, and the host cannot clear it. Copies in the edge cache are never served again. Those in the data center that ran the erasure are deleted, and the others expire within a day.</li>
     </ul>
   </section>
 

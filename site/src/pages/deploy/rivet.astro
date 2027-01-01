@@ -13,6 +13,7 @@ const toc = [
   { id: "cli", label: "Use the CLI" },
   { id: "storage", label: "Large files & outbox" },
   { id: "options", label: "Options" },
+  { id: "waking-up", label: "Waking up" },
   { id: "operations", label: "Running it" },
 ];
 
@@ -115,6 +116,12 @@ const actionRows = [
   ["exportBundle, getCheckpoint, getCheckpoints", "GET /bundle, GET /checkpoint, GET /checkpoints"],
   ["getHealth, getResources, getTelemetry", "GET /health, GET /resources, GET /telemetry"],
   ["gcStages, verifyAndRebuild, createToken, erase", "POST /gc-stages, POST /verify-and-rebuild, POST /tokens, POST /erase"],
+] as const;
+
+const wakeRows = [
+  ["501", "51 ms", "525 ms"],
+  ["2,001", "156 ms", "1,854 ms"],
+  ["8,001", "356 ms", "6,493 ms"],
 ] as const;
 
 const codeList = (text: string) => text.split(", ");
@@ -301,6 +308,41 @@ const codeList = (text: string) => text.split(", ");
         </tbody>
       </table>
     </div>
+  </section>
+
+  <section class="guide-section" id="waking-up">
+    <h2>Waking up</h2>
+    <p>
+      An actor that wakes reads its whole log from SQLite. It skips the signatures if a marker in the
+      database shows that the same version of the package has already verified exactly these rows.
+      Otherwise it verifies the log in full. The time from a request to a sleeping actor until its
+      answer, on one development machine with Ed25519 signatures and two files per tree:
+    </p>
+    <div class="guide-table-wrap">
+      <table class="guide-table">
+        <thead>
+          <tr>
+            <th>Artifacts</th>
+            <th>With the marker</th>
+            <th>Full verification</th>
+          </tr>
+        </thead>
+        <tbody>
+          {wakeRows.map(([artifacts, marked, full]) => (
+            <tr>
+              <td>{artifacts}</td>
+              <td>{marked}</td>
+              <td>{full}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+    <ul>
+      <li>Both grow with the log. Post-quantum signatures and large trees make them slower.</li>
+      <li>The first wake after an upgrade verifies in full. Measure it before you upgrade a repository with hundreds of thousands of artifacts, because RivetKit ends an action after 300 seconds.</li>
+      <li>The marker finds damage and does not stop someone who can write to the database. To check a host you do not trust, export a bundle and verify it elsewhere.</li>
+    </ul>
   </section>
 
   <section class="guide-section" id="operations">

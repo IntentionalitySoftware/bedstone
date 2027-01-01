@@ -41,12 +41,12 @@ const routes = [
       ["GET /fingerprint", "read", "{ fingerprint, logId, atSeq }, now or at an earlier position with atSeq"],
       ["GET /state", "read", "Permanent state: refs, active policy, series, fingerprint"],
       ["GET /refs", "read", "{ activePolicyDigest, refs }"],
-      ["GET /stages", "read", "Stages that have not landed: targetRef, authorKeyId, delegation, status, afterSeq, includeManifest"],
+      ["GET /stages", "read", "Stages that have not landed: targetRef, authorKeyId, delegation, status, afterSeq, limit, includeManifest"],
       ["GET /stages/:digest/gates", "read", "Approval gates of one stage, at asOfMs"],
       ["GET /timeline", "read", "Artifacts in log order: ref, kind, topic, series, authorKeyId, targetDigest, externalTarget, sinceSeq, beforeSeq, order"],
-      ["GET /diff", "read", "Files that differ between from and to. With content=true, what changed inside them."],
+      ["GET /diff", "read", "Files that differ between from and to. With content=true, what changed inside them, up to maxChanges, maxJsonBytes, and maxTextPatchBytes."],
       ["GET /blame", "read", "Who introduced a path, or the entries from start to end"],
-      ["GET /explain", "read", "What an artifact is and where it stands, by digest or ref"],
+      ["GET /explain", "read", "What an artifact is and where it stands, by digest or ref. Takes the same three bounds as GET /diff."],
       ["GET /search", "read", "Full-text search: q, ref or digest, pathPrefix, kinds, limit"],
     ],
   },
@@ -65,7 +65,7 @@ const routes = [
       ["GET /resources", "read", "Capabilities, budgets in force, and usage"],
       ["GET /telemetry", "telemetry", "Counters of reads, writes, and refusals by time window"],
       ["GET /repos", "read", "Repositories that the caller may read, on a host with several"],
-      ["POST /tokens", "admin", "Issue an access token for this repository"],
+      ["POST /tokens", "admin", "Issue an access token for this repository, once it exists"],
       ["POST /gc-stages", "admin", "Collect expired stages now"],
       ["POST /verify-and-rebuild", "admin", "Verify the log and rebuild everything derived from it"],
       ["POST /erase", "admin", "Remove the repository from this host for good"],
@@ -204,7 +204,8 @@ const eventCode = `{
     <h2>HTTP API</h2>
     <p>
       Routes are relative to one repository, which is <code>/repos/&lt;name&gt;</code> on the
-      Cloudflare host. <code>GET /health</code> and <code>GET /repos</code> are at the root.
+      Cloudflare host. <code>GET /repos</code> is at the root there, and so are
+      <code>GET /health</code> and <code>GET /resources</code>, which every repository serves too.
       Responses are <code>&#123; "ok": true, "value": … &#125;</code> or
       <code>&#123; "ok": false, "error": … &#125;</code>, except for file bytes and bundles.
     </p>
@@ -250,6 +251,7 @@ const eventCode = `{
     <ul>
       <li>A page holds up to 256 files with contents, or 1,000 without. <code>nextCursor</code> is present when more follow.</li>
       <li>If <code>main</code> moves between two pages, the second answers <code>CursorStale</code>. For a stable listing, read the first page by <code>ref</code> and the rest by the <code>digest</code> it returned.</li>
+      <li><code>GET /stages</code> looks at up to 1,000 stages for each request, so a page can be short or even empty while more follow. Continue with <code>afterSeq</code> set to <code>nextAfterSeq</code> until the answer has none.</li>
       <li>Search covers files stored in the database. <code>partial: true</code> says that some file in the tree could not be searched.</li>
     </ul>
   </section>
@@ -331,9 +333,20 @@ const eventCode = `{
     <CodeBlock label="A token for one agent run" code={tokenSnippet} />
     <p style="margin-top: 20px;">
       <code>issueTokenEd25519</code> signs with a private key instead, and the host then needs only
-      the public key. On Rivet, <code>createToken</code> covers both. To create a repository, a token
-      must name it by <code>repoKey</code>, because the ID does not exist yet.
-      <code>POST /tokens</code> never issues an <code>admin</code> token.
+      the public key. On Rivet, <code>createToken</code> covers both.
+    </p>
+    <ul>
+      <li><strong>Before the repository exists,</strong> a token must name it by <code>repoKey</code>, unless it is created on Cloudflare under its own ID. If the token also has a <code>repoId</code>, only the inception with that ID is accepted.</li>
+      <li><strong><code>POST /tokens</code></strong> answers <code>NotFound</code> until the repository exists, so issue the first token yourself. Its tokens last an hour unless you pass <code>ttlMs</code>, and never have the <code>admin</code> scope.</li>
+    </ul>
+    <h3 id="names">Aliases and repository IDs</h3>
+    <p>
+      On Cloudflare, a repository created under an alias such as <code>my-repo</code> also answers to
+      its ID, <code>bedstone:&lt;digest&gt;</code>, in paths and in tokens. Both lead to the same
+      log. The host holds each repository once: creating it again under another name is refused with
+      <code>DuplicateArtifact</code> (409), and erasing it under one name erases it under both. On
+      Rivet, a repository is the actor with its key, and its tokens can name it by
+      <code>repoKey</code> or by ID.
     </p>
   </section>
 
@@ -363,11 +376,21 @@ const eventCode = `{
           <tr><td><code>defaultStageRetentionMs</code></td><td>30 days</td><td>When a stage without a lifetime may be collected</td></tr>
           <tr><td><code>repoMaxWritesPerWindow</code></td><td>10,000 per minute</td><td>Writes to one repository</td></tr>
           <tr><td><code>operatingStorageBudgetBytes</code></td><td>8 GB</td><td>Size of the database</td></tr>
+          <tr><td><code>maxInFlightBytes</code></td><td>48 MiB</td><td>Requests, answers, and the files read to compute them, held in memory at one time</td></tr>
+          <tr><td><code>maxDiffChanges</code></td><td>10,000</td><td>The largest <code>maxChanges</code> that a request may ask for</td></tr>
+          <tr><td><code>maxDiffJsonBytes</code></td><td>1 MiB</td><td>The largest <code>maxJsonBytes</code></td></tr>
+          <tr><td><code>maxDiffPatchBytes</code></td><td>1 MiB</td><td>The largest <code>maxTextPatchBytes</code></td></tr>
           <tr><td><code>checkpointIntervalMs</code></td><td>1 second</td><td>Least time between two checkpoints</td></tr>
         </tbody>
       </table>
     </div>
     <p style="margin-top: 20px;">
+      The three <code>maxDiff</code> budgets are ceilings for <code>GET /diff?content=true</code> and
+      <code>GET /explain</code>. A request for more is refused with <code>PayloadTooLarge</code> and
+      never quietly cut down. Without bounds, an answer covers 256 changes, and shows what changed inside
+      JSON files up to 64 KiB and other text files up to 16 KiB.
+    </p>
+    <p>
       Set them with <code>BEDSTONE_RESOURCE_LIMITS</code> on Cloudflare and
       <code>resourceLimits</code> on Rivet. An unknown or malformed value stops the host instead of
       falling back to a default. <code>GET /resources</code> reports every budget in force, the
@@ -394,7 +417,8 @@ const eventCode = `{
   <section class="guide-section" id="operations">
     <h2>Operations</h2>
     <ul>
-      <li><strong>Collection</strong> removes expired stages that nothing permanent refers to, with their approvals and ephemeral records. The host answers <code>StageCollected</code> (410) for them from then on, and no fingerprint changes.</li>
+      <li><strong>Collection</strong> removes expired stages that nothing permanent refers to, with their approvals and ephemeral records. An expired stage waits as long as an unexpired one integrates it, so nobody's merged proposal disappears because one of its sources ran out. The host answers <code>StageCollected</code> (410) for them from then on, and no fingerprint changes.</li>
+      <li><strong>Waking up:</strong> a Rivet actor reads its log again when it wakes, and does not verify what it has verified before. <a href="/deploy/rivet/#waking-up">How long that takes</a> depends on the length of the log.</li>
       <li><strong>Rebuild</strong> verifies the log and its files, writes every derived table again, and names those it had to repair. It changes nothing when the log itself is damaged.</li>
       <li><strong>Erasure</strong> removes the whole repository from one host and keeps only its ID and the time. Replicas and exported bundles are not affected. There is no way to erase a single artifact, because the rest would no longer verify.</li>
     </ul>

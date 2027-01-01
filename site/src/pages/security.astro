@@ -161,7 +161,8 @@ bedstone policy admit ci-issuer-2 --roles steward --generate`;
       For important decisions, use a local client. <code>bedstone explain</code> and
       <code>bedstone changes</code> with <code>--verify-remote</code> compute the change from a log
       they verified, and <code>bedstone approve</code> signs the digest they computed. A draft from
-      <code>--prepare</code> lets a second person check and sign the same artifact on another machine.
+      <code>--prepare</code> lets a second person check and sign the same artifact on another machine, and
+      <code>bedstone sign</code> shows it to them first.
     </p>
   </section>
 
@@ -181,9 +182,9 @@ bedstone policy admit ci-issuer-2 --roles steward --generate`;
     <ul>
       <li><strong>Access tokens</strong> limit who may use a host and never stand in for a signature. Give each caller its own, with the fewest <a href="/architecture/#access-tokens">scopes</a>.</li>
       <li><strong>Cloudflare Workers</strong> need the <code>webcrypto_modern_algorithms</code> flag. Without it the host refuses ML-DSA-65 artifacts. It never skips a signature that it cannot check.</li>
-      <li><strong>Text in artifacts is untrusted.</strong> The CLI escapes control characters before it prints. Do the same wherever you show summaries, comments, or search results, and do not let an agent treat them as instructions.</li>
+      <li><strong>Text in artifacts is untrusted.</strong> In its text output, the CLI escapes control characters and invisible ones. With <code>--json</code> it prints the exact bytes. Do the same wherever you show summaries, comments, or search results, and do not let an agent treat them as instructions.</li>
       <li><strong>A verifier given to <code>setCryptoProvider</code></strong> decides whether signatures are valid. Use one you trust.</li>
-      <li><strong>Erasure</strong> removes a repository from one host. It does not reach exported bundles, replicas, or the platform's backups, which Cloudflare keeps for up to 30 days.</li>
+      <li><strong>Erasure</strong> removes a repository from one host. It does not reach exported bundles, replicas, or the platform's backups, which Cloudflare keeps for up to 30 days. Copies in Cloudflare's optional edge cache are never served again, and the last ones expire within a day.</li>
     </ul>
   </section>
 

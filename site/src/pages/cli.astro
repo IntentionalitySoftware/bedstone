@@ -24,6 +24,8 @@ const globalOptions = [
   ["--bundle <file>", "Read from a bundle instead of the store. Use - for standard input."],
   ["--remote <url>", "Use a host: the base URL of one repository, such as https://host/repos/my-repo."],
   ["--token <token>", "Access token for --remote. Prefer the BEDSTONE_TOKEN variable, which stays out of shell history."],
+  ["--timeout-ms <ms>", "Longest wait for an answer of --remote, and for each further part of it. Default: 30000."],
+  ["--max-response-bytes <n>", "Largest answer to take from --remote. Default: 64 MiB, and 1 GiB for a bundle."],
   ["--verify-remote", "Compute reads from a verified copy of the remote log instead of taking the host's answer."],
   ["--expected-id <id>", "Fail unless the repository has this ID. Implies --verify-remote."],
 ] as const;
@@ -123,11 +125,12 @@ echo '<html>passed</html>' > report.html
 bedstone record --topic receipt --schema example.test-report.v1 \
   --payload '{"suite":"integration","passed":412}' --attach report.html`;
 
-const signCode = String.raw`# 1. The author names every signer and writes a draft
+const signCode = String.raw`# 1. The author names every signer, writes a draft, and tells the others its digest
 bedstone promote "$STAGE" --key founder --signer release-bot --prepare draft.json
+DIGEST=$(jq -r .digest draft.json)
 
 # 2. The other signer checks and signs it, on their own machine
-bedstone sign draft.json --key release-bot --out release-bot.sig.json
+bedstone sign draft.json --key release-bot --expect-digest "$DIGEST" --out release-bot.sig.json
 
 # 3. The author adds both signatures and appends the artifact
 bedstone submit draft.json --key founder --signature-file release-bot.sig.json`;
@@ -235,8 +238,10 @@ console.log(json.repoId, json.fingerprint.stateFingerprint);`;
     </p>
     <CodeBlock label="Create a repository and keys" code={initKeygenCode} />
     <p style="margin-top: 20px;">
-      Key files have mode <code>0600</code>. No command sends or exports a private key. A passkey
-      cannot be created here, because it lives in an authenticator:
+      Key files have mode <code>0600</code>. No command sends or exports a private key, and
+      you get a warning when others can read one. A command that would add a file with a private key
+      to a repository refuses, unless you pass <code>--allow-private-keys</code>. A passkey cannot
+      be created here, because it lives in an authenticator:
       <a href="/core/#passkeys">register its public key</a> instead.
     </p>
   </section>
@@ -309,7 +314,9 @@ console.log(json.repoId, json.fingerprint.stateFingerprint);`;
     </p>
     <CodeBlock label="Collect signatures from several people" code={signCode} />
     <p style="margin-top: 20px;">
-      The draft also holds <code>webauthnChallenge</code>, the challenge for a passkey to sign.
+      <code>sign</code> first shows the digest, the repository, and the content of the draft. With
+      <code>--expect-digest</code> or <code>--expected-id</code> it refuses any other draft. The
+      draft also holds <code>webauthnChallenge</code>, the challenge for a passkey to sign.
       Nobody can change a draft after the first signature without invalidating it.
     </p>
   </section>
@@ -365,8 +372,9 @@ console.log(json.repoId, json.fingerprint.stateFingerprint);`;
     <CodeBlock label="Use a remote repository" code={hostCode} />
     <ul>
       <li>Reads print the host's answer. Add <code>--verify-remote</code> or <code>--expected-id</code> to compute it from a log that the CLI has verified.</li>
-      <li><code>sync</code> keeps a copy that you read from. To write, use <code>--remote</code> and sync again.</li>
+      <li><code>sync</code> keeps a copy that you read from. To write, use <code>--remote</code> and sync again. <code>sync --full</code> repairs a damaged copy, and takes only the repository that the copy held.</li>
       <li><code>telemetry</code>, <code>repos</code>, and <code>checkpoint</code> read from the host. <code>erase</code> removes a repository from it for good, and asks you to repeat the repository ID with <code>--confirm</code>.</li>
+      <li>Redirects are not followed, so pass the address of the host itself.</li>
       <li>Query parameters in the URL are sent with every request and hidden in error messages. That is how the CLI works through a <a href="/deploy/rivet/#cli">Rivet gateway</a>.</li>
     </ul>
   </section>
