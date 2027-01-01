@@ -120,7 +120,19 @@ fn timeline() {
             .get("nextSinceSeq")
             .is_none()
     );
+    let newest = repo.ask("timeline", json!({"limit": 2, "order": "desc"}));
+    assert_eq!(digests(&newest), [reply.as_str(), record.as_str()]);
+    assert_eq!(newest["nextBeforeSeq"], 5);
+    let rest = json!({"order": "desc", "beforeSeq": 5, "sinceSeq": 1});
+    let rest = repo.ask("timeline", rest);
+    assert_eq!(
+        digests(&rest),
+        [&delegation, &vote, &stage].map(String::as_str)
+    );
+    assert!(rest.get("nextBeforeSeq").is_none() && rest.get("nextSinceSeq").is_none());
     for bad in [
+        json!({"order": "up"}),
+        json!({"externalTarget": {"digest": root}}),
         json!({"who": 1}),
         json!({"limit": 0}),
         json!({"limit": 1_001}),

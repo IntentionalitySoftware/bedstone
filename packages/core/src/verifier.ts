@@ -2,9 +2,10 @@ import { decodeArtifact, namedBlobs, type DecodedArtifact, type JsonInput } from
 import { own } from "./checks.js";
 import { digestJson, sha256Hex } from "./encoding.js";
 import { err, invalid, ok, type BedstoneError, type PlainError, type Result } from "./errors.js";
-import { authorizePromotion, isTimestamp } from "./gates.js";
+import { authorizePromotion, gatesOfStage, isTimestamp, stagedPaths } from "./gates.js";
 import { LIMITS, prefixCovers } from "./grammar.js";
 import { keyMaterials, keyProfile, sameKey, verifySignatureEntry } from "./keys.js";
+import { checkOrigins } from "./origins.js";
 import {
   applicableGates,
   commitRoles,
@@ -21,6 +22,8 @@ import {
 } from "./policy.js";
 import {
   StateBuilder,
+  baseOf,
+  canLackDurability,
   entriesOf,
   governingPolicy,
   isDelegationRevoked,
@@ -35,6 +38,7 @@ import {
   type RepositoryState,
   type VerifiedEntry,
 } from "./state.js";
+import { applyTreeDeltas, changedPaths, fileInsideFile, pathMetadataBytes } from "./trees.js";
 import type {
   Artifact,
   ArtifactKind,
@@ -143,7 +147,8 @@ async function authenticate(
 ): Promise<Result<Authenticated>> {
   const relyingParty = {
     rpId: artifact.kind === "inception" ? artifact.rpId : state!.rpId,
-    allowedOrigins: artifact.kind === "inception" ? artifact.allowedOrigins : state!.allowedOrigins,
+    allowedOrigins:
+      policy.allowedOrigins ?? (artifact.kind === "inception" ? artifact.allowedOrigins : state!.allowedOrigins),
     deviceBoundOnly: policy.deviceBoundOnly === true,
   };
   const delegationDigest = artifact.signers[0]!.delegation;
@@ -278,7 +283,7 @@ function referencesOf(artifact: Exclude<Artifact, { kind: "inception" }>): reado
     case "record":
       return [
         ...common,
-        ...to(artifact.targetDigests, "any"),
+        ...to(artifact.targetDigests, artifact.ephemeral ? ["stage"] : "any"),
         ...to(artifact.prevRecordDigest === undefined ? [] : [artifact.prevRecordDigest], ["record"]),
       ];
     case "revocation":
@@ -313,6 +318,9 @@ function checkReferences(
   for (const [{ digest, artifact: target }, permitted] of resolved) {
     if (permitted !== "any" && !permitted.includes(target.kind)) {
       return binding(`A ${artifact.kind} cannot reference a ${target.kind} there`, { digest });
+    }
+    if (target.kind === "record" && canLackDurability(target) && !state.durableAt.has(digest)) {
+      return binding("An ephemeral record cannot be referenced before it is durable", { digest });
     }
   }
   for (const [{ digest, artifact: target }] of resolved) {
@@ -361,6 +369,8 @@ function lockout(message: string): BedstoneError {
 }
 
 function checkPolicyUpdate(state: RepositoryState, { policy, signedAt }: PolicyArtifact): BedstoneError | undefined {
+  const origin = checkOrigins(policy.allowedOrigins, state.rpId, "$.policy.allowedOrigins");
+  if (origin) return invalid(origin.message, origin.path);
   const declared = Object.entries(policy.refModes ?? {});
   for (const [ref, mode] of declared) {
     const established = state.getRef(ref)?.mode;
@@ -390,7 +400,39 @@ function checkHead(state: RepositoryState, { ref, refMode, parents }: CommitArti
   return !established && state.refs.size >= LIMITS.establishedRefs ? tooManyRefs() : undefined;
 }
 
-function checkCommit(state: RepositoryState, commit: CommitArtifact, policy: Policy): PlainError | undefined {
+/** The checks of §5.3 on a tree written as a delta. */
+async function checkTreeDelta(
+  state: RepositoryState,
+  artifact: CommitArtifact | StageArtifact,
+  ref: string,
+): Promise<PlainError | undefined> {
+  if (artifact.refMode === "log" || !artifact.treeDelta) return undefined;
+  const { treeDelta, treeDigest } = artifact;
+  if (state.getRef(ref)?.head === undefined) return binding("The first content of a ref is a full tree", { ref });
+  const base = treeAt(state, baseOf(artifact));
+  const absent = treeDelta.remove?.find((path) => !Object.hasOwn(base, path));
+  if (absent !== undefined) return binding(`${absent} is not in the base tree`);
+  const tree = applyTreeDeltas(base, [treeDelta]);
+  const inside = fileInsideFile(tree);
+  if (inside !== undefined) return binding(`A parent of ${inside} is a file in the reconstructed tree`);
+  if (Object.keys(tree).length > LIMITS.deltaTreeFiles || pathMetadataBytes(tree) > LIMITS.deltaTreePathMetadataBytes) {
+    return binding("The reconstructed tree is too large to be written as a delta");
+  }
+  const actual = await digestJson(tree);
+  if (!actual.ok) return actual.error as PlainError;
+  return actual.value === treeDigest
+    ? undefined
+    : reject("DigestMismatch", "treeDigest is not the digest of the reconstructed tree", {
+        expected: treeDigest,
+        actual: actual.value,
+      });
+}
+
+async function checkCommit(
+  state: RepositoryState,
+  commit: CommitArtifact,
+  policy: Policy,
+): Promise<PlainError | undefined> {
   const { ref } = commit;
   if (commit.refMode !== refModeOf(state, ref)) return modeMismatch(ref);
   const head = checkHead(state, commit);
@@ -405,7 +447,7 @@ function checkCommit(state: RepositoryState, commit: CommitArtifact, policy: Pol
   if (commit.refMode === "log" && commit.logLength !== logLengthOf(state, ref) + commit.entries.length) {
     return binding("logLength does not match the ref and the appended entries");
   }
-  return undefined;
+  return checkTreeDelta(state, commit, ref);
 }
 
 /** The number of entries on a log ref (§6.2). */
@@ -415,7 +457,7 @@ export function logLengthOf(state: RepositoryState, ref: string): number {
   return artifact && "logLength" in artifact ? artifact.logLength : 0;
 }
 
-function checkStage(state: RepositoryState, stage: StageArtifact): PlainError | undefined {
+async function checkStage(state: RepositoryState, stage: StageArtifact): Promise<PlainError | undefined> {
   if (stage.refMode !== refModeOf(state, stage.targetRef)) return modeMismatch(stage.targetRef);
   if (stage.refMode === "tree" && !isTreeArtifact(state.getEntry(stage.baseCommit)?.artifact)) {
     return binding("The base of a tree-mode stage is a tree artifact");
@@ -427,7 +469,7 @@ function checkStage(state: RepositoryState, stage: StageArtifact): PlainError | 
   }
   return lineageOf(state, stage).size > LIMITS.lineage
     ? binding(`The lineage of a stage has at most ${LIMITS.lineage} stages`)
-    : undefined;
+    : checkTreeDelta(state, stage, stage.targetRef);
 }
 
 /** §8.2 */
@@ -450,7 +492,7 @@ async function checkPromote(
   for (const { digest } of stages) {
     if (state.stages.get(digest)!.promotedBy !== undefined) return binding("A stage is promoted only once", { digest });
   }
-  const revoked = checkStageSigners(state, stages);
+  const revoked = checkStageSigners(state, promote.sourceStages);
   if (revoked) return revoked;
   for (const { digest, artifact: stage } of stages) {
     if (stage.ttlMs === undefined) continue;
@@ -468,11 +510,10 @@ async function checkPromote(
   return undefined;
 }
 
-/** Step 5 of §8.2: whoever signed each stage has not been revoked since. */
-function checkStageSigners(
-  state: RepositoryState,
-  stages: readonly { readonly digest: string; readonly artifact: StageArtifact }[],
-): PlainError | undefined {
+/** Step 5 of §8.2: whoever signed each stage, or a stage in its lineage, has not been revoked since. */
+function checkStageSigners(state: RepositoryState, sources: readonly string[]): PlainError | undefined {
+  const reached = new Set(sources.flatMap((digest) => [digest, ...state.stages.get(digest)!.lineage]));
+  const stages = [...reached].map((digest) => requireEntry(state, digest, "stage"));
   for (const { digest, artifact: stage } of stages) {
     const { keys } = governingPolicy(state, stage);
     const revoked = stage.signers.find(
@@ -596,7 +637,9 @@ function checkAuthorization(
       );
     }
     case "promote": {
-      const executors = applicableGates(policy, artifact.ref).length > 0 ? policy.approvalGateExecutorRoles : undefined;
+      // Path prefixes are ignored in log mode, so the gates are the same for every source stage (§8.3).
+      const first = requireEntry(state!, artifact.sourceStages[0]!, "stage").artifact;
+      const executors = gatesOfStage(state!, policy, first).length > 0 ? policy.approvalGateExecutorRoles : undefined;
       const paths = changedPathsOn(state!, artifact);
       return (
         requireRoles([...promotionQuorum(policy).roles, ...(executors ?? [])]) ??
@@ -633,18 +676,6 @@ function insufficientSignatures(required: number, achieved: number): BedstoneErr
     required,
     achieved,
   };
-}
-
-/** Paths that are added, removed, or changed between two trees (§4.6). */
-function changedPaths(before: FileTree, after: FileTree): readonly string[] {
-  const changed = Object.keys(before).filter((path) => !Object.hasOwn(after, path));
-  for (const [path, entry] of Object.entries(after)) {
-    const previous = own(before, path);
-    if (!previous || previous.sha256 !== entry.sha256 || previous.size !== entry.size || previous.mode !== entry.mode) {
-      changed.push(path);
-    }
-  }
-  return changed;
 }
 
 /** The changed paths of a tree-mode commit or promote, against the ref's tree or its branch point (§7.8). */
@@ -726,9 +757,7 @@ function checkDelegatedScope(
     if (allowedPathPrefixes) {
       const inScope =
         artifact.refMode === "tree" &&
-        changedPaths(treeAt(state, artifact.baseCommit), artifact.tree).every((path) =>
-          allowedPathPrefixes.some((prefix) => prefixCovers(prefix, path)),
-        );
+        stagedPaths(state, artifact).every((path) => allowedPathPrefixes.some((prefix) => prefixCovers(prefix, path)));
       if (!inScope) return exceeded("The stage changes more than the listed paths");
     }
     return maxStageTtlMs !== undefined && (artifact.ttlMs === undefined || artifact.ttlMs > maxStageTtlMs)

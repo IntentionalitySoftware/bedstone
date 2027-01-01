@@ -7,12 +7,13 @@ use serde_json::Value;
 use crate::crypto::{KeyType, Profile, PublicKey, decode_b64u};
 use crate::error::{Code, Result, err, valid};
 use crate::fields::{
-    Fields, covers, distinct_strings, is_digest, is_key_id, is_opaque, is_path_prefix, is_ref_name,
-    is_repo_id, is_symbol,
+    Fields, covers, distinct_strings, is_ascending, is_digest, is_key_id, is_opaque,
+    is_path_prefix, is_ref_name, is_repo_id, is_symbol,
 };
 use crate::jcs::sha256_hex;
 use crate::json::MAX_SAFE_INTEGER;
 use crate::manifest::{Kind, RefMode};
+use crate::webauthn::is_origin_for;
 
 pub const MAX_TTL_MS: u64 = 31_536_000_000;
 const MAX_QUORUM: u64 = 64;
@@ -184,6 +185,13 @@ impl KeyEntry {
     }
 }
 
+impl Key {
+    /// Whether the two keys have a component in common, whatever profile each has (§3.2).
+    pub fn shares_material(&self, other: &Self) -> bool {
+        self.materials.iter().any(|m| other.materials.contains(m))
+    }
+}
+
 /// An array of distinct roles, which may be empty.
 fn roles(value: &Value) -> Result<Vec<Role>> {
     value
@@ -258,6 +266,8 @@ pub struct Gate {
     pub k: u64,
     pub roles: Vec<Role>,
     pub refs: Option<Vec<String>>,
+    /// Narrows the gate to stages that change a path under one of these.
+    pub path_prefixes: Option<Vec<String>>,
     pub require_webauthn: bool,
     pub device_bound_only: bool,
     pub distinct_from_author: Option<bool>,
@@ -272,12 +282,26 @@ impl Gate {
             roles: opt_roles(&mut fields, "roles")?
                 .unwrap_or_else(|| vec![Role::Approver, Role::Promoter]),
             refs: fields.opt_set("refs", 1, 256, is_ref_name)?,
+            path_prefixes: fields.opt_set("pathPrefixes", 1, 256, is_path_prefix)?,
             require_webauthn: fields.opt_boolean("requireWebAuthn")?.unwrap_or(false),
             device_bound_only: fields.opt_boolean("deviceBoundOnly")?.unwrap_or(false),
             distinct_from_author: fields.opt_boolean("distinctFromAuthor")?,
         };
         fields.finish()?;
+        valid(
+            gate.path_prefixes.as_deref().is_none_or(is_ascending),
+            "pathPrefixes is not in order",
+        )?;
         Ok(gate)
+    }
+
+    /// Whether the gate applies to a tree-mode stage on its ref that changes `paths` (§8.1).
+    pub fn touches(&self, paths: &[&str]) -> bool {
+        self.path_prefixes.as_ref().is_none_or(|prefixes| {
+            paths
+                .iter()
+                .any(|path| prefixes.iter().any(|prefix| covers(prefix, path)))
+        })
     }
 }
 
@@ -314,6 +338,10 @@ pub struct Policy {
     pub checkpoint_policy: Option<CheckpointPolicy>,
     pub ref_modes: BTreeMap<String, RefMode>,
     pub max_delegation_ttl_ms: u64,
+    /// Replaces the origins of the inception artifact (§3.6).
+    pub allowed_origins: Option<Vec<String>>,
+    /// The policy this one says it was copied from, as written (§4.8).
+    pub policy_source: Option<Value>,
 }
 
 impl Policy {
@@ -421,7 +449,8 @@ impl Policy {
                 },
             )
             .collect::<Result<_>>()?;
-        if let Some(value) = fields.get("policySource") {
+        let policy_source = fields.get("policySource");
+        if let Some(value) = policy_source {
             let mut fields = Fields::new(value, "policySource")?;
             fields.text("repoId", is_repo_id)?;
             fields.text("artifactDigest", is_digest)?;
@@ -456,6 +485,8 @@ impl Policy {
             max_delegation_ttl_ms: fields
                 .opt_integer("maxDelegationTtlMs", 1, MAX_TTL_MS)?
                 .unwrap_or(MAX_TTL_MS),
+            allowed_origins: fields.opt_set("allowedOrigins", 1, usize::MAX, |_| true)?,
+            policy_source: policy_source.cloned(),
             keys,
             promotion_quorum,
             policy_quorum,
@@ -467,7 +498,7 @@ impl Policy {
                     .iter()
                     .all(|b| !policy.overlap(a, b))
             }),
-            "two gates with the same scope apply to a common ref",
+            "two gates with the same scope and paths apply to a common ref",
         )?;
         valid(
             policy
@@ -481,6 +512,7 @@ impl Policy {
 
     fn overlap(&self, a: &Gate, b: &Gate) -> bool {
         a.scope == b.scope
+            && a.path_prefixes == b.path_prefixes
             && match (&a.refs, &b.refs) {
                 (None, None) => true,
                 (Some(a), Some(b)) => a.iter().any(|name| b.contains(name)),
@@ -551,7 +583,13 @@ impl Policy {
         )
     }
 
-    /// The gates that apply to `name`, in policy order (§8.1).
+    /// Whether every origin the policy lists is valid for `rp_id` (§5.2).
+    pub fn origins_fit(&self, rp_id: &str) -> bool {
+        let mut origins = self.allowed_origins.iter().flatten();
+        origins.all(|origin| is_origin_for(origin, rp_id))
+    }
+
+    /// The gates that apply to the ref `name`, whatever their paths, in policy order (§8.1).
     pub fn gates_for<'a>(&'a self, name: &str) -> Vec<&'a Gate> {
         self.approval_gates
             .iter()

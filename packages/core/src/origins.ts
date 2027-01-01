@@ -1,3 +1,5 @@
+import { problem, type Problem } from "./checks.js";
+
 const RP_ID = /^[a-z0-9.-]{1,253}$/;
 const HOST = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/;
 const ORIGIN = /^(https?):\/\/([^/:?#]*)(?::([1-9][0-9]{0,4}))?$/;
@@ -11,6 +13,12 @@ function isHost(host: string): boolean {
 /** A WebAuthn relying party ID (§5.2). */
 export function isRpId(rpId: string): boolean {
   return RP_ID.test(rpId) && isHost(rpId);
+}
+
+/** Checks the `allowedOrigins` of an inception or a policy against the immutable `rpId` (§5.2, §3.6). */
+export function checkOrigins(origins: readonly string[] | undefined, rpId: string, path: string): Problem | undefined {
+  const origin = origins?.find((candidate) => !isOriginForRpId(candidate, rpId));
+  return origin === undefined ? undefined : problem(path, `${origin} is not an origin of the rpId`);
 }
 
 /** An origin that is valid for `rpId` (§5.2). */

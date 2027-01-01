@@ -74,7 +74,8 @@ console.log(result.repoId, result.fingerprint.stateFingerprint);
 | Accept a new artifact | `verifyCandidate` with `nowMs`, then `appendArtifact` |
 | Sync | `encodeBundle`, `encodeBundleLines`, `decodeBundle`, `applyDelta` |
 | Fingerprints and checkpoints | `computeStateFingerprint`, `stateFingerprintAt`, `stateAt`, `buildCheckpoint` |
-| Read | `timeline`, `annotations`, `diff`, `blame`, `logEntries`, `evaluateStageGates`, `explainArtifact` |
+| Read | `timeline`, `annotations`, `resolveTree`, `diff`, `changes`, `blame`, `logEntries`, `evaluateStageGates`, `policyMatchesSource`, `explainArtifact` |
+| Write a tree as a delta | `treeDeltaBetween` |
 | Integrate | `buildIntegrateInput`, `disjointPaths`, `buildIntegratedStage`, and the `Integrator` type |
 | Sign | `generateKeyPair`, `createSigner`, `signManifest`, `webauthnChallenge`, `ecdsaDerToP1363`, `ecdsaP1363ToDer` |
 | Runtime support | `detectKeyTypeSupport` |

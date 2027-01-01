@@ -8,8 +8,8 @@ use serde_json::Value;
 use crate::crypto::{KeyType, decode_b64u};
 use crate::error::{Code, Error, Result, ensure, err, valid};
 use crate::fields::{
-    Fields, Object, is_digest, is_key_id, is_opaque, is_path_prefix, is_ref_name, is_repo_id,
-    is_symbol, is_tree_path, units,
+    Fields, Object, is_ascending, is_digest, is_fingerprint, is_key_id, is_opaque, is_path_prefix,
+    is_ref_name, is_repo_id, is_symbol, is_tree_path, units,
 };
 use crate::jcs::{canonicalize, digest, sha256_hex};
 use crate::json::{MAX_DEPTH, MAX_SAFE_INTEGER, depth, parse_strict};
@@ -23,6 +23,7 @@ pub const MAX_ENTRIES: usize = 4_096;
 const MAX_TEXT_UNITS: usize = 16_384;
 const MAX_PAYLOAD_BYTES: usize = 65_536;
 const MAX_PAYLOAD_DEPTH: usize = 32;
+const MAX_EPHEMERAL_TARGETS: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -121,10 +122,24 @@ impl LogEntry {
     }
 }
 
-/// What a `commit` or `stage` carries.
+/// The difference between a tree and its base tree (§5.3).
+#[derive(Clone, Debug)]
+pub struct TreeDelta {
+    pub set: Tree,
+    pub remove: Vec<String>,
+}
+
+/// The two ways an artifact writes its tree.
+#[derive(Clone, Debug)]
+pub enum Files {
+    Full(Arc<Tree>),
+    Delta(TreeDelta),
+}
+
+/// What a `commit` or `stage` carries. `digest` is always that of the complete tree.
 #[derive(Clone, Debug)]
 pub enum Content {
-    Tree { tree: Arc<Tree>, digest: String },
+    Tree { files: Files, digest: String },
     Log(Vec<LogEntry>),
 }
 
@@ -302,6 +317,9 @@ pub struct Record {
     pub series: Option<String>,
     pub prev_record_digest: Option<String>,
     pub target_digests: Vec<String>,
+    pub is_ephemeral: bool,
+    /// The artifacts of other repositories it names, as written.
+    pub external_targets: Option<Vec<Value>>,
     /// The attachments as written, and the blob each names.
     pub attachments: Vec<Value>,
     pub attachment_blobs: Vec<(String, u64)>,
@@ -314,6 +332,7 @@ pub enum Body {
         allowed_origins: Vec<String>,
         policy: Arc<Policy>,
         tree: Arc<Tree>,
+        forked_from: Option<Value>,
     },
     Policy {
         policy: Arc<Policy>,
@@ -428,14 +447,45 @@ fn parse_tree(value: &Value) -> Result<Tree> {
             Ok((path.clone(), FileEntry { sha256, size, mode }))
         })
         .collect::<Result<Tree>>()?;
-    valid(
-        tree.keys().all(|path| {
-            path.match_indices('/')
-                .all(|(end, _)| !tree.contains_key(&path[..end]))
-        }),
-        "a tree path is a prefix of another",
-    )?;
+    valid(!nests_files(&tree), "a tree path is a prefix of another")?;
     Ok(tree)
+}
+
+/// Whether one path of `tree` lies inside another, as if a file were a directory.
+pub fn nests_files(tree: &Tree) -> bool {
+    tree.keys().any(|path| {
+        path.match_indices('/')
+            .any(|(end, _)| tree.contains_key(&path[..end]))
+    })
+}
+
+/// `treeDigest` of a complete tree.
+pub fn tree_digest(tree: &Tree) -> String {
+    let entry = |file: &FileEntry| serde_json::json!({"sha256": file.sha256, "size": file.size, "mode": file.mode});
+    let members = tree.iter().map(|(path, file)| (path.clone(), entry(file)));
+    digest(&Value::Object(members.collect()))
+}
+
+fn parse_tree_delta(value: &Value) -> Result<TreeDelta> {
+    let mut fields = Fields::new(value, "treeDelta")?;
+    let set = fields.get("set").map(parse_tree).transpose()?;
+    let remove = fields.opt_set("remove", 1, usize::MAX, is_tree_path)?;
+    fields.finish()?;
+    valid(
+        set.is_some() || remove.is_some(),
+        "a tree delta sets or removes at least one path",
+    )?;
+    valid(
+        set.as_ref().is_none_or(|set| !set.is_empty()),
+        "treeDelta.set is empty",
+    )?;
+    let (set, remove) = (set.unwrap_or_default(), remove.unwrap_or_default());
+    valid(is_ascending(&remove), "treeDelta.remove is not in order")?;
+    valid(
+        !remove.iter().any(|path| set.contains_key(path)),
+        "a path is both set and removed",
+    )?;
+    Ok(TreeDelta { set, remove })
 }
 
 /// Embedded digests are compared only after the whole schema holds (§7.3 step 4).
@@ -464,8 +514,16 @@ fn read_content(
     embedded: &mut Option<EmbeddedDigest>,
 ) -> Result<Content> {
     if mode == RefMode::Tree {
+        if let Some(delta) = fields.get("treeDelta") {
+            // `tree` stays unread here, so an artifact with both fails as having an unknown member.
+            return Ok(Content::Tree {
+                files: Files::Delta(parse_tree_delta(delta)?),
+                digest: fields.text("treeDigest", is_digest)?,
+            });
+        }
         let (tree, digest) = read_tree(fields, embedded)?;
-        return Ok(Content::Tree { tree, digest });
+        let files = Files::Full(tree);
+        return Ok(Content::Tree { files, digest });
     }
     let value = fields.need("entries")?;
     let entries = fields
@@ -521,11 +579,17 @@ impl Manifest {
                     is_origin_for(origin, &rp_id)
                 })?;
                 fields.opt_string_map("metadata")?;
+                let policy = Policy::parse(fields.need("policy")?, signed_at)?;
+                valid(
+                    policy.origins_fit(&rp_id),
+                    "policy.allowedOrigins has an origin that is not one of rpId",
+                )?;
                 Body::Inception {
                     rp_id,
                     allowed_origins,
-                    policy: Arc::new(Policy::parse(fields.need("policy")?, signed_at)?),
+                    policy: Arc::new(policy),
                     tree: read_tree(&mut fields, &mut embedded)?.0,
+                    forked_from: read_forked_from(&mut fields)?,
                 }
             }
             Kind::Policy => {
@@ -684,6 +748,15 @@ impl Manifest {
         }
     }
 
+    /// Whether an artifact of this form can be in a log without being durable (§13.1).
+    pub fn can_lack_durability(&self) -> bool {
+        match &self.body {
+            Body::Stage(_) | Body::Approval { .. } => true,
+            Body::Record(record) => record.is_ephemeral,
+            _ => false,
+        }
+    }
+
     /// The target of an approval.
     pub fn approval_target(&self) -> Option<&str> {
         match &self.body {
@@ -715,12 +788,15 @@ impl Manifest {
         self.signers.iter().map(|s| s.key_id.as_str()).collect()
     }
 
-    /// Every blob the artifact names (§7.9), trees in path order.
+    /// Every blob the artifact itself names (§7.9), trees in path order.
     pub fn blobs(&self) -> Vec<(&str, u64)> {
         match &self.body {
             Body::Inception { tree, .. } => tree_blobs(tree),
             Body::Commit { content, .. } | Body::Stage(Stage { content, .. }) => match content {
-                Content::Tree { tree, .. } => tree_blobs(tree),
+                Content::Tree { files, .. } => tree_blobs(match files {
+                    Files::Full(tree) => tree,
+                    Files::Delta(delta) => &delta.set,
+                }),
                 Content::Log(entries) => entries
                     .iter()
                     .map(|e| (e.sha256.as_str(), e.size))
@@ -778,6 +854,35 @@ fn read_delegation(fields: &mut Fields<'_>) -> Result<Delegation> {
     Ok(delegation)
 }
 
+fn read_forked_from(fields: &mut Fields<'_>) -> Result<Option<Value>> {
+    let Some(value) = fields.get("forkedFrom") else {
+        return Ok(None);
+    };
+    let mut fields = Fields::new(value, "forkedFrom")?;
+    fields.text("repoId", is_repo_id)?;
+    fields.text("artifactDigest", is_digest)?;
+    fields.opt_text("stateFingerprint", is_fingerprint)?;
+    fields.finish()?;
+    Ok(Some(value.clone()))
+}
+
+fn read_external_targets(fields: &mut Fields<'_>) -> Result<Option<Vec<Value>>> {
+    let Some(targets) = fields.opt_array("externalTargets", 1, 256)? else {
+        return Ok(None);
+    };
+    let mut distinct = HashSet::new();
+    for target in targets {
+        let mut fields = Fields::new(target, "external target")?;
+        let pair = (
+            fields.text("repoId", is_repo_id)?,
+            fields.text("digest", is_digest)?,
+        );
+        fields.finish()?;
+        valid(distinct.insert(pair), "externalTargets repeats a target")?;
+    }
+    Ok(Some(targets.to_vec()))
+}
+
 fn read_record(fields: &mut Fields<'_>) -> Result<Record> {
     let payload = fields.need("payload")?;
     valid(
@@ -811,9 +916,21 @@ fn read_record(fields: &mut Fields<'_>) -> Result<Record> {
         series: fields.opt_text("series", is_opaque)?,
         prev_record_digest: fields.opt_text("prevRecordDigest", is_digest)?,
         target_digests: fields.set("targetDigests", 0, 256, is_digest)?,
+        is_ephemeral: match fields.get("ephemeral") {
+            None => false,
+            Some(Value::Bool(true)) => true,
+            Some(_) => return err(Code::InvalidManifest, "ephemeral is true or absent"),
+        },
+        external_targets: read_external_targets(fields)?,
         attachments: attachments.to_vec(),
         attachment_blobs,
     };
+    valid(
+        !record.is_ephemeral
+            || (record.series.is_none()
+                && (1..=MAX_EPHEMERAL_TARGETS).contains(&record.target_digests.len())),
+        "an ephemeral record has 1 to 32 targets and no series",
+    )?;
     valid(
         record.series.is_some() || record.prev_record_digest.is_none(),
         "prevRecordDigest needs a series",

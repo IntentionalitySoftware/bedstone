@@ -1,6 +1,6 @@
 import { integer, object, oneOf } from "./checks.js";
 import { err, invalid, ok, type Result } from "./errors.js";
-import { digest, keyId, opaque, refName, symbol } from "./grammar.js";
+import { digest, keyId, opaque, refName, repoId, symbol } from "./grammar.js";
 import { attributionOf, authorKeyIds, type RepositoryState, type VerifiedEntry } from "./state.js";
 import { ARTIFACT_KINDS, type Artifact, type ArtifactKind, type DelegationAttribution, type RecordArtifact, type RefMode } from "./types.js";
 
@@ -14,7 +14,11 @@ export interface TimelineFilter {
   readonly series?: string;
   readonly authorKeyId?: string;
   readonly targetDigest?: string;
+  /** Records about an artifact of another repository, or about any of its artifacts. */
+  readonly externalTarget?: { readonly repoId: string; readonly digest?: string };
   readonly sinceSeq?: number;
+  readonly beforeSeq?: number;
+  readonly order?: "asc" | "desc";
   readonly limit?: number;
 }
 
@@ -38,7 +42,10 @@ export interface TimelineEntry {
 export interface Timeline {
   readonly repoId: string;
   readonly entries: readonly TimelineEntry[];
+  /** On an ascending page that has a successor. */
   readonly nextSinceSeq?: number;
+  /** On a descending page that has a successor. */
+  readonly nextBeforeSeq?: number;
 }
 
 const filterShape = object(
@@ -50,7 +57,10 @@ const filterShape = object(
     series: opaque,
     authorKeyId: keyId,
     targetDigest: digest,
+    externalTarget: object({ repoId }, { digest }),
     sinceSeq: integer(),
+    beforeSeq: integer(),
+    order: oneOf(["asc", "desc"]),
     limit: integer(1, MAX_LIMIT),
   },
 );
@@ -108,14 +118,26 @@ function describe(state: RepositoryState, { seq, digest: entryDigest, artifact }
   };
 }
 
+function namesExternal(artifact: Artifact, wanted: NonNullable<TimelineFilter["externalTarget"]>): boolean {
+  return (
+    artifact.kind === "record" &&
+    (artifact.externalTargets ?? []).some(
+      (target) => target.repoId === wanted.repoId && (wanted.digest === undefined || target.digest === wanted.digest),
+    )
+  );
+}
+
 /** One ordered, filterable view over every artifact in the log (§17). */
 export function timeline(state: RepositoryState, filter: TimelineFilter = {}): Result<Timeline> {
   const malformed = filterShape(filter, "filter");
   if (malformed) return err(invalid(malformed.message, malformed.path));
-  const { ref, kind, topic, series, authorKeyId, targetDigest, sinceSeq = 0, limit = DEFAULT_LIMIT } = filter;
+  const { ref, kind, topic, series, authorKeyId, targetDigest, externalTarget, limit = DEFAULT_LIMIT } = filter;
+  const { sinceSeq = 0, beforeSeq = Number.POSITIVE_INFINITY, order = "asc" } = filter;
   const entries: TimelineEntry[] = [];
-  for (const logged of state.log) {
-    if (logged.seq <= sinceSeq || (kind !== undefined && logged.artifact.kind !== kind)) continue;
+  for (const logged of order === "asc" ? state.log : state.log.toReversed()) {
+    if (logged.seq <= sinceSeq || logged.seq >= beforeSeq) continue;
+    if (kind !== undefined && logged.artifact.kind !== kind) continue;
+    if (externalTarget && !namesExternal(logged.artifact, externalTarget)) continue;
     const entry = describe(state, logged);
     const matches =
       (ref === undefined || entry.ref === ref) &&
@@ -124,7 +146,10 @@ export function timeline(state: RepositoryState, filter: TimelineFilter = {}): R
       (authorKeyId === undefined || entry.authorKeyIds.includes(authorKeyId)) &&
       (targetDigest === undefined || entry.links.includes(targetDigest));
     if (!matches) continue;
-    if (entries.length === limit) return ok({ repoId: state.repoId, entries, nextSinceSeq: entries.at(-1)!.seq });
+    if (entries.length === limit) {
+      const last = entries.at(-1)!.seq;
+      return ok({ repoId: state.repoId, entries, ...(order === "asc" ? { nextSinceSeq: last } : { nextBeforeSeq: last }) });
+    }
     entries.push(entry);
   }
   return ok({ repoId: state.repoId, entries });

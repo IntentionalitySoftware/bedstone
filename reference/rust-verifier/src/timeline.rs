@@ -1,9 +1,11 @@
 //! The timeline (§17).
 
+use std::sync::Arc;
+
 use serde_json::{Value, json};
 
 use crate::error::Result;
-use crate::fields::{Fields, is_digest, is_key_id, is_opaque, is_ref_name, is_symbol};
+use crate::fields::{Fields, is_digest, is_key_id, is_opaque, is_ref_name, is_repo_id, is_symbol};
 use crate::json::MAX_SAFE_INTEGER;
 use crate::manifest::{Body, Kind};
 use crate::state::{Entry, State};
@@ -78,6 +80,17 @@ fn entry_json(state: &State, entry: &Entry) -> Value {
     out
 }
 
+/// A repository, and optionally one artifact of it.
+fn external_target(value: &Value) -> Result<(String, Option<String>)> {
+    let mut fields = Fields::new(value, "externalTarget")?;
+    let target = (
+        fields.text("repoId", is_repo_id)?,
+        fields.opt_text("digest", is_digest)?,
+    );
+    fields.finish()?;
+    Ok(target)
+}
+
 /// `timeline(state, filter)`.
 pub fn timeline(state: &State, filter: &Value) -> Result<Value> {
     let mut fields = Fields::new(filter, "filter")?;
@@ -94,7 +107,13 @@ pub fn timeline(state: &State, filter: &Value) -> Result<Value> {
         ("authorKeyIds", fields.opt_text("authorKeyId", is_key_id)?),
         ("links", fields.opt_text("targetDigest", is_digest)?),
     ];
+    let external = fields
+        .get("externalTarget")
+        .map(external_target)
+        .transpose()?;
     let since = fields.opt_integer("sinceSeq", 0, MAX_SAFE_INTEGER)?;
+    let before = fields.opt_integer("beforeSeq", 0, MAX_SAFE_INTEGER)?;
+    let order = fields.opt_text("order", |order| matches!(order, "asc" | "desc"))?;
     let limit = fields
         .opt_integer("limit", 1, MAX_LIMIT)?
         .unwrap_or(DEFAULT_LIMIT);
@@ -111,10 +130,31 @@ pub fn timeline(state: &State, filter: &Value) -> Result<Value> {
                 })
             })
     };
-    let mut entries: Vec<Value> = state
-        .entries()
-        .iter()
-        .filter(|entry| since.is_none_or(|since| entry.seq > since))
+    let names_external = |entry: &Entry| {
+        external.as_ref().is_none_or(|(repo_id, digest)| {
+            let record = entry.manifest.as_record();
+            let mut targets = record.iter().flat_map(|r| &r.external_targets).flatten();
+            targets.any(|target| {
+                target["repoId"] == repo_id.as_str()
+                    && digest
+                        .as_ref()
+                        .is_none_or(|d| target["digest"] == d.as_str())
+            })
+        })
+    };
+    let descending = order.as_deref() == Some("desc");
+    let log = state.entries();
+    let ordered: Box<dyn Iterator<Item = &Arc<Entry>>> = if descending {
+        Box::new(log.iter().rev())
+    } else {
+        Box::new(log.iter())
+    };
+    let mut entries: Vec<Value> = ordered
+        .filter(|entry| {
+            since.is_none_or(|since| entry.seq > since)
+                && before.is_none_or(|before| entry.seq < before)
+                && names_external(entry)
+        })
         .map(|entry| entry_json(state, entry))
         .filter(matches)
         .take(limit as usize + 1)
@@ -123,7 +163,12 @@ pub fn timeline(state: &State, filter: &Value) -> Result<Value> {
     entries.truncate(limit as usize);
     let mut out = json!({"repoId": state.repo_id()});
     if more && let Some(last) = entries.last() {
-        out["nextSinceSeq"] = last["seq"].clone();
+        let cursor = if descending {
+            "nextBeforeSeq"
+        } else {
+            "nextSinceSeq"
+        };
+        out[cursor] = last["seq"].clone();
     }
     out["entries"] = entries.into();
     Ok(out)

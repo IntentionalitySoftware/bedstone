@@ -48,6 +48,23 @@ export interface FileEntry {
 }
 export type FileTree = Readonly<Record<string, FileEntry>>;
 
+/** How a tree differs from its base tree (§5.3). At least one member is present. */
+export interface TreeDelta {
+  /** Files that are added or replaced. */
+  readonly set?: FileTree;
+  /** Files that are deleted, in ascending order. */
+  readonly remove?: readonly string[];
+}
+
+/** A tree written in full or as a delta. Exactly one of `tree` and `treeDelta` is present (§5.3). */
+interface TreeContent {
+  readonly refMode: "tree";
+  readonly tree?: FileTree;
+  readonly treeDelta?: TreeDelta;
+  /** The digest of the complete tree, in both forms. */
+  readonly treeDigest: string;
+}
+
 export interface LogEntry {
   readonly sha256: string;
   readonly size: number;
@@ -85,6 +102,8 @@ export interface ApprovalGate {
   readonly k: number;
   readonly roles?: readonly Role[];
   readonly refs?: readonly string[];
+  /** Narrows the gate to stages that change a path one of these covers (§8.1). */
+  readonly pathPrefixes?: readonly string[];
   readonly requireWebAuthn?: boolean;
   readonly deviceBoundOnly?: boolean;
   readonly distinctFromAuthor?: boolean;
@@ -109,6 +128,8 @@ export interface Policy {
   readonly checkpointPolicy?: { readonly keyIds: readonly string[]; readonly k?: number };
   readonly refModes?: Readonly<Record<string, RefMode>>;
   readonly maxDelegationTtlMs?: number;
+  /** Replaces the `allowedOrigins` of the inception artifact for what this policy governs (§3.6). */
+  readonly allowedOrigins?: readonly string[];
   readonly policySource?: {
     readonly repoId: string;
     readonly artifactDigest: string;
@@ -150,6 +171,8 @@ export interface InceptionArtifact extends RootMembers {
   readonly tree: FileTree;
   readonly treeDigest: string;
   readonly metadata?: StringMap;
+  /** A signed claim that core never resolves (§5.2). */
+  readonly forkedFrom?: { readonly repoId: string; readonly artifactDigest: string; readonly stateFingerprint?: string };
 }
 
 export interface PolicyArtifact extends CommonMembers {
@@ -165,11 +188,7 @@ interface CommitMembers extends CommonMembers {
   readonly message: string;
   readonly trailers?: StringMap;
 }
-export interface TreeCommitArtifact extends CommitMembers {
-  readonly refMode: "tree";
-  readonly tree: FileTree;
-  readonly treeDigest: string;
-}
+export interface TreeCommitArtifact extends CommitMembers, TreeContent {}
 export interface LogCommitArtifact extends CommitMembers {
   readonly refMode: "log";
   readonly entries: readonly LogEntry[];
@@ -186,10 +205,7 @@ interface StageMembers extends CommonMembers {
   readonly stageId?: string;
   readonly ttlMs?: number;
 }
-export interface TreeStageArtifact extends StageMembers {
-  readonly refMode: "tree";
-  readonly tree: FileTree;
-  readonly treeDigest: string;
+export interface TreeStageArtifact extends StageMembers, TreeContent {
   readonly sourceStages?: readonly string[];
 }
 export interface LogStageArtifact extends StageMembers {
@@ -234,6 +250,12 @@ export interface Attachment {
   readonly type?: string;
 }
 
+/** An artifact of another repository. Core never resolves it (§5.10). */
+export interface ExternalTarget {
+  readonly repoId: string;
+  readonly digest: string;
+}
+
 export interface RecordArtifact extends CommonMembers {
   readonly kind: "record";
   readonly topic: string;
@@ -241,6 +263,9 @@ export interface RecordArtifact extends CommonMembers {
   readonly series?: string;
   readonly prevRecordDigest?: string;
   readonly targetDigests: readonly string[];
+  /** The record lives exactly as long as the stages it targets (§11.7). */
+  readonly ephemeral?: true;
+  readonly externalTargets?: readonly ExternalTarget[];
   readonly payload: Readonly<Record<string, unknown>>;
   readonly attachments?: readonly Attachment[];
 }

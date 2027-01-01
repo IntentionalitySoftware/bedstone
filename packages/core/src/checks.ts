@@ -72,6 +72,13 @@ export function list(
   };
 }
 
+/** For a list of strings that passed: each is greater than the one before, by UTF-16 code units. */
+export const ascending: Check = (value, path) => {
+  const items = value as readonly string[];
+  const at = items.findIndex((item, i) => i > 0 && item <= items[i - 1]!);
+  return at === -1 ? undefined : problem(`${path}[${at}]`, "Items are not in ascending order");
+};
+
 /** An object used as a map from names to values. */
 export function map(
   name: Check,

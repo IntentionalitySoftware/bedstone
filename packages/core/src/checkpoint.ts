@@ -128,7 +128,7 @@ async function verifySigners(
   }
   const relyingParty = {
     rpId: state.rpId,
-    allowedOrigins: state.allowedOrigins,
+    allowedOrigins: policy.allowedOrigins ?? state.allowedOrigins,
     deviceBoundOnly: policy.deviceBoundOnly === true,
   };
   for (const [i, key] of keys.entries()) {

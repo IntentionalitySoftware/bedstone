@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::error::{Code, Result, err};
+use crate::error::{Code, Result, err, valid};
 use crate::jcs::{fingerprint, sha256_hex, utf16_cmp};
 use crate::manifest::{
     Body, Content, Kind, LogEntry, Manifest, RefMode, Stage, Tree, VERSION, sorted_paths,
@@ -27,6 +27,8 @@ pub struct Entry {
     pub lineage: Vec<String>,
     /// For a record, the targets that were pins when it was logged (§11.3).
     pub pins: Vec<String>,
+    /// The complete tree of a tree artifact or a tree-mode stage, however it is written (§12.3).
+    pub tree: Option<Arc<Tree>>,
 }
 
 impl Entry {
@@ -113,6 +115,8 @@ struct Durability {
     run: RunningDigest,
     governance: RunningDigest,
     records: RunningDigest,
+    /// The ephemeral records that are not durable, in log order.
+    waiting: Vec<Arc<Entry>>,
 }
 
 /// The six values of §14.1.
@@ -298,19 +302,23 @@ impl State {
         runs.get(usize::try_from(count).ok()?).map(String::as_str)
     }
 
-    /// The tree of a tree artifact or of a tree-mode stage (§12.3).
-    pub fn tree<'a>(&'a self, entry: &'a Entry) -> Option<&'a Tree> {
-        match &entry.manifest.body {
-            Body::Inception { tree, .. } => Some(tree),
-            Body::Commit { content, .. } | Body::Stage(Stage { content, .. }) => match content {
-                Content::Tree { tree, .. } => Some(tree),
-                Content::Log(_) => None,
-            },
-            Body::Promote(promote) if promote.mode() == RefMode::Tree => {
-                self.tree(self.logged(&promote.source_stages[0]))
-            }
-            _ => None,
-        }
+    /// `resolveTree`: the complete tree of the artifact at `digest` (§18).
+    pub fn resolve_tree(&self, digest: &str) -> Result<&Arc<Tree>> {
+        let entry = self.find(digest)?;
+        valid(
+            entry.kind().is_content() || entry.kind() == Kind::Stage,
+            "only content artifacts and stages have a tree",
+        )?;
+        entry.tree.as_ref().map_or_else(
+            || err(Code::RefModeMismatch, "an artifact in log mode has no tree"),
+            Ok,
+        )
+    }
+
+    /// The paths a tree-mode stage changes relative to its base (§8.1).
+    pub fn staged_paths<'a>(&'a self, stage: &'a Entry) -> Vec<&'a str> {
+        let base = self.logged(&stage.as_stage().base_commit);
+        changed_paths(base.tree.as_deref(), stage.tree.as_deref())
     }
 
     /// The entries a log artifact appended, or a log-mode stage proposes.
@@ -483,6 +491,7 @@ impl State {
                 run,
                 governance: RunningDigest::new("bedstone.governance", &self.repo_id),
                 records: RunningDigest::new("bedstone.records", &self.repo_id),
+                waiting: Vec::new(),
             });
             self.move_head("main", RefMode::Tree, digest, 0);
         }
@@ -577,8 +586,9 @@ impl State {
         state.log_length = log_length;
     }
 
-    /// Appends what `entry` made durable: stages, then approvals, then `entry` itself (§13.1).
-    fn extend_durability(&mut self, entry: &Entry, mut stages: HashSet<String>) {
+    /// Appends what `entry` made durable: stages, then approvals, then `entry` itself, then the
+    /// ephemeral records that waited for the last of their stages (§13.1).
+    fn extend_durability(&mut self, entry: &Arc<Entry>, mut stages: HashSet<String>) {
         for stage in stages.clone() {
             stages.extend(self.logged(&stage).lineage.iter().cloned());
         }
@@ -594,25 +604,46 @@ impl State {
             .collect();
         let mut fresh = in_log_order(stages.iter().cloned().collect());
         fresh.extend(in_log_order(approvals));
+        let is_settled = |digest: &String| stages.contains(digest) || self.is_durable(digest);
         let durable = match &entry.manifest.body {
             Body::Stage(_) => false,
             Body::Approval { target_digest, .. } => self.is_durable(target_digest),
+            Body::Record(record) if record.is_ephemeral => {
+                record.target_digests.iter().all(is_settled)
+            }
             _ => true,
         };
         fresh.extend(durable.then(|| entry.digest().to_owned()));
+        let waiting = self.durability.iter().flat_map(|d| &d.waiting);
+        let (settled, mut waiting): (Vec<_>, Vec<_>) = waiting.cloned().partition(|other| {
+            let record = other.manifest.as_record();
+            record.is_some_and(|record| record.target_digests.iter().all(is_settled))
+        });
+        fresh.extend(settled.iter().map(|other| other.digest().to_owned()));
+        if entry.kind() == Kind::Record && !durable {
+            waiting.push(Arc::clone(entry));
+        }
+        let records: HashSet<String> = fresh
+            .iter()
+            .filter(|digest| self.logged(digest).kind() == Kind::Record)
+            .cloned()
+            .collect();
 
         let durability = self
             .durability
             .as_mut()
             .expect("the inception artifact is applied first");
-        match entry.kind() {
-            Kind::Policy | Kind::Delegation | Kind::Revocation => {
-                durability.governance.push(entry.digest());
-            }
-            Kind::Record => durability.records.push(entry.digest()),
-            _ => {}
+        durability.waiting = waiting;
+        if matches!(
+            entry.kind(),
+            Kind::Policy | Kind::Delegation | Kind::Revocation
+        ) {
+            durability.governance.push(entry.digest());
         }
         for digest in fresh {
+            if records.contains(&digest) {
+                durability.records.push(&digest);
+            }
             durability.run.push(&digest);
             durability.runs.push(durability.run.0.clone());
             durability.at.insert(digest.clone(), entry.seq);

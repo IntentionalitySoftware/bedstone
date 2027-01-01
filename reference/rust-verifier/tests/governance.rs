@@ -3,7 +3,7 @@
 mod common;
 
 use bedstone_verifier::crypto::KeyType;
-use bedstone_verifier::{Code, Error};
+use bedstone_verifier::{Code, Error, State};
 use common::*;
 use serde_json::{Value, json};
 
@@ -410,6 +410,7 @@ fn revoking_delegations() {
         json!({
             "keyIds": ["author", "founder", "lead", "watcher"], "revokedKeyIds": ["lead"],
             "allowedKeyTypes": details(&repo.root())["allowedKeyTypes"],
+            "allowedOrigins": [ORIGIN],
         })
     );
 }
@@ -745,4 +746,100 @@ fn attachments_are_checked_on_request() {
     assert_eq!(missing["sha256"], blob("absent")["sha256"]);
     let resized = submit(merge(blob("present"), json!({"size": 1})), true);
     assert_eq!(resized, refusal("DigestMismatch"));
+}
+
+#[test]
+fn a_policy_replaces_the_allowed_origins() {
+    let c = cast();
+    let device = Key::new("device", KeyType::WebauthnEs256, 21);
+    let rules = |extra: Value| {
+        let mut keys = c.keys();
+        keys.push(device.entry(&["promoter", "steward"]));
+        policy(&keys, extra)
+    };
+    let mut repo = Repo::new(rules(json!({})), &[], &[&c.founder]);
+    let origins = |list: Value| json!({"policy": rules(json!({"allowedOrigins": list}))});
+    for list in [
+        json!(["https://elsewhere.net"]),
+        json!([]),
+        json!([ORIGIN, ORIGIN]),
+    ] {
+        let body = repo.body("policy", origins(list));
+        let refused = repo.offer(&sign(body, &[&c.founder]), None).unwrap_err();
+        assert_eq!(refused.code, Code::InvalidManifest);
+    }
+    // The change is itself signed from an origin that the policy before it allows.
+    let moved = origins(json!(["https://app.example.com"]));
+    let policy = repo.add("policy", moved, &[&device]);
+    let note = json!({"topic": "note", "targetDigests": [], "payload": {}});
+    assert_eq!(
+        repo.try_add("record", note, &[&device]),
+        Code::SignatureInvalid
+    );
+    let input = json!({"subject": {"digest": policy}, "asOfMs": T0});
+    assert_eq!(
+        repo.ask("explain", input)["details"]["allowedOrigins"],
+        json!(["https://app.example.com"])
+    );
+}
+
+#[test]
+fn a_policy_is_compared_with_its_source() {
+    let c = cast();
+    let template = c.repo(json!({"pinRoles": ["steward"]}));
+    let claim = json!({"repoId": template.id(), "artifactDigest": template.root()});
+    let mut copy = c.repo(json!({"pinRoles": ["steward"], "policySource": claim}));
+    let compare = |repo: &Repo, source: &Repo| {
+        let input = json!({"sourceBundle": source.export(None, &[])});
+        repo.ask("policy_source", input)
+    };
+    assert_eq!(
+        compare(&copy, &template),
+        json!({"ok": true, "matched": true, "differences": [],
+               "sourcePolicyDigest": template.root()})
+    );
+    assert_eq!(compare(&template, &copy), refusal("NotFound"));
+    assert_eq!(compare(&copy, &copy), refusal("BindingMismatch"));
+
+    let changed = c.policy(json!({"deviceBoundOnly": false, "policySource": claim}));
+    copy.set_policy(changed, &[&c.founder]);
+    assert_eq!(
+        compare(&copy, &template)["differences"],
+        json!([
+            {"pointer": "/deviceBoundOnly", "after": false},
+            {"pointer": "/pinRoles", "before": ["steward"]},
+        ])
+    );
+}
+
+#[test]
+fn other_repositories_are_named_and_never_resolved() {
+    let c = cast();
+    let elsewhere = format!("bedstone:{}", d('a'));
+    let body = Repo::inception(c.policy(json!({})), &[], &[&c.founder]);
+    let fork = json!({"repoId": elsewhere, "artifactDigest": d('b')});
+    let forked = sign(merge(body, json!({"forkedFrom": fork})), &[&c.founder]);
+    let mut repo = Repo {
+        state: State::default(),
+        clock: T0,
+        blobs: Default::default(),
+    };
+    repo.push(forked);
+    let named = json!([{"repoId": elsewhere, "digest": d('c')}]);
+    let record = repo.record("note", json!({"externalTargets": named}), &c.founder);
+    repo.record("note", json!({}), &c.founder);
+    let details = |digest: &str| {
+        let input = json!({"subject": {"digest": digest}, "asOfMs": T0});
+        repo.ask("explain", input)["details"].clone()
+    };
+    assert_eq!(details(&repo.root())["forkedFrom"], fork);
+    assert_eq!(details(&record)["externalTargets"], named);
+    let find = |target: Value| {
+        let found = repo.ask("timeline", json!({"externalTarget": target}));
+        found["entries"].as_array().unwrap().len()
+    };
+    assert_eq!(find(json!({"repoId": elsewhere})), 1);
+    assert_eq!(find(json!({"repoId": elsewhere, "digest": d('c')})), 1);
+    assert_eq!(find(json!({"repoId": elsewhere, "digest": d('b')})), 0);
+    assert_eq!(find(json!({"repoId": repo.id()})), 0);
 }

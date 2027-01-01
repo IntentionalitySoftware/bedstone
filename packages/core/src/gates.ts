@@ -2,9 +2,10 @@ import { own } from "./checks.js";
 import type { BedstoneError, NextAction, QuorumNotMetError, Result, UnmetGate } from "./errors.js";
 import { err, invalid, ok } from "./errors.js";
 import { isDigest } from "./grammar.js";
-import { isDeviceBound, keyMaterials, keyProfile, sameKey } from "./keys.js";
+import { isDeviceBound, keyMaterials, keyProfile, sameKey, sharesMaterial } from "./keys.js";
 import {
   applicableGates,
+  gatesForPaths,
   holdsRole,
   implicitGate,
   isInWindow,
@@ -20,10 +21,21 @@ import {
   isKeyRevoked,
   notFound,
   requireEntry,
+  treeOf,
+  type ContentArtifact,
   type RepositoryState,
   type VerifiedEntry,
 } from "./state.js";
-import type { ApprovalArtifact, KeyEntry, KeyMaterial, KeyProfile, Policy, PromoteArtifact } from "./types.js";
+import { changedPaths } from "./trees.js";
+import type {
+  ApprovalArtifact,
+  KeyEntry,
+  KeyMaterial,
+  KeyProfile,
+  Policy,
+  PromoteArtifact,
+  StageArtifact,
+} from "./types.js";
 
 type Decision = VerifiedEntry<ApprovalArtifact>;
 
@@ -58,6 +70,20 @@ function authorsOf(state: RepositoryState, stageDigest: string, evaluating: Poli
 
 function isAuthor(authors: Authors, key: KeyEntry): boolean {
   return authors.keyIds.has(key.id) || keyMaterials(key).some((material) => authors.materials.has(material));
+}
+
+/** The paths a tree-mode stage adds, removes, or changes relative to its base (§8.1). */
+export function stagedPaths(state: RepositoryState, stage: StageArtifact): readonly string[] {
+  const base = state.getEntry(stage.baseCommit)!.artifact as ContentArtifact;
+  return changedPaths(treeOf(state, base), treeOf(state, stage));
+}
+
+/** The gates of a policy that apply to a stage (§8.1). */
+export function gatesOfStage(state: RepositoryState, policy: Policy, stage: StageArtifact): readonly EffectiveGate[] {
+  const gates = applicableGates(policy, stage.targetRef);
+  return stage.refMode === "tree" && gates.some(({ pathPrefixes }) => pathPrefixes)
+    ? gatesForPaths(gates, stagedPaths(state, stage))
+    : gates;
 }
 
 /** The inputs that every gate of one evaluation shares (§8.4). */
@@ -101,75 +127,81 @@ function evaluateGate(context: EvaluationContext, gate: EffectiveGate): GateOutc
 
   const signedWith = ({ artifact }: Decision): KeyEntry =>
     own(governingPolicy(state, artifact).keys, artifact.signers[0]!.keyId)!;
+  /** The signer's entry under the evaluating policy, when it may decide for this gate. */
+  const deciderOf = ({ artifact }: Decision): KeyEntry | undefined => {
+    const key = own(policy.keys, artifact.signers[0]!.keyId);
+    if (!key || isKeyRevoked(state, key, bound)) return undefined;
+    if (!holdsRole(key, gate.roles) || !holdsRole(key, approvalRoles)) return undefined;
+    return gate.scope === undefined || key.approvalScopes?.includes(gate.scope) ? key : undefined;
+  };
+  const isRelevantRejection = ({ artifact: { decision, scope } }: Decision): boolean =>
+    decision === "rejected" && (scope === undefined || scope === gate.scope);
 
-  // Every policy key has distinct materials, so a key ID identifies one key fingerprint here. A
-  // decision belongs to it when the signer's key had the same fingerprint under its own policy.
-  const byKey = new Map<string, { key: KeyEntry; decisions: Decision[] }>();
-  for (const decision of decisions) {
-    const { keyId } = decision.artifact.signers[0]!;
-    const key = own(policy.keys, keyId);
-    if (!key || !sameKey(key, signedWith(decision)) || isKeyRevoked(state, key, bound)) continue;
-    if (!holdsRole(key, gate.roles) || !holdsRole(key, approvalRoles)) continue;
-    if (gate.scope !== undefined && !key.approvalScopes?.includes(gate.scope)) continue;
-    const group = byKey.get(keyId) ?? { key, decisions: [] };
-    group.decisions.push(decision);
-    byKey.set(keyId, group);
+  // Two decisions are by one key when their signers share a material, whatever ID or profile each
+  // had (§6.3). Ranks are places in decision order.
+  const lastRejection = new Map<string, number>();
+  const lastApproval = new Map<string, number>();
+  const note = (ranks: Map<string, number>, decision: Decision, rank: number): void => {
+    for (const material of keyMaterials(signedWith(decision))) ranks.set(material, rank);
+  };
+  const isLast = (ranks: ReadonlyMap<string, number>, decision: Decision, rank: number): boolean =>
+    keyMaterials(signedWith(decision)).every((material) => (ranks.get(material) ?? -1) < rank);
+
+  for (const [rank, decision] of decisions.entries()) {
+    if (isRelevantRejection(decision)) note(lastRejection, decision, rank);
   }
 
-  const approvals: CountedDecision[] = [];
-  const rejections: CountedDecision[] = [];
-  const notDeviceBound: CountedDecision[] = [];
-  const byAuthors: CountedDecision[] = [];
-  for (const { key, decisions: ranked } of byKey.values()) {
-    const excluded = authors !== undefined && isAuthor(authors, key);
-    const isRejection = ({ artifact: { decision, scope } }: Decision): boolean =>
-      decision === "rejected" && (scope === undefined || scope === gate.scope);
-    const activeRejection = ranked.findLast(isRejection);
-    // The key may have signed its last rejection under another ID that an earlier policy gave it.
-    const lastRejection = decisions.findLast((decision) => isRejection(decision) && sameKey(key, signedWith(decision)));
-    const eligible =
+  const approvals = new Map<string, CountedDecision>();
+  const notDeviceBound = new Map<string, CountedDecision>();
+  const byAuthors = new Map<string, CountedDecision>();
+  for (const [rank, decision] of decisions.entries()) {
+    const { digest, artifact } = decision;
+    if (artifact.decision !== "approved" || artifact.scope !== gate.scope || candidates?.has(digest) === false) continue;
+    const key = deciderOf(decision);
+    const counts =
+      key &&
+      sameKey(key, signedWith(decision)) &&
       isProfileAllowed(policy, "approval", key) &&
+      isInWindow(key, artifact.signedAt) &&
       isInWindow(key, at) &&
-      (nowMs === undefined || isInWindow(key, nowMs));
-    // Only approvals after the key's last relevant rejection can count, so a counting approval
-    // always lifts that rejection as well.
-    const standing = ranked.filter(
-      ({ digest, artifact }, i) =>
-        eligible &&
-        (!lastRejection || compareDecisions(lastRejection, ranked[i]!) < 0) &&
-        artifact.decision === "approved" &&
-        artifact.scope === gate.scope &&
-        (candidates?.has(digest) ?? true) &&
-        isInWindow(key, artifact.signedAt) &&
-        (!gate.requireWebAuthn || artifact.signatures[0]!.type === "webauthn-es256"),
-    );
-    const counting = standing.findLast(
-      ({ artifact }) => !gate.deviceBoundOnly || isDeviceBound(artifact.signatures[0]!),
-    );
-    if (excluded) {
-      if (counting) byAuthors.push({ decision: counting, key });
-    } else if (counting) {
-      approvals.push({ decision: counting, key });
+      (nowMs === undefined || isInWindow(key, nowMs)) &&
+      (!gate.requireWebAuthn || artifact.signatures[0]!.type === "webauthn-es256") &&
+      isLast(lastRejection, decision, rank);
+    if (!counts) continue;
+    const excluded = authors !== undefined && isAuthor(authors, key);
+    if (gate.deviceBoundOnly && !isDeviceBound(artifact.signatures[0]!)) {
+      if (!excluded) notDeviceBound.set(key.id, { decision, key });
+    } else if (excluded) {
+      byAuthors.set(key.id, { decision, key });
     } else {
-      if (standing.length > 0) notDeviceBound.push({ decision: standing.at(-1)!, key });
-      if (activeRejection) rejections.push({ decision: activeRejection, key });
+      approvals.set(key.id, { decision, key });
+      note(lastApproval, decision, rank);
     }
   }
-  const inDecisionOrder = (counted: CountedDecision[]): readonly CountedDecision[] =>
-    counted.sort((a, b) => compareDecisions(a.decision, b.decision));
+
+  const rejections = new Map<string, CountedDecision>();
+  for (const [rank, decision] of decisions.entries()) {
+    const key = isRelevantRejection(decision) ? deciderOf(decision) : undefined;
+    if (!key || !sharesMaterial(key, signedWith(decision)) || (authors && isAuthor(authors, key))) continue;
+    if (isLast(lastApproval, decision, rank)) rejections.set(key.id, { decision, key });
+  }
+
+  const inDecisionOrder = (counted: ReadonlyMap<string, CountedDecision>): readonly CountedDecision[] =>
+    [...counted.values()].sort((a, b) => compareDecisions(a.decision, b.decision));
   return {
     gate,
     approvals: inDecisionOrder(approvals),
     rejections: inDecisionOrder(rejections),
-    satisfied: approvals.length >= gate.k,
-    notDeviceBound,
-    byAuthors,
+    satisfied: approvals.size >= gate.k,
+    notDeviceBound: [...notDeviceBound.values()].filter(({ key }) => !approvals.has(key.id)),
+    byAuthors: [...byAuthors.values()],
   };
 }
 
 /** One gate as §8.8 reports it. `evaluateStageGates` and `explain` share this shape. */
 export interface GateReport {
   readonly scope?: string;
+  readonly pathPrefixes?: readonly string[];
   readonly required: number;
   readonly achieved: number;
   readonly satisfied: boolean;
@@ -189,6 +221,7 @@ export interface GateReport {
 function report({ gate, approvals, rejections, satisfied }: GateOutcome): GateReport {
   return {
     ...(gate.scope !== undefined ? { scope: gate.scope } : {}),
+    ...(gate.pathPrefixes ? { pathPrefixes: gate.pathPrefixes } : {}),
     required: gate.k,
     achieved: approvals.length,
     satisfied,
@@ -218,9 +251,15 @@ export interface GateSummary {
   readonly implicitGate?: GateReport;
 }
 
-/** Evaluates every gate that applies to a ref, or the implicit gate when none does (§8.8). */
-export function summarizeGates(context: EvaluationContext, ref: string): GateSummary {
-  const gates = applicableGates(context.policy, ref);
+/** The scopes of some gates, each once, in policy order. */
+function scopesOf(outcomes: readonly GateOutcome[]): readonly string[] {
+  return [...new Set(outcomes.map(({ gate }) => gate.scope!))];
+}
+
+/** Evaluates every gate that applies to the stage, or the implicit gate when none does (§8.8). */
+export function summarizeGates(context: EvaluationContext): GateSummary {
+  const { state, stageDigest, policy } = context;
+  const gates = gatesOfStage(state, policy, requireEntry(state, stageDigest, "stage").artifact);
   if (gates.length === 0) {
     const implicit = evaluateGate(context, implicitGate(context.policy));
     const rejected = implicit.rejections.length > 0 && !implicit.satisfied;
@@ -231,7 +270,7 @@ export function summarizeGates(context: EvaluationContext, ref: string): GateSum
   return {
     ready: unmet.length === 0,
     rejected: unmet.some(({ rejections }) => rejections.length > 0),
-    missingScopes: unmet.map(({ gate }) => gate.scope!),
+    missingScopes: scopesOf(unmet),
     gates: outcomes.map(report),
   };
 }
@@ -271,7 +310,7 @@ export function evaluateStageGates(
     targetRef,
     evaluatedPolicy: state.activePolicyDigest,
     asOfMs,
-    ...summarizeGates(context, targetRef),
+    ...summarizeGates(context),
   });
 }
 
@@ -289,8 +328,8 @@ export interface PromotionContext {
 /** Evaluates the gates and quorums of a promotion, one source stage at a time (§8.3). */
 export function authorizePromotion(context: PromotionContext): BedstoneError | undefined {
   const { state, promote, policy, nowMs } = context;
-  const gates = applicableGates(policy, promote.ref);
   for (const stageDigest of promote.sourceStages) {
+    const gates = gatesOfStage(state, policy, requireEntry(state, stageDigest, "stage").artifact);
     const evaluation: EvaluationContext = {
       state,
       stageDigest,
@@ -349,22 +388,23 @@ function checkGated(
       achieved: first.approvals.length,
       unmetGates: unmet.map(({ gate, approvals }) => ({
         scope: gate.scope!,
+        ...(gate.pathPrefixes ? { pathPrefixes: gate.pathPrefixes } : {}),
         required: gate.k,
         achieved: approvals.length,
         distinctFromAuthor: gate.distinctFromAuthor,
       })),
-      nextActions: unmet.map(({ gate }) => ({ kind: "request_approval", scope: gate.scope! })),
+      nextActions: scopesOf(unmet).map((scope) => ({ kind: "request_approval", scope })),
     });
   }
-  if (signerKeys.some((key) => holdsRole(key, policy.approvalGateExecutorRoles ?? []))) return undefined;
-  const quorum = promotionQuorum(policy);
-  const promoters = signerKeys.filter((key) => holdsRole(key, quorum.roles));
   const authors = policy.promotionQuorum.distinctFromAuthor ? authorsOf(state, stageDigest, policy) : undefined;
-  const counted = promoters.filter((key) => !authors || !isAuthor(authors, key));
+  const standing = signerKeys.filter((key) => !authors || !isAuthor(authors, key));
+  if (standing.some((key) => holdsRole(key, policy.approvalGateExecutorRoles ?? []))) return undefined;
+  const quorum = promotionQuorum(policy);
+  const counted = standing.filter((key) => holdsRole(key, quorum.roles));
   if (counted.length >= quorum.k) return undefined;
   return quorumNotMet(context, stageDigest, {
     message: "The gates are satisfied, and the promotion lacks a promotion quorum",
-    reason: counted.length < promoters.length ? "distinct_from_author" : "insufficient_signatures",
+    reason: standing.length < signerKeys.length ? "distinct_from_author" : "insufficient_signatures",
     required: quorum.k,
     achieved: counted.length,
     nextActions: [{ kind: "promote", stageDigest, ref: promote.ref }],

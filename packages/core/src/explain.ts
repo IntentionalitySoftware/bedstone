@@ -1,5 +1,5 @@
-import { describeChanges, type Change, type ChangeBounds, type ContentChanges, type EvidenceGap } from "./changes.js";
-import { integer, object, oneOf, own } from "./checks.js";
+import { changeBounds, describeChanges, type Change, type ChangeBounds, type ContentChanges, type EvidenceGap } from "./changes.js";
+import { oneOf, own } from "./checks.js";
 import { compareCodeUnits } from "./encoding.js";
 import { err, invalid, ok, type NextAction, type Result } from "./errors.js";
 import { isTimestamp, summarizeGates, type EvaluationContext, type GateReport, type GateSummary } from "./gates.js";
@@ -34,6 +34,7 @@ import type {
   DelegatableKind,
   DelegationArtifact,
   DelegationAttribution,
+  ExternalTarget,
   FileTree,
   InceptionArtifact,
   KeyProfile,
@@ -52,7 +53,6 @@ import type {
 export const EXPLAIN_SCHEMA_VERSION = 2;
 
 const SOURCES = ["local", "bundle", "remote"] as const;
-const DEFAULT_BOUNDS: ChangeBounds = { maxChanges: 256, maxJsonBytes: 65_536, maxTextPatchBytes: 16_384 };
 
 export type ExplainSource = (typeof SOURCES)[number];
 
@@ -164,6 +164,10 @@ export interface PolicyDetails {
   readonly revokedKeyIds: readonly string[];
   readonly allowedKeyTypes: readonly KeyProfile[];
   readonly allowedKeyTypesByKind?: Policy["allowedKeyTypesByKind"];
+  /** The origins in force under the policy (§3.6). */
+  readonly allowedOrigins: readonly string[];
+  readonly policySource?: Policy["policySource"];
+  readonly forkedFrom?: InceptionArtifact["forkedFrom"];
   readonly replacedBy?: string;
 }
 
@@ -172,6 +176,8 @@ export interface RecordDetails {
   readonly targetDigests: readonly string[];
   readonly pinned: readonly string[];
   readonly attachments: readonly Attachment[];
+  readonly externalTargets?: readonly ExternalTarget[];
+  readonly ephemeral?: true;
   readonly lane?: { readonly head: string; readonly length: number; readonly position: number };
 }
 
@@ -223,7 +229,6 @@ export interface Explanation {
   readonly details?: PolicyDetails | RecordDetails | DelegationDetails | RevocationDetails;
 }
 
-const boundsShape = object({}, { maxChanges: integer(1), maxJsonBytes: integer(1), maxTextPatchBytes: integer(1) });
 const sourceShape = oneOf(SOURCES);
 
 /** The members of a result that depend on the kind of the subject. */
@@ -246,8 +251,10 @@ interface Reader {
 export async function explainArtifact(input: ExplainInput): Promise<Result<Explanation>> {
   const { state, subject, asOfMs, source, expectedId, checkpoint = { status: "absent" } } = input;
   if (!isTimestamp(asOfMs)) return err(invalid("asOfMs is a timestamp", "asOfMs"));
-  const malformed = sourceShape(source, "source") ?? boundsShape(input.bounds ?? {}, "bounds");
+  const malformed = sourceShape(source, "source");
   if (malformed) return err(invalid(malformed.message, malformed.path));
+  const bounds = changeBounds(input.bounds);
+  if (!bounds.ok) return bounds;
   if (expectedId !== undefined && expectedId !== state.repoId) {
     return err({
       code: "DigestMismatch",
@@ -259,7 +266,7 @@ export async function explainArtifact(input: ExplainInput): Promise<Result<Expla
   const resolved = resolveSubject(state, subject);
   if (!resolved.ok) return resolved;
   const entry = state.entries.get(resolved.value.digest)!;
-  const reader: Reader = { state, asOfMs, bounds: { ...DEFAULT_BOUNDS, ...input.bounds }, blobs: input.blobs };
+  const reader: Reader = { state, asOfMs, bounds: bounds.value, blobs: input.blobs };
   const findings = await examine(reader, entry);
   if (!findings.ok) return findings;
   const { basis, ...rest } = findings.value;
@@ -412,7 +419,7 @@ function gatesOf({ gates, implicitGate }: GateSummary): Pick<Explanation, "gates
 }
 
 /** The gates of an open stage under the active policy, as `evaluateStageGates` evaluates them (§8.8). */
-function openStageGates({ state, asOfMs }: Reader, { digest, artifact: stage }: EntryOf<StageArtifact>): GateSummary {
+function openStageGates({ state, asOfMs }: Reader, { digest }: EntryOf<StageArtifact>): GateSummary {
   const context: EvaluationContext = {
     state,
     stageDigest: digest,
@@ -420,7 +427,7 @@ function openStageGates({ state, asOfMs }: Reader, { digest, artifact: stage }: 
     at: asOfMs,
     bound: state.log.length,
   };
-  return summarizeGates(context, stage.targetRef);
+  return summarizeGates(context);
 }
 
 async function examineOpenStage(reader: Reader, entry: EntryOf<StageArtifact>): Promise<Result<Findings>> {
@@ -516,7 +523,7 @@ async function examinePromotion(
     },
     status: "promoted",
     ...content.value,
-    ...gatesOf(summarizeGates(context, promote.ref)),
+    ...gatesOf(summarizeGates(context)),
     promotion: {
       promoteDigest: digest,
       seq,
@@ -583,24 +590,29 @@ function examineDecision(reader: Reader, { artifact: approval }: EntryOf<Approva
 
 function policyDetails(
   state: RepositoryState,
-  { digest, position, artifact: { policy } }: EntryOf<InceptionArtifact | PolicyArtifact>,
+  { digest, position, artifact }: EntryOf<InceptionArtifact | PolicyArtifact>,
 ): PolicyDetails {
+  const { policy } = artifact;
+  const forkedFrom = artifact.kind === "inception" ? artifact.forkedFrom : undefined;
   const keyIds = Object.keys(policy.keys).sort(compareCodeUnits);
   const replacedBy = state.log
     .slice(position + 1)
-    .find(({ artifact }) => artifact.kind === "policy" && artifact.policyRef === digest)?.digest;
+    .find(({ artifact: later }) => later.kind === "policy" && later.policyRef === digest)?.digest;
   return {
     keyIds,
     revokedKeyIds: keyIds.filter((keyId) => isKeyRevoked(state, policy.keys[keyId]!)),
     // No member of allowedKeyTypesByKind applies to an unnamed kind, so this is the general list.
     allowedKeyTypes: allowedProfiles({ ...policy, allowedKeyTypesByKind: {} }, "stage"),
     ...(policy.allowedKeyTypesByKind ? { allowedKeyTypesByKind: policy.allowedKeyTypesByKind } : {}),
+    allowedOrigins: policy.allowedOrigins ?? state.allowedOrigins,
+    ...(policy.policySource ? { policySource: policy.policySource } : {}),
+    ...(forkedFrom ? { forkedFrom } : {}),
     ...(replacedBy !== undefined ? { replacedBy } : {}),
   };
 }
 
 function recordDetails(state: RepositoryState, { digest, position, artifact: record }: EntryOf<RecordArtifact>): RecordDetails {
-  const { schema, series, topic, targetDigests, attachments = [] } = record;
+  const { schema, series, topic, targetDigests, attachments = [], externalTargets, ephemeral } = record;
   const lane = series === undefined ? undefined : state.lanes.get(laneKey(topic, series));
   let place = 0;
   for (let at: string | undefined = digest; at !== undefined; place++) {
@@ -612,6 +624,8 @@ function recordDetails(state: RepositoryState, { digest, position, artifact: rec
     // A target that became durable at the record's own position was not durable before it.
     pinned: targetDigests.filter((target) => state.durableAt.get(target) === position),
     attachments,
+    ...(externalTargets ? { externalTargets } : {}),
+    ...(ephemeral ? { ephemeral } : {}),
     ...(lane ? { lane: { head: lane.head, length: lane.length, position: place } } : {}),
   };
 }

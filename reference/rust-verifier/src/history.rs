@@ -82,13 +82,13 @@ pub fn diff(state: &State, from: &str, to: &str, bounds: Option<&Value>) -> Resu
         "a tree artifact cannot be compared with a log artifact",
     )?;
     match mode_of(from) {
-        RefMode::Tree => Ok(diff_trees(state, from, to)),
+        RefMode::Tree => Ok(diff_trees(from, to)),
         RefMode::Log => diff_logs(state, from, to, max_entries),
     }
 }
 
-fn diff_trees(state: &State, from: &Entry, to: &Entry) -> Value {
-    let (before, after) = (state.tree(from), state.tree(to));
+fn diff_trees(from: &Entry, to: &Entry) -> Value {
+    let (before, after) = (from.tree.as_deref(), to.tree.as_deref());
     let (mut added, mut modified, mut deleted) = (Vec::new(), Vec::new(), Vec::new());
     for path in changed_paths(before, after) {
         let of = |tree: Option<&Tree>| tree.and_then(|t| t.get(path)).map(file_json);
@@ -225,7 +225,8 @@ fn blame_tree(
     let Some(path) = path.as_str().filter(|p| p.is_empty() || is_tree_path(p)) else {
         return err(Code::InvalidManifest, "not a path, a prefix, or \"\"");
     };
-    let tree = state.tree(subject).expect("the subject is a tree artifact");
+    let tree = subject.tree.as_deref();
+    let tree = tree.expect("the subject is a tree artifact");
     let covered: Vec<&str> = sorted_paths(tree)
         .into_iter()
         .filter(|p| path.is_empty() || covers(path, p))
@@ -251,7 +252,7 @@ fn tree_origin<'a>(
     file: &FileEntry,
     steps: &mut Steps,
 ) -> Option<(&'a Arc<Entry>, Option<&'a Arc<Entry>>)> {
-    let carries = |entry: &Entry| state.tree(entry).and_then(|t| t.get(path)) == Some(file);
+    let carries = |entry: &Entry| entry.tree.as_ref().and_then(|t| t.get(path)) == Some(file);
     let mut origin = subject;
     while let Some(parent) = origin.manifest.parents().first() {
         let parent = state.logged(parent);

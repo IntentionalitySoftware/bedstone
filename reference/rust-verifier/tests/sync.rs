@@ -626,3 +626,80 @@ fn only_a_checkpoint_exposes_a_withheld_revocation() {
     assert_eq!(result["attestedThroughSeq"], 8);
     assert_eq!(next.pin.unwrap().to_json(), result["checkpoint"]["nextPin"]);
 }
+
+#[test]
+fn ephemeral_records_follow_their_stages() {
+    let c = cast();
+    let mut repo = c.repo();
+    let one = repo.stage(&[("a", "2")], &c.author);
+    let two = repo.stage(&[("a", "3")], &c.author);
+    let passing = |targets: &[&String]| json!({"targetDigests": targets, "ephemeral": true});
+    let before = repo.state.fingerprint();
+    let both = repo.record("note", passing(&[&one, &two]), &c.author);
+    let first = repo.record("note", passing(&[&one]), &c.author);
+    assert_eq!(repo.state.fingerprint(), before);
+    assert!(!repo.state.is_durable(&one));
+    // Nothing permanent may point at a record that can still disappear.
+    for (kind, members) in [
+        (
+            "record",
+            json!({"topic": "note", "targetDigests": [first], "payload": {}}),
+        ),
+        (
+            "approval",
+            json!({"targetDigest": first, "decision": "approved"}),
+        ),
+    ] {
+        assert_eq!(
+            repo.try_add(kind, members, &[&c.founder]),
+            Code::BindingMismatch
+        );
+    }
+    let not_a_stage = merge(
+        passing(&[&repo.root()]),
+        json!({"topic": "note", "payload": {}}),
+    );
+    assert_eq!(
+        repo.try_add("record", not_a_stage, &[&c.author]),
+        Code::BindingMismatch
+    );
+
+    // Collecting one target takes the shared record and leaves the other.
+    let log = collect(&repo.state, std::slice::from_ref(&two)).unwrap();
+    let kept: Vec<_> = log
+        .iter()
+        .map(|item| item.manifest.digest.as_str())
+        .collect();
+    assert!(kept.contains(&first.as_str()) && !kept.contains(&both.as_str()));
+
+    let cursor = repo.state.last_seq();
+    let behind = repo.clone();
+    let vote = repo.decide(&one, "approved", None, &c.founder);
+    let landed = repo.promote(&one, &[&vote], &[&c.founder]);
+    let order = repo.state.durable_order();
+    assert_eq!(
+        &order[order.len() - 4..],
+        [&one, &vote, &landed, &first].map(String::clone)
+    );
+    assert!(!repo.state.is_durable(&both));
+    let pin = repo.record("note", json!({"targetDigests": [two, first]}), &c.founder);
+    let order = repo.state.durable_order();
+    assert_eq!(
+        &order[order.len() - 3..],
+        [&two, &pin, &both].map(String::clone)
+    );
+    let records: Vec<String> = [&first, &pin, &both].map(String::clone).to_vec();
+    assert_eq!(
+        repo.state.fingerprint().records_digest,
+        run("bedstone.records", &repo.id(), &records)
+    );
+
+    // A replica without the stages gets them, and their records, as prerequisites.
+    let log = collect(&behind.state, &[one.clone(), two.clone()]).unwrap();
+    let bare = Repo {
+        state: verify_repository(&log, Options::default()).unwrap(),
+        ..behind
+    };
+    let (next, _) = apply(&replica(&bare, cursor), &repo.export(Some(cursor), &[])).unwrap();
+    assert_eq!(next.state.fingerprint(), repo.state.fingerprint());
+}

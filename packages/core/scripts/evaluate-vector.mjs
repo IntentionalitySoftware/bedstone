@@ -21,6 +21,12 @@ export function comparable(result) {
 
 const outcome = (result, view = (value) => value) => (result.ok ? { ok: true, ...view(result.value) } : failure(result.error));
 
+/** Whether an artifact is discarded with the stages in `discarded`: an approval or an ephemeral record of one (§13.3). */
+export function goesWith(artifact, discarded) {
+  if (artifact.kind === "approval") return discarded.has(artifact.targetDigest);
+  return artifact.kind === "record" && artifact.ephemeral === true && artifact.targetDigests.some((target) => discarded.has(target));
+}
+
 /**
  * `load` returns the bytes of a fixture by its path in the suite. A fixture is decoded and verified
  * once, however many vectors use it.
@@ -56,15 +62,13 @@ export function createEvaluator(core, load) {
     });
   }
 
-  /** The log without these stages, the stages that integrate them, and the approvals of either (§13.3). */
+  /** The log without these stages, the stages that integrate them, and the approvals and ephemeral records of either (§13.3). */
   async function collect(state, digests) {
     const discarded = new Set(digests);
     for (const [digest, { lineage }] of state.stages) {
       if (digests.some((collected) => lineage.has(collected))) discarded.add(digest);
     }
-    const kept = state.log.filter(
-      ({ digest, artifact }) => !discarded.has(digest) && !(artifact.kind === "approval" && discarded.has(artifact.targetDigest)),
-    );
+    const kept = state.log.filter(({ digest, artifact }) => !discarded.has(digest) && !goesWith(artifact, discarded));
     const verified = await core.verifyRepository(kept.map(({ seq, digest, artifact }) => ({ seq, digest, artifact })));
     if (!verified.ok) throw new Error(`The collected log does not verify: ${verified.error.message}`);
     return verified.value;
@@ -137,6 +141,17 @@ export function createEvaluator(core, load) {
     async diff({ fixture, input: { from, to, bounds } }) {
       const { state } = await open(fixture);
       return outcome(core.diff(state, from, to, bounds));
+    },
+
+    async changes({ fixture, input: { from, to, bounds } }) {
+      const { bundle, state } = await open(fixture);
+      const blobs = bundle.header.blobs === "all" ? bundle.blobs : undefined;
+      return outcome(await core.changes(state, from, to, { ...(bounds ? { bounds } : {}), ...(blobs ? { blobs } : {}) }));
+    },
+
+    async policy_source({ fixture, input: { sourceFixture } }) {
+      const [{ state }, source] = [await open(fixture), await open(sourceFixture)];
+      return outcome(core.policyMatchesSource(state, source.state));
     },
 
     async blame({ fixture, input: { subject, pathOrRange, bounds } }) {

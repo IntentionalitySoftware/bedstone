@@ -114,7 +114,7 @@ export class Suite {
 
   write(directory, files) {
     assert.deepEqual(this.problems, []);
-    const used = new Set(this.vectors.flatMap(({ fixture, input }) => [fixture, input.baseFixture]));
+    const used = new Set(this.vectors.flatMap(({ fixture, input }) => [fixture, input.baseFixture, input.sourceFixture]));
     for (const path of this.fixtures.keys()) assert.ok(used.has(path), `${path} is not used`);
     for (const [path, bytes] of [...this.fixtures, ...Object.entries(files)]) {
       mkdirSync(dirname(join(directory, path)), { recursive: true });

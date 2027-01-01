@@ -91,6 +91,11 @@ describe("the package", () => {
   it("gives every error a class and a status", () => {
     expect(core.errorHttpStatus("PolicyRefStale")).toBe(409);
     expect(core.errorClass("ReferenceUnresolved")).toBe("evidence_missing");
-    for (const { httpStatus } of Object.values(core.ERROR_CODES)) expect([401, 403]).not.toContain(httpStatus);
+    // A protocol result never looks like a rejected access token (§20).
+    const accessControl = Object.entries(core.ERROR_CODES).filter(([, { httpStatus }]) => [401, 403].includes(httpStatus));
+    expect(accessControl).toEqual([
+      ["Unauthorized", { class: "host_refusal", httpStatus: 401 }],
+      ["Forbidden", { class: "host_refusal", httpStatus: 403 }],
+    ]);
   });
 });

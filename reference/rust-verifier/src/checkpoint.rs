@@ -230,7 +230,7 @@ pub fn verify_checkpoint(
     let signing = Signing {
         state,
         policy,
-        rp: state.relying_party(),
+        rp: &state.relying_party().under(policy),
         kind: CHECKPOINT,
         digest: &checkpoint.digest,
         signed_at: checkpoint.signed_at,

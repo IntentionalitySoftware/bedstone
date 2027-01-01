@@ -62,7 +62,10 @@ codes! {
     BundleTruncated => SyncIntegrity,
     CorruptProjection => SyncIntegrity,
     UnsupportedAlgorithm => Environment,
+    Unauthorized => HostRefusal,
+    Forbidden => HostRefusal,
     StageCollected => HostRefusal,
+    RepositoryErased => HostRefusal,
     PayloadTooLarge => HostRefusal,
     RateLimited => HostRefusal,
     CapacityExceeded => HostRefusal,
@@ -139,13 +142,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn thirty_two_codes_in_their_classes() {
+    fn thirty_five_codes_in_their_classes() {
         let count = |class| Code::ALL.iter().filter(|c| c.class() == class).count();
-        assert_eq!(Code::ALL.len(), 32);
+        assert_eq!(Code::ALL.len(), 35);
         assert_eq!(count(Class::ProtocolRejection), 20);
         assert_eq!(count(Class::EvidenceMissing), 4);
         assert_eq!(count(Class::SyncIntegrity), 3);
         assert_eq!(count(Class::Environment), 1);
-        assert_eq!(count(Class::HostRefusal), 4);
+        assert_eq!(count(Class::HostRefusal), 7);
     }
 }

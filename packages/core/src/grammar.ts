@@ -16,6 +16,9 @@ export const LIMITS = {
   establishedRefs: 1024,
   lineage: 256,
   pins: 32,
+  ephemeralTargets: 32,
+  deltaTreeFiles: 10_000,
+  deltaTreePathMetadataBytes: 2_097_152,
   durationMs: 31_536_000_000,
 } as const;
 

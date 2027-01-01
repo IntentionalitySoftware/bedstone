@@ -147,10 +147,8 @@ impl Decoder {
                     "an artifact does not match its digest",
                 )?;
                 valid(
-                    !is_delta
-                        || seq > from_seq
-                        || matches!(manifest.kind, Kind::Stage | Kind::Approval),
-                    "a prerequisite is not a stage or an approval",
+                    !is_delta || seq > from_seq || manifest.can_lack_durability(),
+                    "a prerequisite is not a stage, an approval, or an ephemeral record",
                 )?;
                 self.artifacts.push(Logged {
                     seq,
@@ -344,7 +342,7 @@ pub fn export(state: &State, options: ExportOptions<'_>) -> Result<String> {
     Ok(records.iter().map(|r| canonicalize(r) + "\n").collect())
 }
 
-/// The stages and approvals logged by `base` that a replica at `base` may lack and the range needs.
+/// The stages, approvals, and ephemeral records logged by `base` that a replica at `base` may lack and the range needs.
 fn prerequisites(state: &State, base: &State) -> HashSet<String> {
     let mut needed: HashSet<&str> = HashSet::new();
     for entry in state
@@ -608,7 +606,8 @@ pub fn apply_delta(
     Ok((next, result))
 }
 
-/// Discards stages that are not durable, every stage built from one, and their approvals (§13.3).
+/// Discards stages that are not durable, every stage built from one, and the approvals and
+/// ephemeral records of either (§13.3).
 pub fn collect(state: &State, digests: &[String]) -> Result<Vec<Logged>> {
     for digest in digests {
         valid(
@@ -627,7 +626,10 @@ pub fn collect(state: &State, digests: &[String]) -> Result<Vec<Logged>> {
         .entries()
         .iter()
         .filter(|entry| {
-            !collected(entry.digest()) && !entry.manifest.approval_target().is_some_and(collected)
+            let record = entry.manifest.as_record().filter(|r| r.is_ephemeral);
+            !collected(entry.digest())
+                && !entry.manifest.approval_target().is_some_and(collected)
+                && !record.is_some_and(|r| r.target_digests.iter().any(|d| collected(d)))
         })
         .map(|entry| Logged {
             seq: entry.seq,

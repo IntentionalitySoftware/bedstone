@@ -68,7 +68,7 @@ export async function durabilityVectors(suite) {
   await suite.append("neg-promote-of-collected-stage", "A promotion of a stage that was collected", collected, ["promote", await log.promoteBody(d.open)], missing);
 }
 
-const chain = (repoId, type, digests) => {
+export const chain = (repoId, type, digests) => {
   const steps = [JSON.stringify({ repoId, type, version: "0.3" })];
   for (const digest of digests) steps.push(`["sha256:${sha256Hex(steps.at(-1))}","${digest}"]`);
   return steps;

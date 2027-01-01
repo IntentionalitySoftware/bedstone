@@ -36,6 +36,7 @@ export {
   utf8Encode,
 } from "./encoding.js";
 export { MAX_JSON_DEPTH, parseStrictJson, type JsonValue } from "./strict-json.js";
+export { applyTreeDeltas, changedPaths, treeDeltaBetween } from "./trees.js";
 export { LIMITS, isDigest, isRefName, isTreePath, prefixCovers } from "./grammar.js";
 export { isOriginForRpId, isRpId } from "./origins.js";
 
@@ -91,6 +92,7 @@ export {
   isKeyRevoked,
   laneKey,
   pinsOf,
+  resolveTree,
   stateAt,
   stateFingerprintAt,
   treeOf,
@@ -182,4 +184,12 @@ export {
   type RecordDetails,
   type RevocationDetails,
 } from "./explain.js";
-export type { Change, ChangeBounds, EvidenceGap } from "./changes.js";
+export {
+  changes,
+  type Change,
+  type ChangeBounds,
+  type EvidenceGap,
+  type JsonDifference,
+  type TreeContentChanges,
+} from "./changes.js";
+export { policyMatchesSource, type PolicySourceMatch } from "./policy-source.js";

@@ -3,6 +3,7 @@
 use serde_json::{Map, Value};
 
 use crate::error::{Code, Result, err, valid};
+use crate::jcs::utf16_cmp;
 use crate::json::MAX_SAFE_INTEGER;
 
 pub type Object = Map<String, Value>;
@@ -85,6 +86,11 @@ pub fn is_path_prefix(text: &str) -> bool {
 pub fn covers(prefix: &str, path: &str) -> bool {
     path.strip_prefix(prefix)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Whether each string is greater than the one before, in UTF-16 code unit order.
+pub fn is_ascending(items: &[String]) -> bool {
+    items.is_sorted_by(|a, b| utf16_cmp(a, b).is_lt())
 }
 
 /// One closed object. Every member read is remembered, and `finish` rejects any other.

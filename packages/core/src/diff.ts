@@ -5,6 +5,7 @@ import { isTreePath, prefixCovers } from "./grammar.js";
 import {
   attributionOf,
   authorKeyIds,
+  baseOf,
   entriesOf,
   isContent,
   modeOf,
@@ -13,9 +14,11 @@ import {
   requireEntry,
   resolveSubject,
   treeOf,
+  treeWriterOf,
   type ArtifactStore,
   type ContentArtifact,
 } from "./state.js";
+import { sameFile } from "./trees.js";
 import type {
   ArtifactKind,
   DelegationAttribution,
@@ -69,10 +72,6 @@ export interface LogDiff {
   readonly toLength: number;
   readonly truncated: boolean;
   readonly appended: readonly AppendedEntry[];
-}
-
-export function sameFile(a: FileEntry | undefined, b: FileEntry | undefined): boolean {
-  return a !== undefined && b !== undefined && a.sha256 === b.sha256 && a.size === b.size && a.mode === b.mode;
 }
 
 /** Compares two file trees path by path (§18.1). */
@@ -313,14 +312,38 @@ function resolveLines<T, L>(
   return { truncated: false, lines };
 }
 
+/** What an artifact itself writes at a path: a file, nothing, or "inherited" for what its base tree has. */
+function fileWrittenBy(
+  writer: ReturnType<typeof treeWriterOf>,
+  path: string,
+): FileEntry | undefined | "inherited" {
+  if (writer.kind === "inception") return own(writer.tree, path);
+  if (writer.refMode === "log") return undefined;
+  const { tree, treeDelta } = writer;
+  if (tree) return own(tree, path);
+  return own(treeDelta!.set ?? {}, path) ?? (treeDelta!.remove?.includes(path) ? undefined : "inherited");
+}
+
+/** The entry at one path of an artifact's tree, without building the tree. */
+function fileAt(store: ArtifactStore, artifact: ContentArtifact | StageArtifact, path: string): FileEntry | undefined {
+  for (let at = artifact; ; ) {
+    const writer = treeWriterOf(store, at);
+    const file = fileWrittenBy(writer, path);
+    if (file !== "inherited") return file;
+    at = store.getEntry(baseOf(writer as Exclude<typeof writer, { kind: "inception" }>))!.artifact as ContentArtifact;
+  }
+}
+
 function blamePath(store: ArtifactStore, subject: StoreEntry, path: string, budget: StepBudget): Provenance | undefined {
-  const fileIn = (artifact: ContentArtifact | StageArtifact): FileEntry | undefined => own(treeOf(store, artifact), path);
+  const fileIn = (artifact: ContentArtifact | StageArtifact): FileEntry | undefined => fileAt(store, artifact, path);
   let origin = subject;
   const file = fileIn(subject.artifact as ContentArtifact);
   for (;;) {
     const { artifact } = origin;
     const parent = "parents" in artifact ? store.getEntry(artifact.parents[0]!)! : undefined;
-    if (!parent || !sameFile(fileIn(parent.artifact as ContentArtifact), file)) break;
+    // A delta is always against the first parent, so a path it does not name is the same there.
+    const inherited = fileWrittenBy(treeWriterOf(store, artifact as ContentArtifact), path) === "inherited";
+    if (!parent || !(inherited || sameFile(fileIn(parent.artifact as ContentArtifact), file))) break;
     if (!budget.take()) return undefined;
     origin = parent;
   }

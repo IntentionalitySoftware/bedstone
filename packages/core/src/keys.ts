@@ -80,6 +80,12 @@ export function sameKey(a: KeyMaterial, b: KeyMaterial): boolean {
   );
 }
 
+/** Whether two key entries share a material, whatever profile each has (§3.2). */
+export function sharesMaterial(a: KeyMaterial, b: KeyMaterial): boolean {
+  const materials = keyMaterials(b);
+  return keyMaterials(a).some((material) => materials.includes(material));
+}
+
 /** The key fingerprint of §3.2: `<profile>:<sha256 of the public key bytes>`. */
 export async function keyFingerprint(key: KeyMaterial): Promise<Result<string>> {
   const parts: Uint8Array[] = [];

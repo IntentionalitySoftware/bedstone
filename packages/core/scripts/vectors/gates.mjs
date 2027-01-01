@@ -15,7 +15,46 @@ const UNMET = { ready: false, rejected: false, missingScopes: ["security"], gate
 const REJECTED = (rejection) => ({ ready: false, rejected: true, missingScopes: ["security"], gates: [gate(0, [], [rejection])] });
 const REQUEST = [{ kind: "request_approval", scope: "security" }];
 
+/** One key under two profiles is one key, for its approvals and for its rejections (§6.3, §8.4). */
+async function keyIdentityVectors(suite) {
+  const { kit } = suite;
+  const scoped = { scope: "security" };
+  const standalone = { reviewer: { key: kit.key("reviewer"), ...scopes("security", "legal") } };
+  const hybrid = { reviewer: { key: kit.key("reviewer", "ed25519+ml-dsa-65"), ...scopes("security", "legal") } };
+  const log = await base(kit, { approvalGates: [SECURITY_GATE] });
+  const stage = await log.stage();
+
+  const masked = log.clone();
+  const approval = await masked.approve(stage, scoped);
+  await masked.setPolicy({ keys: hybrid });
+  const veto = await masked.reject(stage, scoped);
+  await masked.setPolicy({ keys: standalone });
+  await suite.gates("gates-rejection-under-another-profile-supersedes-approval", "A key approves, rejects as half of a hybrid key, and is registered alone again", masked, stage, REJECTED(veto), { status: "rejected", nextActions: [] });
+  await suite.promoteError("neg-gated-promote-rejection-under-another-profile", "A promotion cites the approval of that key", masked, await masked.make("promote", await masked.promoteBody(stage, { approvals: [approval] })), { reason: "unmet_gates", required: 1, achieved: 0, stageDigest: stage });
+
+  const upgraded = log.clone();
+  const rejection = await upgraded.reject(stage, scoped);
+  await upgraded.setPolicy({ keys: hybrid });
+  await suite.gates("gates-rejection-survives-hybrid-upgrade", "A key rejects and is then paired with a post-quantum companion", upgraded, stage, REJECTED(rejection), { status: "rejected" });
+  const lifted = await upgraded.approve(stage, scoped);
+  await suite.gates("gates-hybrid-approval-lifts-standalone-rejection", "The same key approves as a hybrid key", upgraded, stage, SATISFIED(lifted), { status: "ready_to_promote" });
+
+  const open = await base(kit);
+  const proposal = await open.stage();
+  const objection = await open.reject(proposal, { by: "deputy" });
+  await open.setPolicy({ keys: { deputy: { key: kit.key("deputy", "ed25519+ml-dsa-65"), roles: ["promoter", "steward"] } } });
+  await suite.gates("ungated-rejection-survives-hybrid-upgrade", "On a ref without a gate, a promoter rejects and is then paired with a companion", open, proposal, { ready: false, rejected: true, gates: [], missingScopes: [], implicitGate: { required: 1, achieved: 0, rejections: [{ digest: objection, keyId: "deputy" }] } });
+
+  const lapsed = await base(kit, { approvalGates: [SECURITY_GATE], keys: { spare: { profile: "ecdsa-p384", ...scopes("security") } } });
+  const withdrawn = await lapsed.stage();
+  const first = await lapsed.reject(withdrawn, scoped);
+  await lapsed.approve(withdrawn, scoped);
+  await lapsed.setPolicy({ allowedKeyTypesByKind: { approval: ["ecdsa-p384"] } });
+  await suite.gates("gates-withdrawn-rejection-active-again", "A key rejects and then approves, and a policy stops counting its approval", lapsed, withdrawn, REJECTED(first), { status: "rejected" });
+}
+
 export async function gateVectors(suite) {
+  await keyIdentityVectors(suite);
   const { kit } = suite;
   const start = async (policy = {}, options) => {
     const log = await base(kit, { approvalGates: [SECURITY_GATE], ...policy });

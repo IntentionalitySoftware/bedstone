@@ -50,7 +50,10 @@ export const ERROR_CODES = {
   BundleTruncated: { class: "sync_integrity", httpStatus: 422 },
   CorruptProjection: { class: "sync_integrity", httpStatus: 500 },
   UnsupportedAlgorithm: { class: "environment", httpStatus: 501 },
+  Unauthorized: { class: "host_refusal", httpStatus: 401 },
+  Forbidden: { class: "host_refusal", httpStatus: 403 },
   StageCollected: { class: "host_refusal", httpStatus: 410 },
+  RepositoryErased: { class: "host_refusal", httpStatus: 410 },
   PayloadTooLarge: { class: "host_refusal", httpStatus: 413 },
   RateLimited: { class: "host_refusal", httpStatus: 429 },
   CapacityExceeded: { class: "host_refusal", httpStatus: 507 },
@@ -75,6 +78,7 @@ export type QuorumReason =
 
 export interface UnmetGate {
   readonly scope: string;
+  readonly pathPrefixes?: readonly string[];
   readonly required: number;
   readonly achieved: number;
   readonly distinctFromAuthor: boolean;

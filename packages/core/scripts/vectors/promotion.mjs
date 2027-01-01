@@ -60,6 +60,66 @@ export async function promotionVectors(suite) {
   await suite.append("neg-promote-stage-issuer-key-revoked", "The issuer key of the delegation the stage was signed through was revoked after it", cascaded.world, ["promote", await cascaded.world.promoteBody(cascaded.signed)], "DelegationRevoked");
 
   await integrationVectors(suite);
+  await lineageRevocationVectors(suite);
+  await authorVectors(suite);
+}
+
+/** Step 5 of §8.2 reaches every stage in the lineage. */
+async function lineageRevocationVectors(suite) {
+  const { kit } = suite;
+  const founder = { by: "founder" };
+  const refused = async (id, description, log, stage, code) => suite.append(id, description, log, ["promote", await log.promoteBody(stage)], code);
+  const log = await base(kit);
+  const source = await log.stage();
+  const merged = await log.stage({ sources: [source] }, founder);
+  const outer = await log.stage({ sources: [merged] }, founder);
+  await log.revoke({ keyIds: ["builder"] });
+  await refused("neg-promote-lineage-signer-revoked", "The key that signed a source stage was revoked, and the integrated stage was signed by another key", log, merged, "KeyRevoked");
+  await refused("neg-promote-lineage-signer-revoked-two-levels", "The revoked key signed a source of a source stage", log, outer, "KeyRevoked");
+
+  const agent = await base(kit);
+  const delegation = await agent.delegate();
+  const proposal = await agent.stage({}, { by: delegated(delegation) });
+  const integrated = await agent.stage({ sources: [proposal] }, founder);
+  const own = await agent.stage();
+  const signed = await agent.stage({ sources: [own] }, { by: delegated(delegation) });
+  await agent.revoke({ delegations: [delegation] });
+  await refused("neg-promote-lineage-delegation-revoked", "The delegation that a source stage was signed through was revoked", agent, integrated, "DelegationRevoked");
+  await agent.revoke({ keyIds: ["builder"] });
+  await refused("neg-promote-lineage-key-revoked-precedes-delegation-revoked", "The promoted stage was signed through a revoked delegation, and its source stage by a revoked key", agent, signed, "KeyRevoked");
+}
+
+/** Under distinctFromAuthor no author executes a promotion, in any role (§8.3). */
+async function authorVectors(suite) {
+  const { kit } = suite;
+  const distinct = { k: 1, distinctFromAuthor: true };
+  const gated = (policy) => base(kit, {
+    promotionQuorum: distinct, approvalGates: [SECURITY_GATE], approvalGateExecutorRoles: ["observer"],
+    keys: { auditor: ["observer", "stage"], clerk: ["observer"], lead: ["steward", "stage", "observer"] }, ...policy,
+  });
+  const approved = async (log, stage) => log.promoteBody(stage, { approvals: [await log.approve(stage, { scope: "security" })] });
+  const executed = (stageDigest) => ({ errorCode: "QuorumNotMet", reason: "distinct_from_author", required: 1, achieved: 0, stageDigest, unmetGates: [], nextActions: [{ kind: "promote", stageDigest, ref: "main" }] });
+  const log = await gated();
+  const stage = await log.stage({}, { by: "auditor" });
+  const body = await approved(log, stage);
+  await suite.append("neg-gated-promote-author-executor", "An executor promotes an approved stage that it wrote", log, ["promote", body, { by: "auditor" }], executed(stage));
+  await suite.append("gated-promote-author-and-independent-executor", "The author and another executor sign the same promotion", log, ["promote", body, { by: ["auditor", "clerk"] }]);
+
+  const lineage = await gated();
+  const merged = await lineage.stage({ sources: [await lineage.stage({}, { by: "auditor" })] });
+  await suite.append("neg-gated-promote-lineage-author-executor", "An executor promotes an integrated stage whose source stage it wrote", lineage, ["promote", await approved(lineage, merged), { by: "auditor" }], executed(merged));
+
+  const issued = await gated();
+  const proposal = await issued.stage({}, { by: delegated(await issued.delegate({ issuer: "lead" })) });
+  await suite.append("neg-gated-promote-delegation-issuer-executor", "An executor promotes a stage that its delegate wrote", issued, ["promote", await approved(issued, proposal), { by: "lead" }], executed(proposal));
+
+  const plain = await gated({ approvalGates: undefined, approvalGateExecutorRoles: undefined });
+  const mine = await plain.stage({}, { by: "founder" });
+  await suite.append("neg-ungated-promote-author", "A promoter promotes its own stage on a ref without a gate", plain, ["promote", await plain.promoteBody(mine)], { errorCode: "QuorumNotMet", reason: "distinct_from_author", required: 1, achieved: 0, stageDigest: mine });
+
+  const lax = await gated({ promotionQuorum: { k: 1 } });
+  const allowed = await lax.stage({}, { by: "auditor" });
+  await suite.append("gated-promote-author-executor-without-distinct-from-author", "An executor promotes its own approved stage where distinctFromAuthor is not set", lax, ["promote", await approved(lax, allowed), { by: "auditor" }]);
 }
 
 async function integrationVectors(suite) {

@@ -19,6 +19,43 @@
       "pattern": "^bedstone:[0-9a-f]{64}$",
       "description": "bedstone: followed by the digest of the inception artifact."
     },
+    "ExternalTarget": {
+      "type": "object",
+      "description": "An artifact of another repository. It is a signed claim that is never resolved.",
+      "additionalProperties": false,
+      "required": [
+        "repoId",
+        "digest"
+      ],
+      "properties": {
+        "repoId": {
+          "$ref": "#/$defs/RepoId"
+        },
+        "digest": {
+          "$ref": "#/$defs/Digest"
+        }
+      }
+    },
+    "ForkedFrom": {
+      "type": "object",
+      "description": "Where a repository was forked from. It is a signed claim that is never resolved.",
+      "additionalProperties": false,
+      "required": [
+        "repoId",
+        "artifactDigest"
+      ],
+      "properties": {
+        "repoId": {
+          "$ref": "#/$defs/RepoId"
+        },
+        "artifactDigest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "stateFingerprint": {
+          "$ref": "#/$defs/Fingerprint"
+        }
+      }
+    },
     "LogId": {
       "type": "string",
       "pattern": "^[a-f0-9]{32}$",
@@ -270,6 +307,18 @@
           "maxItems": 256,
           "uniqueItems": true
         },
+        "pathPrefixes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "minItems": 1,
+          "maxItems": 256,
+          "uniqueItems": true,
+          "description": "In ascending order. Narrows the gate to stages that change a path under one of them."
+        },
         "requireWebAuthn": {
           "type": "boolean"
         },
@@ -471,6 +520,16 @@
         "deviceBoundOnly": {
           "type": "boolean"
         },
+        "allowedOrigins": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^https?://[a-z0-9.-]+(:[0-9]{1,5})?$"
+          },
+          "minItems": 1,
+          "uniqueItems": true,
+          "description": "Replaces the allowedOrigins of the inception artifact for what this policy governs."
+        },
         "approvalGates": {
           "type": "array",
           "items": {
@@ -633,6 +692,35 @@
         "$ref": "#/$defs/FileEntry"
       }
     },
+    "TreeDelta": {
+      "type": "object",
+      "description": "How a tree differs from its base tree: that of parents[0] for a commit, and of baseCommit for a stage.",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "set": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/TreePath"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/FileEntry"
+          },
+          "minProperties": 1,
+          "description": "Files that are added or replaced."
+        },
+        "remove": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TreePath"
+          },
+          "minItems": 1,
+          "uniqueItems": true,
+          "description": "Files that are deleted, in ascending order."
+        }
+      },
+      "minProperties": 1
+    },
     "LogEntry": {
       "type": "object",
       "additionalProperties": false,
@@ -720,6 +808,9 @@
         },
         "metadata": {
           "$ref": "#/$defs/StringMap"
+        },
+        "forkedFrom": {
+          "$ref": "#/$defs/ForkedFrom"
         }
       }
     },
@@ -795,7 +886,6 @@
             "message",
             "refMode",
             "parents",
-            "tree",
             "treeDigest"
           ],
           "properties": {
@@ -856,10 +946,26 @@
             "tree": {
               "$ref": "#/$defs/FileTree"
             },
+            "treeDelta": {
+              "$ref": "#/$defs/TreeDelta"
+            },
             "treeDigest": {
-              "$ref": "#/$defs/Digest"
+              "$ref": "#/$defs/Digest",
+              "description": "The digest of the complete tree, in both forms."
             }
-          }
+          },
+          "oneOf": [
+            {
+              "required": [
+                "tree"
+              ]
+            },
+            {
+              "required": [
+                "treeDelta"
+              ]
+            }
+          ]
         },
         {
           "type": "object",
@@ -970,7 +1076,6 @@
             "baseCommit",
             "summary",
             "refMode",
-            "tree",
             "treeDigest"
           ],
           "properties": {
@@ -1030,8 +1135,12 @@
             "tree": {
               "$ref": "#/$defs/FileTree"
             },
+            "treeDelta": {
+              "$ref": "#/$defs/TreeDelta"
+            },
             "treeDigest": {
-              "$ref": "#/$defs/Digest"
+              "$ref": "#/$defs/Digest",
+              "description": "The digest of the complete tree, in both forms."
             },
             "sourceStages": {
               "type": "array",
@@ -1042,7 +1151,19 @@
               "maxItems": 64,
               "uniqueItems": true
             }
-          }
+          },
+          "oneOf": [
+            {
+              "required": [
+                "tree"
+              ]
+            },
+            {
+              "required": [
+                "treeDelta"
+              ]
+            }
+          ]
         },
         {
           "type": "object",
@@ -1656,11 +1777,24 @@
         "prevRecordDigest": {
           "$ref": "#/$defs/Digest"
         },
+        "ephemeral": {
+          "const": true,
+          "description": "The record lives exactly as long as the 1 to 32 stages it targets. Not permitted with series."
+        },
         "targetDigests": {
           "type": "array",
           "items": {
             "$ref": "#/$defs/Digest"
           },
+          "maxItems": 256,
+          "uniqueItems": true
+        },
+        "externalTargets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ExternalTarget"
+          },
+          "minItems": 1,
           "maxItems": 256,
           "uniqueItems": true
         },
@@ -2211,7 +2345,10 @@
         "BundleTruncated",
         "CorruptProjection",
         "UnsupportedAlgorithm",
+        "Unauthorized",
+        "Forbidden",
         "StageCollected",
+        "RepositoryErased",
         "PayloadTooLarge",
         "RateLimited",
         "CapacityExceeded"
@@ -2229,6 +2366,12 @@
       "properties": {
         "scope": {
           "$ref": "#/$defs/Symbol"
+        },
+        "pathPrefixes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "required": {
           "type": "integer",
@@ -2423,6 +2566,12 @@
         "scope": {
           "$ref": "#/$defs/Symbol"
         },
+        "pathPrefixes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "required": {
           "type": "integer",
           "minimum": 1
@@ -2576,9 +2725,36 @@
         "targetDigest": {
           "$ref": "#/$defs/Digest"
         },
+        "externalTarget": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "repoId"
+          ],
+          "properties": {
+            "repoId": {
+              "$ref": "#/$defs/RepoId"
+            },
+            "digest": {
+              "$ref": "#/$defs/Digest"
+            }
+          }
+        },
         "sinceSeq": {
           "type": "integer",
           "minimum": 0
+        },
+        "beforeSeq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "order": {
+          "type": "string",
+          "enum": [
+            "asc",
+            "desc"
+          ],
+          "default": "asc"
         },
         "limit": {
           "type": "integer",
@@ -2691,6 +2867,10 @@
           }
         },
         "nextSinceSeq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "nextBeforeSeq": {
           "type": "integer",
           "minimum": 1
         }
@@ -3164,6 +3344,96 @@
         }
       ]
     },
+    "ContentChanges": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "from",
+        "to",
+        "changes",
+        "evidenceGaps",
+        "truncated"
+      ],
+      "properties": {
+        "from": {
+          "$ref": "#/$defs/Digest"
+        },
+        "to": {
+          "$ref": "#/$defs/Digest"
+        },
+        "changes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ExplainChange"
+          }
+        },
+        "evidenceGaps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "code",
+              "path",
+              "sha256",
+              "message"
+            ],
+            "properties": {
+              "code": {
+                "const": "blob_unavailable"
+              },
+              "path": {
+                "$ref": "#/$defs/TreePath"
+              },
+              "sha256": {
+                "$ref": "#/$defs/Digest"
+              },
+              "message": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "PolicySourceMatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "matched",
+        "sourcePolicyDigest",
+        "differences"
+      ],
+      "properties": {
+        "matched": {
+          "type": "boolean"
+        },
+        "sourcePolicyDigest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "differences": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "pointer"
+            ],
+            "properties": {
+              "pointer": {
+                "type": "string"
+              },
+              "before": {},
+              "after": {}
+            }
+          },
+          "description": "From the source policy (before) to the active policy (after)."
+        }
+      }
+    },
     "ExplainStatus": {
       "type": "string",
       "enum": [
@@ -3568,7 +3838,8 @@
           "required": [
             "keyIds",
             "revokedKeyIds",
-            "allowedKeyTypes"
+            "allowedKeyTypes",
+            "allowedOrigins"
           ],
           "properties": {
             "keyIds": {
@@ -3591,6 +3862,19 @@
             },
             "allowedKeyTypesByKind": {
               "type": "object"
+            },
+            "allowedOrigins": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "The origins in force under the policy."
+            },
+            "policySource": {
+              "type": "object"
+            },
+            "forkedFrom": {
+              "$ref": "#/$defs/ForkedFrom"
             },
             "replacedBy": {
               "$ref": "#/$defs/Digest"
@@ -3626,6 +3910,15 @@
               "items": {
                 "type": "object"
               }
+            },
+            "externalTargets": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ExternalTarget"
+              }
+            },
+            "ephemeral": {
+              "const": true
             },
             "lane": {
               "type": "object",
@@ -4037,7 +4330,7 @@
     },
     {
       "name": "bedstone_record",
-      "description": "Append a permanent signed statement about artifacts, or about anything else. It replaces notes, alerts, and tickets.",
+      "description": "Append a signed statement about artifacts, or about anything else. It is permanent, unless it is ephemeral and lives as long as the stages it targets. It replaces notes, alerts, and tickets.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -4279,6 +4572,27 @@
       }
     },
     {
+      "name": "bedstone_policy_matches_source",
+      "description": "Compare the active policy with the policy of another repository that it says it was copied from.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "sourceBundle"
+        ],
+        "properties": {
+          "sourceBundle": {
+            "type": "string",
+            "minLength": 1,
+            "description": "A full bundle of the repository that policySource names."
+          }
+        }
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/PolicySourceMatch"
+      }
+    },
+    {
       "name": "bedstone_evaluate_stage_gates",
       "description": "Evaluate the approval gates of an open stage against the active policy at a given time.",
       "inputSchema": {
@@ -4303,7 +4617,7 @@
     },
     {
       "name": "bedstone_timeline",
-      "description": "List artifacts in log order, with filters.",
+      "description": "List artifacts in log order, oldest or newest first, with filters.",
       "inputSchema": {
         "$ref": "#/$defs/TimelineFilter"
       },
@@ -4345,6 +4659,32 @@
       },
       "outputSchema": {
         "$ref": "#/$defs/Diff"
+      }
+    },
+    {
+      "name": "bedstone_changes",
+      "description": "Show what changed inside each file between the trees of any two artifacts.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "from",
+          "to"
+        ],
+        "properties": {
+          "from": {
+            "$ref": "#/$defs/Digest"
+          },
+          "to": {
+            "$ref": "#/$defs/Digest"
+          },
+          "bounds": {
+            "$ref": "#/$defs/ExplainBounds"
+          }
+        }
+      },
+      "outputSchema": {
+        "$ref": "#/$defs/ContentChanges"
       }
     },
     {

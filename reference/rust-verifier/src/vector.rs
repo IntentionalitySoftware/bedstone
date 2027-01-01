@@ -6,6 +6,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::bundle::{self, Bundle, Replica, VerifyOptions, apply_delta, verify_bundle};
+use crate::changes::{changes, policy_matches_source};
 use crate::checkpoint::{CheckpointOptions, Pin, verify_checkpoint};
 use crate::crypto::{KeyType, PublicKey, decode_b64u};
 use crate::error::{Code, Result, ensure, err, valid};
@@ -48,6 +49,11 @@ pub fn evaluate(root: &Path, request: &Value) -> Evaluated {
         (_, Value::String(path)) => Some(fixture(path)?),
         _ => None,
     };
+    let source = match (&input["sourceBundle"], &input["sourceFixture"]) {
+        (Value::String(text), _) => Some(text.clone().into_bytes()),
+        (_, Value::String(path)) => Some(fixture(path)?),
+        _ => None,
+    };
     let outcome = match (category, bytes) {
         ("crypto", _) => crypto(input),
         ("replay", bytes) => replay(bytes.as_deref(), input),
@@ -59,6 +65,10 @@ pub fn evaluate(root: &Path, request: &Value) -> Evaluated {
         ("sync", Some(bytes)) => match base {
             Some(base) => sync(&base, &bytes, input),
             None => return Err(HarnessError("sync needs a base bundle".into())),
+        },
+        ("policy_source", Some(bytes)) => match source {
+            Some(source) => policy_source(&bytes, &source),
+            None => return Err(HarnessError("policy_source needs a source bundle".into())),
         },
         ("verify", Some(bytes)) => verify(&bytes, input),
         ("checkpoint", Some(bytes)) => checkpoint(&bytes, input),
@@ -209,6 +219,11 @@ fn sync(base: &[u8], bytes: &[u8], input: &Value) -> Result<Value> {
     Ok(result)
 }
 
+fn policy_source(bytes: &[u8], source: &[u8]) -> Result<Value> {
+    let state = |bytes| verify_repository(&Bundle::decode(bytes)?.artifacts, Options::default());
+    policy_matches_source(&state(bytes)?, &state(source)?)
+}
+
 fn checkpoint(bytes: &[u8], input: &Value) -> Result<Value> {
     let bundle = Bundle::decode(bytes)?;
     let state = verify_repository(&bundle.artifacts, Options::default())?;
@@ -269,6 +284,14 @@ fn read(category: &str, bytes: &[u8], input: &Value) -> Option<Result<Value>> {
                 text(input, "to", is_digest)?,
             );
             diff(state, from, to, input.get("bounds"))
+        },
+        "changes" => |bundle, state, input| {
+            let (from, to) = (
+                text(input, "from", is_digest)?,
+                text(input, "to", is_digest)?,
+            );
+            let blobs = bundle.header.has_blobs.then_some(&bundle.blobs);
+            changes(state, from, to, input.get("bounds"), blobs)
         },
         "blame" => |_, state, input| {
             blame(

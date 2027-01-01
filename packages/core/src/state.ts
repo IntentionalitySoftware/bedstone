@@ -3,6 +3,7 @@ import { compareCodeUnits, digestJson, sha256Hex } from "./encoding.js";
 import { err, invalid, ok, type PlainError, type Result } from "./errors.js";
 import { isDigest, isRefName } from "./grammar.js";
 import { keyMaterials } from "./keys.js";
+import { applyTreeDeltas } from "./trees.js";
 import {
   PROTOCOL_VERSION,
   type ApprovalArtifact,
@@ -24,6 +25,7 @@ import {
   type StageArtifact,
   type StateFingerprint,
   type Subject,
+  type TreeDelta,
 } from "./types.js";
 
 /** One verified artifact in the log. */
@@ -66,6 +68,8 @@ export interface RevokedAt {
 export interface ArtifactStore {
   getEntry(digest: string): Pick<VerifiedEntry, "seq" | "digest" | "artifact"> | undefined;
   getRef(name: string): RefState | undefined;
+  /** The complete tree of a content artifact, when the store holds it. Without it, deltas are replayed. */
+  getTree?(digest: string): FileTree | undefined;
 }
 
 /** Repository state (§6.2): a pure function of the log. Treat it as read-only. */
@@ -146,12 +150,48 @@ export function isTreeArtifact(artifact: Artifact | undefined): boolean {
   return artifact !== undefined && isContent(artifact) && modeOf(artifact) === "tree";
 }
 
-/** The tree of a tree artifact or of a tree-mode stage (§12.3). */
+/** The artifact that writes the tree a content artifact or stage has: itself, or the stage a promote lands. */
+export function treeWriterOf(
+  store: ArtifactStore,
+  artifact: ContentArtifact | StageArtifact,
+): Exclude<ContentArtifact, PromoteArtifact> | StageArtifact {
+  return artifact.kind === "promote" ? requireEntry(store, artifact.sourceStages[0]!, "stage").artifact : artifact;
+}
+
+/** The artifact whose tree a commit or stage is a change to (§5.3). */
+export function baseOf(artifact: CommitArtifact | StageArtifact): string {
+  return artifact.kind === "stage" ? artifact.baseCommit : artifact.parents[0]!;
+}
+
+/** The complete tree of a tree artifact or of a tree-mode stage (§12.3). It is empty in log mode. */
 export function treeOf(store: ArtifactStore, artifact: ContentArtifact | StageArtifact): FileTree {
-  if ("tree" in artifact) return artifact.tree;
-  return artifact.kind === "promote" && artifact.refMode === "tree"
-    ? treeOf(store, requireEntry(store, artifact.sourceStages[0]!, "stage").artifact)
-    : {};
+  const deltas: TreeDelta[] = [];
+  for (let at = artifact; ; ) {
+    const writer = treeWriterOf(store, at);
+    if (writer.kind === "inception") return applyTreeDeltas(writer.tree, deltas.reverse());
+    if (writer.refMode === "log") return {};
+    if (writer.tree) return applyTreeDeltas(writer.tree, deltas.reverse());
+    deltas.push(writer.treeDelta!);
+    const base = baseOf(writer);
+    const held = store.getTree?.(base);
+    if (held) return applyTreeDeltas(held, deltas.reverse());
+    at = store.getEntry(base)!.artifact as ContentArtifact;
+  }
+}
+
+/** The complete tree of the artifact at `digest`, in whichever form it writes it (§18). */
+export function resolveTree(store: ArtifactStore, digest: string): Result<FileTree, PlainError> {
+  const artifact = store.getEntry(digest)?.artifact;
+  if (!artifact) return err(notFound(`No artifact ${digest}`));
+  if (!isContent(artifact) && artifact.kind !== "stage") return err(invalid(`A ${artifact.kind} has no tree`));
+  return modeOf(artifact) === "tree"
+    ? ok(treeOf(store, artifact))
+    : err({ code: "RefModeMismatch", message: "An artifact in log mode has no tree" });
+}
+
+/** Whether an artifact can be in a log without being durable (§13.1). */
+export function canLackDurability(artifact: Artifact): boolean {
+  return artifact.kind === "stage" || artifact.kind === "approval" || (artifact.kind === "record" && artifact.ephemeral === true);
 }
 
 /** The entries a log-mode commit, stage, or promote carries or lands (§12.4). */
@@ -292,6 +332,10 @@ export class StateBuilder implements RepositoryState {
   readonly durableAt = new Map<string, number>();
   readonly durableRuns: string[] = [];
   readonly fingerprints: FingerprintAt[] = [];
+  /** The complete tree of the head of each tree ref, by the digest of the head. */
+  private readonly headTrees = new Map<string, FileTree>();
+  /** For each stage that is not durable, the ephemeral records that target it, in log order. */
+  private readonly ephemeralRecords = new Map<string, string[]>();
   private governanceRun = "";
   private recordsRun = "";
   private refsDigest = "";
@@ -322,6 +366,10 @@ export class StateBuilder implements RepositoryState {
     return this.refs.get(name);
   }
 
+  getTree(digest: string): FileTree | undefined {
+    return this.headTrees.get(digest);
+  }
+
   /** Applies one verified artifact (§7.10) and updates the durable order and the fingerprint. */
   async apply(digest: string, artifact: Artifact, seq: number): Promise<void> {
     const entry: VerifiedEntry = { seq, position: this.log.length, digest, artifact };
@@ -331,7 +379,7 @@ export class StateBuilder implements RepositoryState {
     let durable: readonly string[] = [digest];
     switch (artifact.kind) {
       case "inception":
-        this.refs.set("main", { mode: "tree", head: digest });
+        this.moveHead("main", digest, artifact);
         this.declareModes(artifact.policy);
         refsChanged = true;
         break;
@@ -341,7 +389,7 @@ export class StateBuilder implements RepositoryState {
         refsChanged = this.declareModes(artifact.policy);
         break;
       case "commit":
-        this.refs.set(artifact.ref, { mode: artifact.refMode, head: digest });
+        this.moveHead(artifact.ref, digest, artifact);
         refsChanged = true;
         break;
       case "stage":
@@ -353,13 +401,15 @@ export class StateBuilder implements RepositoryState {
         durable = this.durableAt.has(artifact.targetDigest) ? [digest] : [];
         break;
       case "promote":
-        durable = [...this.closure(artifact.sourceStages), digest];
+        durable = this.closure(digest, artifact.sourceStages);
         this.markPromoted(digest, artifact.sourceStages);
-        this.refs.set(artifact.ref, { mode: artifact.refMode, head: digest });
+        this.moveHead(artifact.ref, digest, artifact);
         refsChanged = true;
         break;
       case "record":
-        durable = [...this.closure(this.stagesPinnedBy(artifact)), digest];
+        durable = artifact.ephemeral
+          ? this.holdEphemeral(digest, artifact)
+          : this.closure(digest, this.stagesPinnedBy(artifact));
         this.extendLane(digest, artifact);
         break;
       case "delegation":
@@ -378,6 +428,22 @@ export class StateBuilder implements RepositoryState {
       }
     }
     if (durable.length > 0) await this.extendFingerprint(entry, durable, refsChanged);
+  }
+
+  private moveHead(ref: string, digest: string, artifact: ContentArtifact): void {
+    const mode = modeOf(artifact);
+    // A delta is read against the head it replaces, so the new tree is built before the old one goes.
+    if (mode === "tree") this.headTrees.set(digest, treeOf(this, artifact));
+    const previous = this.refs.get(ref)?.head;
+    if (previous !== undefined) this.headTrees.delete(previous);
+    this.refs.set(ref, { mode, head: digest });
+  }
+
+  /** What an ephemeral record makes durable: itself, when all of its targets already are (§13.1). */
+  private holdEphemeral(digest: string, { targetDigests }: RecordArtifact): readonly string[] {
+    const open = targetDigests.filter((target) => !this.durableAt.has(target));
+    for (const stage of open) this.ephemeralRecords.set(stage, [...(this.ephemeralRecords.get(stage) ?? []), digest]);
+    return open.length === 0 ? [digest] : [];
   }
 
   private policyBefore(artifact: { readonly policyRef: string }): Policy {
@@ -432,18 +498,27 @@ export class StateBuilder implements RepositoryState {
     });
   }
 
-  /** What becomes durable with these stages, in the order of §13.1: stages, then approvals, in log order. */
-  private closure(sources: readonly string[]): readonly string[] {
+  /**
+   * What an artifact that lands or pins these stages makes durable, in the order of §13.1: stages,
+   * approvals, the artifact itself, and ephemeral records, each group in log order.
+   */
+  private closure(digest: string, sources: readonly string[]): readonly string[] {
     const stages = new Set<string>();
     for (const source of sources) {
       for (const stage of [source, ...this.stages.get(source)!.lineage]) {
         if (!this.durableAt.has(stage)) stages.add(stage);
       }
     }
-    const approvals = [...stages].flatMap((stage) => (this.decisions.get(stage) ?? []).map(({ digest }) => digest));
+    const approvals = [...stages].flatMap((stage) => this.decisions.get(stage) ?? []);
     const inLogOrder = (digests: readonly string[]): readonly string[] =>
       digests.toSorted((a, b) => this.entries.get(a)!.position - this.entries.get(b)!.position);
-    return [...inLogOrder([...stages]), ...inLogOrder(approvals)];
+    const settled = (target: string): boolean => stages.has(target) || this.durableAt.has(target);
+    const records = new Set([...stages].flatMap((stage) => this.ephemeralRecords.get(stage) ?? []));
+    const complete = [...records].filter((record) =>
+      requireEntry(this, record, "record").artifact.targetDigests.every(settled),
+    );
+    for (const stage of stages) this.ephemeralRecords.delete(stage);
+    return [...inLogOrder([...stages]), ...inLogOrder(approvals.map(({ digest: approval }) => approval)), digest, ...inLogOrder(complete)];
   }
 
   private async extendFingerprint(entry: VerifiedEntry, durable: readonly string[], refsChanged: boolean): Promise<void> {
@@ -452,11 +527,13 @@ export class StateBuilder implements RepositoryState {
       this.durableOrder.push(digest);
       this.durableAt.set(digest, entry.position);
       this.durableRuns.push(await extendRunningDigest(this.durableRuns.at(-1)!, digest));
+      if (this.entries.get(digest)!.artifact.kind === "record") {
+        this.recordsRun = await extendRunningDigest(this.recordsRun, digest);
+      }
     }
     if (kind === "policy" || kind === "delegation" || kind === "revocation") {
       this.governanceRun = await extendRunningDigest(this.governanceRun, entry.digest);
     }
-    if (kind === "record") this.recordsRun = await extendRunningDigest(this.recordsRun, entry.digest);
     if (refsChanged) this.refsDigest = await computeRefsDigest(this.repoId, this.refs);
     const parts = {
       durableCount: this.durableOrder.length,
@@ -485,8 +562,9 @@ export function lineageOf(state: RepositoryState, stage: StageArtifact): Readonl
   return lineage;
 }
 
-/** The targets of a record that are not yet durable: stages, and approvals of such stages (§11.3). */
+/** The targets a record would make durable: stages, and approvals of such stages (§11.3). */
 export function pinsOf(state: RepositoryState, record: RecordArtifact): readonly string[] {
+  if (record.ephemeral) return [];
   return record.targetDigests.filter((target) => {
     const kind = state.getEntry(target)?.artifact.kind;
     return (kind === "stage" || kind === "approval") && !state.durableAt.has(target);

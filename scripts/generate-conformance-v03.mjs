@@ -23,11 +23,15 @@ import { delegationVectors, revocationVectors } from "../packages/core/scripts/v
 import { recordVectors, refModeVectors } from "../packages/core/scripts/vectors/records.mjs";
 import { durabilityVectors, fingerprintVectors } from "../packages/core/scripts/vectors/durability.mjs";
 import { checkpointVectors, syncVectors } from "../packages/core/scripts/vectors/checkpoints.mjs";
-import { blameVectors, diffVectors, timelineVectors } from "../packages/core/scripts/vectors/reads.mjs";
+import { blameVectors, changesVectors, diffVectors, timelineVectors } from "../packages/core/scripts/vectors/reads.mjs";
+import { ephemeralVectors } from "../packages/core/scripts/vectors/ephemeral.mjs";
+import { pathGateVectors } from "../packages/core/scripts/vectors/path-gates.mjs";
+import { originVectors, provenanceVectors } from "../packages/core/scripts/vectors/provenance.mjs";
+import { treeDeltaVectors } from "../packages/core/scripts/vectors/tree-deltas.mjs";
 import { explainVectors } from "../packages/core/scripts/vectors/explain.mjs";
 
 const DIRECTORY = fileURLToPath(new URL("../conformance/v0.3/", import.meta.url));
-const SECTIONS = [encodingVectors, cryptoVectors, signerVectors, keyPolicyVectors, policyVectors, liveVectors, promotionVectors, gateVectors, delegationVectors, revocationVectors, recordVectors, refModeVectors, durabilityVectors, fingerprintVectors, checkpointVectors, syncVectors, timelineVectors, diffVectors, blameVectors, explainVectors];
+const SECTIONS = [encodingVectors, cryptoVectors, signerVectors, keyPolicyVectors, policyVectors, liveVectors, promotionVectors, gateVectors, pathGateVectors, delegationVectors, revocationVectors, recordVectors, ephemeralVectors, refModeVectors, treeDeltaVectors, originVectors, provenanceVectors, durabilityVectors, fingerprintVectors, checkpointVectors, syncVectors, timelineVectors, diffVectors, changesVectors, blameVectors, explainVectors];
 
 const kit = createKit(core);
 const suite = new Suite(core, kit);

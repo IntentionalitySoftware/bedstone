@@ -2,7 +2,7 @@
 //! Section numbers in comments refer to that document.
 
 pub mod bundle;
-mod changes;
+pub mod changes;
 pub mod checkpoint;
 pub mod crypto;
 pub mod error;
@@ -21,6 +21,7 @@ pub mod verify;
 pub mod webauthn;
 
 pub use bundle::{Bundle, Replica, apply_delta, verify_bundle};
+pub use changes::{changes, policy_matches_source};
 pub use checkpoint::verify_checkpoint;
 pub use error::{Class, Code, Error, Result};
 pub use explain::explain;

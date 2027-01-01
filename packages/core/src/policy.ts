@@ -1,5 +1,6 @@
 import {
   all,
+  ascending,
   boolean,
   integer,
   list,
@@ -14,6 +15,7 @@ import {
 } from "./checks.js";
 import { base64UrlToBytes } from "./encoding.js";
 import { LIMITS, digest, keyId, opaque, pathPrefix, refName, repoId, symbol, timestamp } from "./grammar.js";
+import { prefixCovers } from "./grammar.js";
 import { decodePublicKey, keyMaterials, keyProfile } from "./keys.js";
 import {
   ARTIFACT_KINDS,
@@ -115,6 +117,7 @@ const gate: Check = object(
   {
     roles,
     refs: refList,
+    pathPrefixes: all(list(pathPrefix, { min: 1, max: 256 }), ascending),
     requireWebAuthn: boolean,
     deviceBoundOnly: boolean,
     distinctFromAuthor: boolean,
@@ -140,6 +143,7 @@ const policyShape: Check = object(
     checkpointPolicy: object({ keyIds: list(keyId, { min: 1, max: 256 }) }, { k: quorumCount }),
     refModes: map(refName, oneOf(["tree", "log"]), { max: 256 }),
     maxDelegationTtlMs: integer(1, LIMITS.durationMs),
+    allowedOrigins: list(anyText, { min: 1 }),
     policySource: object({ repoId, artifactDigest: digest }, { profile: opaque }),
   },
 );
@@ -217,6 +221,7 @@ export function isProfileAllowed(policy: Policy, kind: SigningKind, key: KeyMate
 export interface EffectiveGate {
   /** Absent on the implicit gate of §8.6. */
   readonly scope?: string;
+  readonly pathPrefixes?: readonly string[];
   readonly k: number;
   readonly roles: readonly Role[];
   readonly requireWebAuthn: boolean;
@@ -228,6 +233,7 @@ export function effectiveGate(policy: Policy, gate: ApprovalGate): EffectiveGate
   const deviceBoundOnly = gate.deviceBoundOnly === true || policy.deviceBoundOnly === true;
   return {
     scope: gate.scope,
+    ...(gate.pathPrefixes ? { pathPrefixes: gate.pathPrefixes } : {}),
     k: gate.k,
     roles: gate.roles ?? DEFAULT_GATE_ROLES,
     requireWebAuthn: gate.requireWebAuthn === true || deviceBoundOnly,
@@ -236,7 +242,7 @@ export function effectiveGate(policy: Policy, gate: ApprovalGate): EffectiveGate
   };
 }
 
-/** The gate every stage has when no gate of the policy applies to its target ref (§8.6). */
+/** The gate a stage has when no gate of the policy applies to it (§8.6). */
 export function implicitGate(policy: Policy): EffectiveGate {
   const deviceBoundOnly = policy.deviceBoundOnly === true;
   return {
@@ -247,10 +253,19 @@ export function implicitGate(policy: Policy): EffectiveGate {
   };
 }
 
+/** The gates that apply to a ref, with or without `pathPrefixes` (§8.1). Any one closes it to direct commits. */
 export function applicableGates(policy: Policy, ref: string): readonly EffectiveGate[] {
   return (policy.approvalGates ?? [])
     .filter((candidate) => (candidate.refs ? candidate.refs.includes(ref) : isProtectedRef(policy, ref)))
     .map((candidate) => effectiveGate(policy, candidate));
+}
+
+/** The gates on a ref that apply to a tree-mode stage with these changed paths (§8.1). */
+export function gatesForPaths(gates: readonly EffectiveGate[], changedPaths: readonly string[]): readonly EffectiveGate[] {
+  return gates.filter(
+    ({ pathPrefixes }) =>
+      !pathPrefixes || changedPaths.some((path) => pathPrefixes.some((prefix) => prefixCovers(prefix, path))),
+  );
 }
 
 export interface EligibilityCount {
@@ -316,7 +331,14 @@ export function eligibilityCounts(
   return counts;
 }
 
-function gatesOverlap(policy: Policy, a: ApprovalGate, b: ApprovalGate): boolean {
+/** Whether two gates have one scope and one list of path prefixes, and apply to a common ref (§4.7). */
+function gatesCollide(policy: Policy, a: ApprovalGate, b: ApprovalGate): boolean {
+  // No path contains U+0000, so the joined lists are equal exactly when the lists are.
+  const samePaths = a.pathPrefixes?.join("\0") === b.pathPrefixes?.join("\0");
+  return a.scope === b.scope && samePaths && shareRef(policy, a, b);
+}
+
+function shareRef(policy: Policy, a: ApprovalGate, b: ApprovalGate): boolean {
   if (a.refs && b.refs) return a.refs.some((ref) => b.refs!.includes(ref));
   const named = a.refs ?? b.refs;
   return named === undefined || named.some((ref) => isProtectedRef(policy, ref));
@@ -340,8 +362,8 @@ export function checkPolicy(value: unknown, path: string, signedAt: number): Pro
   const gates = policy.approvalGates ?? [];
   for (let i = 0; i < gates.length; i++) {
     for (let j = 0; j < i; j++) {
-      if (gates[i]!.scope === gates[j]!.scope && gatesOverlap(policy, gates[i]!, gates[j]!)) {
-        return problem(`${path}.approvalGates[${i}]`, "Two gates with one scope apply to a common ref");
+      if (gatesCollide(policy, gates[i]!, gates[j]!)) {
+        return problem(`${path}.approvalGates[${i}]`, "Two gates with one scope and the same paths apply to a common ref");
       }
     }
   }

@@ -33,9 +33,11 @@ Two implementations that are given the same history and the same inputs must rea
 - **No vector reads a clock.** Time is always an input. `accept`, and `promote_error` with `nowMs`, are live. Everything else is offline.
 - **`accept`, `promote_error`, and the read categories** start from the state of the fixture, which verifies offline. With `verifyBlobs`, blobs come from the fixture.
 - **`checkpoint`** verifies the last checkpoint record of the fixture against the state at `atSeq`. The fixture may hold a log that the checkpoint does not match, so decode it and verify its artifacts without verifying its checkpoint.
-- **`durable` with `collect`** discards the named stages, every stage that integrates one of them, and the approvals of all of these (§13.3). Every `seq` stays as it was.
+- **`durable` with `collect`** discards the named stages, every stage that integrates one of them, and the approvals and ephemeral records that target any of these (§13.3). Every `seq` stays as it was.
 - **`sync`** builds the replica from `baseFixture`, sets its cursor and pin from the input, and applies `fixture`. With `verifyBlobs`, the blobs of `baseFixture` are the replica's own (§16.5).
 - **`explain`** uses `source: "bundle"` unless the input has a `source`. Blobs are available when the header of the fixture says `blobs: "all"`. Some inputs also carry `expectedId` or `checkpoint`, as §19.1 defines them. `checkpoint` is the caller's statement: do not derive it from the checkpoint records of the fixture.
+- **`changes`** compares any two trees of the fixture (§18.4). Blobs are available under the same condition as for `explain`.
+- **`policy_source`** compares the active policy of `fixture` with the log in `sourceFixture` (§4.8). Both verify offline.
 - **`crypto`** works below the artifact layer. `message` is verified as it is, and `digest` through the signing input of §3.4.
 
 ## Run it

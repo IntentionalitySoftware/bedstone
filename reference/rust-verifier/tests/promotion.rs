@@ -608,3 +608,155 @@ fn a_repository_has_at_most_1024_refs() {
     assert_eq!(repo.try_add("commit", over, founder), Code::BindingMismatch);
     repo.commit("r5", &[], &c.founder);
 }
+
+#[test]
+fn a_rejection_follows_its_key_into_and_out_of_a_hybrid() {
+    for starts_hybrid in [false, true] {
+        let c = cast();
+        let scoped = json!({"approvalScopes": ["security"]});
+        let forms = [Key::ed("sec", 3), Key::ed("sec", 3).hybrid(33)];
+        let [before, after] = if starts_hybrid { [1, 0] } else { [0, 1] };
+        let rules = |form: &Key| {
+            let mut keys = c.keys();
+            keys[2] = merge(form.entry(&["approver"]), scoped.clone());
+            policy(
+                &keys,
+                json!({"approvalGates": [{"scope": "security", "k": 1}]}),
+            )
+        };
+        let mut repo = Repo::new(rules(&forms[before]), &[("a", "1")], &[&c.founder]);
+        let stage = repo.stage(&[("a", "2")], &c.author);
+        let scope = Some("security");
+        let early = repo.decide(&stage, "approved", scope, &forms[before]);
+        let no = repo.decide(&stage, "rejected", scope, &forms[before]);
+        repo.set_policy(rules(&forms[after]), &[&c.founder]);
+        let ask = |repo: &Repo| {
+            let input = json!({"stageDigest": stage, "asOfMs": repo.clock});
+            repo.ask("gates", input)["gates"][0].clone()
+        };
+        assert_eq!(ask(&repo)["rejections"][0]["digest"], no);
+        detail(repo.try_promote(&stage, &[&early], &[&c.founder]));
+        // The other form of the key withdraws the rejection, and can reject in its turn.
+        let yes = repo.decide(&stage, "approved", scope, &forms[after]);
+        assert_eq!(ask(&repo)["rejections"], json!([]));
+        repo.clone().promote(&stage, &[&yes], &[&c.founder]);
+        repo.decide(&stage, "rejected", scope, &forms[after]);
+        repo.set_policy(rules(&forms[before]), &[&c.founder]);
+        let gate = ask(&repo);
+        assert_eq!(gate["achieved"], 0);
+        assert_eq!(gate["rejections"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn a_revocation_reaches_everything_built_on_a_stage() {
+    let c = cast();
+    let bot = Key::ed("bot", 7);
+    let files = [("a", "2")];
+    for by_key in [true, false] {
+        let mut repo = c.repo(json!({}));
+        let pass = repo.delegate(&c.founder, &bot, json!({}));
+        let leaf = if by_key {
+            repo.stage(&files, &c.author)
+        } else {
+            let body = repo.stage_body(&files, json!({}));
+            repo.push(sign_delegated(body, &bot, &pass))
+        };
+        let mut top = leaf;
+        for _ in 0..2 {
+            let body = repo.stage_body(&files, json!({"sourceStages": [top]}));
+            top = repo.push(sign(body, &[&c.founder]));
+        }
+        repo.clone().promote(&top, &[], &[&c.founder]);
+        let (target, code) = if by_key {
+            (json!({"keyIds": ["author"]}), Code::KeyRevoked)
+        } else {
+            (json!({"delegations": [pass]}), Code::DelegationRevoked)
+        };
+        repo.add("revocation", target, &[&c.founder]);
+        assert_eq!(repo.try_promote(&top, &[], &[&c.founder]).code, code);
+        // The same content under a fresh stage carries nothing of the revoked signer.
+        let fresh = repo.stage(&files, &c.founder);
+        repo.promote(&fresh, &[], &[&c.founder]);
+    }
+}
+
+#[test]
+fn an_author_never_executes() {
+    let c = cast();
+    let rules = json!({
+        "promotionQuorum": {"k": 1, "distinctFromAuthor": true},
+        "approvalGates": [{"scope": "security", "k": 1}],
+        "approvalGateExecutorRoles": ["contributor"],
+    });
+    let other = Key::ed("other", 8);
+    let mut keys = c.keys();
+    keys.push(other.entry(&["contributor"]));
+    let mut repo = Repo::new(policy(&keys, rules), &[], &[&c.founder]);
+    let leaf = repo.stage(&[("a", "2")], &c.author);
+    let body = repo.stage_body(&[("a", "3")], json!({"sourceStages": [leaf]}));
+    let top = repo.push(sign(body, &[&c.founder]));
+    let yes = repo.decide(&top, "approved", Some("security"), &c.sec);
+    // The author of a source stage holds the executor role, and the integrator the promoter role.
+    for signers in [
+        &[&c.author][..],
+        &[&c.founder][..],
+        &[&c.author, &c.founder][..],
+    ] {
+        let refused = detail(repo.try_promote(&top, &[&yes], signers));
+        assert_eq!(refused["reason"], "distinct_from_author");
+        assert_eq!(refused["achieved"], 0);
+    }
+    repo.promote(&top, &[&yes], &[&c.author, &other]);
+}
+
+#[test]
+fn path_gates_apply_to_what_a_stage_touches() {
+    let c = cast();
+    let gate =
+        |prefixes: Value, k: u64| json!({"scope": "security", "k": k, "pathPrefixes": prefixes});
+    let gates = json!([
+        gate(json!(["src"]), 1),
+        gate(json!(["docs", "src/deep"]), 2)
+    ]);
+    let mut repo = c.repo(json!({"approvalGates": gates}));
+    let scopes = |repo: &Repo, stage: &str| {
+        let out = repo.ask("gates", json!({"stageDigest": stage, "asOfMs": repo.clock}));
+        let prefixes = out["gates"].as_array().unwrap().iter();
+        let prefixes: Vec<_> = prefixes.map(|g| g["pathPrefixes"].clone()).collect();
+        (prefixes, out["missingScopes"].clone())
+    };
+    // A direct commit is refused whatever it touches.
+    let members = json!({"ref": "main", "parents": [repo.root()], "message": ""});
+    let free = merge(tree_body(&[("a", "2")]), members);
+    assert_eq!(
+        repo.try_add("commit", free, &[&c.founder]),
+        Code::InsufficientRole
+    );
+    let free = repo.stage(&[("a", "1"), ("srcx", "x")], &c.author);
+    assert_eq!(scopes(&repo, &free), (vec![], json!([])));
+    repo.promote(&free, &[], &[&c.founder]);
+
+    let both = repo.stage(&[("src/deep/x", "x")], &c.author);
+    let (touched, missing) = scopes(&repo, &both);
+    assert_eq!(touched, [json!(["src"]), json!(["docs", "src/deep"])]);
+    assert_eq!(missing, json!(["security"]));
+    let refused = detail(repo.try_promote(&both, &[], &[&c.founder]));
+    assert_eq!(refused["unmetGates"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        refused["nextActions"],
+        json!([{"kind": "request_approval", "scope": "security"}])
+    );
+    let first = repo.decide(&both, "approved", Some("security"), &c.sec);
+    let refused = detail(repo.try_promote(&both, &[&first], &[&c.founder]));
+    assert_eq!(
+        refused["unmetGates"],
+        json!([{"scope": "security", "pathPrefixes": ["docs", "src/deep"], "required": 2,
+                "achieved": 1, "distinctFromAuthor": false}])
+    );
+    let second = repo.decide(&both, "approved", Some("security"), &c.sec2);
+    repo.promote(&both, &[&first, &second], &[&c.founder]);
+    // Deleting a path touches it.
+    let gone = repo.stage(&[], &c.author);
+    assert_eq!(scopes(&repo, &gone).0.len(), 2);
+}

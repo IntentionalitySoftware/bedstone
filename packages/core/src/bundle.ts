@@ -17,7 +17,7 @@ import {
 } from "./encoding.js";
 import { err, invalid, ok, type PlainError, type Result } from "./errors.js";
 import { digest, fingerprint, logId, repoId } from "./grammar.js";
-import { stateFingerprintAt, type RepositoryState, type VerifiedEntry } from "./state.js";
+import { canLackDurability, stateFingerprintAt, type RepositoryState, type VerifiedEntry } from "./state.js";
 import { PROTOCOL_VERSION, type BlobSource, type Checkpoint } from "./types.js";
 
 export interface BundleHeader {
@@ -152,9 +152,9 @@ class BundleDecoder {
     }
     const decoded = await decodeArtifactValue(record.manifest, manifestBytes(record, "manifest", lineBytes), record.digest);
     if (!decoded.ok) return decoded;
-    const { kind } = decoded.value.artifact;
-    if (header.mode === "delta" && record.seq <= header.fromSeq && kind !== "stage" && kind !== "approval") {
-      return rejectRecord(`A ${kind} cannot be a prerequisite`);
+    const { artifact } = decoded.value;
+    if (header.mode === "delta" && record.seq <= header.fromSeq && !canLackDurability(artifact)) {
+      return rejectRecord(`This ${artifact.kind} cannot be a prerequisite`);
     }
     this.artifacts.push({ ...decoded.value, seq: record.seq });
     return ok(undefined);

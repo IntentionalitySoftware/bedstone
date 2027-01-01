@@ -8,13 +8,14 @@ use serde_json::{Value, json};
 use crate::crypto::KeyType;
 use crate::error::{Code, Result, ensure, err};
 use crate::manifest::{Body, Kind};
-use crate::policy::{Gate, KeyEntry, Policy, Role};
+use crate::policy::{Gate, Key, KeyEntry, Policy, Role};
 use crate::state::{Entry, State};
 
 /// A gate with every default resolved under one policy. The implicit gate has no scope.
 #[derive(Clone, Debug)]
 pub struct Rule<'a> {
     pub scope: Option<&'a str>,
+    pub path_prefixes: Option<&'a [String]>,
     pub k: u64,
     roles: &'a [Role],
     require_webauthn: bool,
@@ -27,6 +28,7 @@ impl<'a> Rule<'a> {
         let device_bound_only = gate.device_bound_only || policy.device_bound_only;
         Self {
             scope: Some(&gate.scope),
+            path_prefixes: gate.path_prefixes.as_deref(),
             k: gate.k,
             roles: &gate.roles,
             require_webauthn: gate.require_webauthn || device_bound_only,
@@ -37,10 +39,11 @@ impl<'a> Rule<'a> {
         }
     }
 
-    /// The gate of a stage whose ref has none (§8.6).
+    /// The gate of a stage that no gate of the policy applies to (§8.6).
     pub fn implicit(policy: &'a Policy) -> Self {
         Self {
             scope: None,
+            path_prefixes: None,
             k: policy.promotion_quorum.k,
             roles: &policy.promotion_quorum.roles,
             require_webauthn: policy.device_bound_only,
@@ -147,12 +150,17 @@ impl Authors {
     }
 }
 
-fn signer_fingerprint(decision: &Entry) -> &str {
+/// The key that signed a decision, as the policy that governed the decision registered it.
+fn signing_key(decision: &Entry) -> &Key {
     &decision
         .signer_key(0)
         .expect("a decision is signed by a policy key")
         .key
-        .fingerprint
+}
+
+/// Whether one key signed both decisions, under whatever ID and profile (§6.3).
+fn same_signer(a: &Entry, b: &Entry) -> bool {
+    signing_key(a).shares_material(signing_key(b))
 }
 
 fn is_approved(decision: &Entry) -> bool {
@@ -178,15 +186,12 @@ impl<'a> Evaluation<'a> {
         let is_rejection = |decision: &Entry| {
             !is_approved(decision) && (scope(decision) == rule.scope || scope(decision).is_none())
         };
-        // The key behind a decision, when the evaluating policy still registers it unrevoked.
-        let standing = |decision: &Entry| {
+        // The entry of a decision's signer under the evaluating policy, unless it is revoked.
+        let registered = |decision: &Entry| {
             policy
                 .keys
                 .get(&decision.manifest.signers[0].key_id)
-                .filter(|entry| {
-                    entry.key.fingerprint == signer_fingerprint(decision)
-                        && !state.is_key_revoked(&entry.key)
-                })
+                .filter(|entry| !state.is_key_revoked(&entry.key))
         };
 
         let mut approvals: Vec<Approval<'a>> = Vec::new();
@@ -198,13 +203,14 @@ impl<'a> Evaluation<'a> {
             if !is_candidate || !is_approved(decision) || scope(decision) != rule.scope {
                 continue;
             }
-            let Some(key) = standing(decision) else {
+            let Some(key) = registered(decision)
+                .filter(|entry| entry.key.fingerprint == signing_key(decision).fingerprint)
+            else {
                 continue;
             };
-            let signer = signer_fingerprint(decision);
             let superseded = decisions[i + 1..]
                 .iter()
-                .any(|later| is_rejection(later) && signer_fingerprint(later) == signer);
+                .any(|later| is_rejection(later) && same_signer(later, decision));
             let times = [Some(decision.signed_at()), Some(context.at), context.now];
             let webauthn = decision.manifest.signatures[0].key_type == KeyType::WebauthnEs256;
             if policy.allows(key.key.profile, Kind::Approval.name())
@@ -234,32 +240,29 @@ impl<'a> Evaluation<'a> {
             .map(|(_, a)| (a.entry, a.key))
             .collect();
 
+        // A rejection follows its key across profiles, so sharing a material is enough here.
         let active: Vec<_> = decisions
             .iter()
             .enumerate()
-            .filter(|(i, decision)| {
-                is_rejection(decision)
-                    && standing(decision).is_some_and(|key| {
-                        rule.may_decide(policy, key)
-                            && !(rule.distinct_from_author && authors.contains(key))
-                            && !decisions[i + 1..].iter().any(|later| {
-                                counting
-                                    .iter()
-                                    .any(|a| Arc::ptr_eq(a.entry, later) && same_key(a.key, key))
-                            })
-                    })
+            .filter(|(_, decision)| is_rejection(decision))
+            .filter_map(|(i, decision)| {
+                let key = registered(decision).filter(|entry| {
+                    entry.key.shares_material(signing_key(decision))
+                        && rule.may_decide(policy, entry)
+                        && !(rule.distinct_from_author && authors.contains(entry))
+                })?;
+                let lifted = decisions[i + 1..].iter().any(|later| {
+                    same_signer(later, decision)
+                        && counting.iter().any(|a| Arc::ptr_eq(a.entry, later))
+                });
+                (!lifted).then_some((decision, key))
             })
-            .map(|(_, decision)| decision)
             .collect();
         let rejections = active
             .iter()
             .enumerate()
-            .filter(|(i, a)| {
-                !active[i + 1..]
-                    .iter()
-                    .any(|b| signer_fingerprint(a) == signer_fingerprint(b))
-            })
-            .map(|(_, decision)| *decision)
+            .filter(|(i, (_, key))| !active[i + 1..].iter().any(|(_, k)| same_key(k, key)))
+            .map(|(_, (decision, _))| *decision)
             .collect();
 
         let mut not_device_bound: Vec<&KeyEntry> = Vec::new();
@@ -341,8 +344,21 @@ impl<'a> Evaluation<'a> {
         if let Some(scope) = self.rule.scope {
             out["scope"] = scope.into();
         }
+        if let Some(prefixes) = self.rule.path_prefixes {
+            out["pathPrefixes"] = prefixes.into();
+        }
         out
     }
+}
+
+/// The gates of `policy` that apply to `stage`, in policy order (§8.1).
+pub fn gates_of<'a>(state: &State, policy: &'a Policy, stage: &Entry) -> Vec<&'a Gate> {
+    let mut gates = policy.gates_for(&stage.as_stage().target_ref);
+    if stage.tree.is_some() && gates.iter().any(|gate| gate.path_prefixes.is_some()) {
+        let changed = state.staged_paths(stage);
+        gates.retain(|gate| gate.touches(&changed));
+    }
+    gates
 }
 
 /// Every gate that applies to a stage, or its implicit gate when none does.
@@ -355,8 +371,7 @@ pub struct StageGates<'a> {
 impl<'a> StageGates<'a> {
     pub fn new(context: Context<'a>) -> Self {
         let policy = context.policy;
-        let gates: Vec<_> = policy
-            .gates_for(&context.stage.as_stage().target_ref)
+        let gates: Vec<_> = gates_of(context.state, policy, context.stage)
             .into_iter()
             .map(|gate| Evaluation::new(Rule::gate(policy, gate), context))
             .collect();
@@ -367,11 +382,7 @@ impl<'a> StageGates<'a> {
     }
 
     pub fn missing_scopes(&self) -> Vec<&'a str> {
-        self.gates
-            .iter()
-            .filter(|gate| !gate.is_satisfied())
-            .filter_map(|gate| gate.rule.scope)
-            .collect()
+        unmet_scopes(&self.gates)
     }
 
     pub fn is_rejected(&self) -> bool {
@@ -391,6 +402,17 @@ impl<'a> StageGates<'a> {
     pub fn gates_json(&self) -> Vec<Value> {
         self.gates.iter().map(Evaluation::to_json).collect()
     }
+}
+
+/// The scopes of the gates that are not satisfied, each once, in policy order.
+pub fn unmet_scopes<'a>(gates: &[Evaluation<'a>]) -> Vec<&'a str> {
+    let mut out: Vec<&str> = Vec::new();
+    for gate in gates.iter().filter(|gate| !gate.is_satisfied()) {
+        if let Some(scope) = gate.rule.scope.filter(|scope| !out.contains(scope)) {
+            out.push(scope);
+        }
+    }
+    out
 }
 
 /// `evaluateStageGates` (§8.8).

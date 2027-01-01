@@ -6,6 +6,7 @@ use crate::crypto::{KeyType, PublicKey, ecdsa_der_to_p1363};
 use crate::error::{Code, Result, ensure, err, valid};
 use crate::jcs::sha256;
 use crate::json::parse_strict;
+use crate::policy::Policy;
 
 const FLAG_UP: u8 = 0x01;
 const FLAG_UV: u8 = 0x04;
@@ -18,6 +19,17 @@ const MAX_CLIENT_DATA_DEPTH: usize = 32;
 pub struct RelyingParty {
     pub rp_id: String,
     pub allowed_origins: Vec<String>,
+}
+
+impl RelyingParty {
+    /// The relying party as `policy` restricts or extends its origins (§3.6).
+    pub fn under(&self, policy: &Policy) -> Self {
+        let origins = policy.allowed_origins.as_ref();
+        Self {
+            rp_id: self.rp_id.clone(),
+            allowed_origins: origins.unwrap_or(&self.allowed_origins).clone(),
+        }
+    }
 }
 
 /// An assertion that passed the static checks.

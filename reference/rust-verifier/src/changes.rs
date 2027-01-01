@@ -1,13 +1,14 @@
-//! What a tree-mode artifact changed, with bounded contents, for `explain` (§19.4).
+//! What changed inside the files of two trees, with bounded contents (§18.4, §19.4), and the
+//! comparison of a policy with the one it was copied from (§4.8).
 
 use serde_json::{Map, Value, json};
 
-use crate::error::Result;
+use crate::error::{Code, Result, ensure, err};
 use crate::fields::Fields;
 use crate::jcs::{sorted_keys, utf16_cmp};
 use crate::json::{MAX_SAFE_INTEGER, read};
 use crate::manifest::{FileEntry, Tree, check_blob};
-use crate::state::changed_paths;
+use crate::state::{Entry, State, changed_paths};
 use crate::verify::Blobs;
 
 const MAX_JSON_DEPTH: usize = 32;
@@ -40,6 +41,71 @@ impl Bounds {
         fields.finish()?;
         Ok(bounds)
     }
+}
+
+/// `changes(store, from, to, { bounds?, blobs? })` (§18.4).
+pub fn changes(
+    state: &State,
+    from: &str,
+    to: &str,
+    bounds: Option<&Value>,
+    blobs: Option<&Blobs>,
+) -> Result<Value> {
+    let bounds = Bounds::parse(bounds)?;
+    let sides = [from, to].map(|digest| state.resolve_tree(digest));
+    // Every digest resolves before any kind is judged, and every kind before any mode.
+    for code in [Code::NotFound, Code::InvalidManifest] {
+        if let Some(Err(error)) = sides
+            .iter()
+            .find(|side| side.as_ref().is_err_and(|error| error.code == code))
+        {
+            return Err(error.clone());
+        }
+    }
+    let [before, after] = sides;
+    let out = describe(Some(before?), Some(after?), blobs, &bounds)?;
+    Ok(json!({
+        "from": from,
+        "to": to,
+        "changes": out.changes,
+        "evidenceGaps": out.evidence_gaps,
+        "truncated": out.truncated,
+    }))
+}
+
+/// `policyMatchesSource(state, sourceState)` (§4.8).
+pub fn policy_matches_source(state: &State, source: &State) -> Result<Value> {
+    let Some(claim) = &state.active_policy().policy_source else {
+        return err(Code::NotFound, "the active policy names no source");
+    };
+    ensure(
+        claim["repoId"] == source.repo_id(),
+        Code::BindingMismatch,
+        "the active policy names a source in another repository",
+    )?;
+    let named = source.find(claim["artifactDigest"].as_str().unwrap_or_default())?;
+    ensure(
+        named.manifest.carried_policy().is_some(),
+        Code::BindingMismatch,
+        "the named source carries no policy",
+    )?;
+    let without_source = |entry: &Entry| {
+        let mut policy = entry.manifest.raw["policy"].clone();
+        if let Value::Object(members) = &mut policy {
+            members.remove("policySource");
+        }
+        policy
+    };
+    let before = without_source(named);
+    let after = without_source(state.logged(state.active_policy_digest()));
+    let mut differences = Vec::new();
+    diff_json(Some(&before), Some(&after), String::new(), &mut differences);
+    let differences: Vec<Value> = differences.into_iter().map(Value::from_iter).collect();
+    Ok(json!({
+        "matched": differences.is_empty(),
+        "sourcePolicyDigest": named.digest(),
+        "differences": differences,
+    }))
 }
 
 #[derive(Debug, Default)]

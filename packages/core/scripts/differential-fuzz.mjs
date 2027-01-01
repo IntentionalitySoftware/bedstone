@@ -20,8 +20,8 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import * as core from "../dist/index.js";
-import { comparable, createEvaluator } from "./evaluate-vector.mjs";
-import { BE, T0, UP, UV, b64, createKit, malleate, unb64 } from "./kit.mjs";
+import { comparable, createEvaluator, goesWith } from "./evaluate-vector.mjs";
+import { BE, ORIGIN, T0, UP, UV, b64, createKit, malleate, unb64 } from "./kit.mjs";
 
 const { values: flags } = parseArgs({
   options: {
@@ -35,6 +35,10 @@ const { values: flags } = parseArgs({
 });
 
 const MINUTE = 60_000;
+const OTHER_ORIGIN = "https://app.bedstone.example";
+const PREFIXES = ["README.md", "docs", "src", "src/deep"];
+/** Repositories that exist only as names. */
+const ELSEWHERE = ["a", "b"].map((digit) => `bedstone:${digit.repeat(64)}`);
 const ROLES = ["promoter", "steward", "contributor", "stage", "observer", "approver"];
 const SCOPES = ["security", "legal"];
 const REFS = ["main", "release", "topic", "events", "audit", "10"];
@@ -100,15 +104,16 @@ class Scenario {
   }
 
   /** Asks both implementations. `expected` is given when core was already asked. */
-  async ask(category, { bundle, base, input = {} }, expected) {
+  async ask(category, { bundle, base, source, input = {} }, expected) {
     input = JSON.parse(JSON.stringify(input));
     if (expected === undefined) {
       const vector = { category, input: { ...input } };
       if (bundle !== undefined) this.texts.set((vector.fixture = `b${this.texts.size}`), bundle);
       if (base !== undefined) this.texts.set((vector.input.baseFixture = `b${this.texts.size}`), base);
+      if (source !== undefined) this.texts.set((vector.input.sourceFixture = `b${this.texts.size}`), source);
       expected = await this.evaluate(vector);
     }
-    const request = { category, ...(bundle !== undefined ? { bundle } : {}), input: { ...input, ...(base !== undefined ? { baseBundle: base } : {}) } };
+    const request = { category, ...(bundle !== undefined ? { bundle } : {}), input: { ...input, ...(base !== undefined ? { baseBundle: base } : {}), ...(source !== undefined ? { sourceBundle: source } : {}) } };
     this.requests.push({ request, expected });
     this.count(`ask ${category} ${expected.ok === false ? expected.errorCode : "ok"}`);
     return expected;
@@ -146,8 +151,10 @@ class Scenario {
       scope, k: r.chance(0.7) ? 1 : 2,
       ...(r.chance(0.15) ? { roles: [...new Set(["approver", ...roles()])] } : {}), ...(r.chance(0.4) ? { refs: r.some(REFS) } : {}),
       ...(r.chance(0.1) ? { requireWebAuthn: r.chance(0.8) } : {}), ...(r.chance(0.1) ? { deviceBoundOnly: r.chance(0.8) } : {}),
-      ...(r.chance(0.4) ? { distinctFromAuthor: r.chance(0.8) } : {}),
+      ...(r.chance(0.4) ? { distinctFromAuthor: r.chance(0.8) } : {}), ...(r.chance(0.35) ? { pathPrefixes: r.some(PREFIXES).sort() } : {}),
     });
+    // Two gates may share a scope when their paths differ.
+    const gates = () => [...r.sample(SCOPES, 1 + r.below(2)), ...(r.chance(0.25) ? [r.pick(SCOPES)] : [])].map(gate);
     const { distinctFromAuthor: _, ...policyQuorum } = quorum(2, 0.9);
     return {
       promotionQuorum: quorum(3, 0.65),
@@ -162,11 +169,13 @@ class Scenario {
       allowedKeyTypes: maybe(0.08, () => [...new Set(["ed25519", ...r.some(PROFILES)])]),
       allowedKeyTypesByKind: maybe(0.12, () => ({ [r.pick(SIGNING)]: [...new Set(["ed25519", ...r.some(PROFILES)])] })),
       deviceBoundOnly: maybe(0.1, () => r.chance(0.7)),
-      approvalGates: maybe(0.55, () => r.sample(SCOPES, 1 + r.below(2)).map(gate)),
+      approvalGates: maybe(0.55, gates),
       approvalGateExecutorRoles: maybe(0.15, () => r.sample(ROLES, 1)),
       checkpointPolicy: maybe(0.7, () => ({ keyIds: [...new Set(["founder", ...r.sample(["deputy", "p0", "p1"], r.below(3))])], ...(r.chance(0.3) ? { k: 1 + r.below(2) } : {}) })),
       refModes: first ? maybe(0.85, () => ({ events: "log", ...(r.chance(0.3) ? { audit: "log" } : {}) })) : undefined,
       maxDelegationTtlMs: maybe(0.15, () => (5 + r.below(100)) * MINUTE),
+      allowedOrigins: maybe(0.15, () => (r.chance(0.08) ? ["https://elsewhere.net"] : r.pick([[ORIGIN], [OTHER_ORIGIN], [ORIGIN, OTHER_ORIGIN]]))),
+      policySource: maybe(0.05, () => ({ repoId: r.pick(ELSEWHERE), artifactDigest: "c".repeat(64) })),
     };
   }
 
@@ -179,7 +188,8 @@ class Scenario {
         deputy: { key: kit.key("deputy", "ed25519"), roles: ["promoter", "steward", "contributor", "observer"] },
       };
       for (const name of people) keys[name] = this.keySpec(name);
-      const spec = attempt < 8 ? { keys, ...clean(this.rules(true)) } : { keys: { founder: keys.founder, deputy: keys.deputy } };
+      const { allowedOrigins: policyOrigins, ...rules } = clean(this.rules(true));
+      const spec = attempt < 8 ? { keys, ...rules, policyOrigins, ...(r.chance(0.15) ? { forkedFrom: this.fork() } : {}) } : { keys: { founder: keys.founder, deputy: keys.deputy } };
       for (const entry of Object.values(spec.keys)) if (entry.approvalScopes === undefined) delete entry.approvalScopes;
       const log = await kit.start({ ...spec, files: this.files(), ...(r.chance(0.1) ? { metadata: { team: "x" } } : {}) }, { by: r.chance(0.8) ? ["founder", "deputy"] : "founder" });
       const [{ artifact, digest }] = log.entries;
@@ -200,6 +210,22 @@ class Scenario {
     return errorOf(verified.error);
   }
 
+  fork() {
+    return { repoId: this.r.pick(ELSEWHERE), artifactDigest: "c".repeat(64), ...(this.r.chance(0.5) ? { stateFingerprint: `sha256:${"d".repeat(64)}` } : {}) };
+  }
+
+  /** The content of a tree-mode commit or stage on `base`: its files, or how they differ from the base. */
+  content(base) {
+    const { r, log } = this;
+    if (r.chance(0.5)) return { files: this.files() };
+    const held = Object.keys(log.treeAt(base)).sort();
+    const remove = r.chance(0.5) ? r.sample(held, 1 + r.below(2)).sort() : [];
+    const set = Object.fromEntries(Object.entries(r.chance(0.8) || remove.length === 0 ? this.files() : {}).filter(([path]) => !remove.includes(path)));
+    const delta = { ...(Object.keys(set).length > 0 ? { set } : {}), ...(remove.length > 0 ? { remove } : {}) };
+    if (!r.chance(0.12)) return { delta };
+    return { delta: r.pick([{ ...delta, remove: [...remove, "zzz"] }, { ...delta, remove: [...held].reverse() }, { ...delta, set: {} }, { ...delta, set: { ...set, src: "a file\n" } }, { set: this.files(), remove: held }, {}]) };
+  }
+
   files() {
     const { r } = this;
     return Object.fromEntries(r.some(PATHS).map((path) => [path, { content: r.pick(CONTENTS), mode: r.chance(0.9) ? "100644" : "100755" }]));
@@ -216,6 +242,8 @@ class Scenario {
     const fit = all.filter((key) => key.roles.some((role) => roles.includes(role)));
     const key = r.pick(fit.length > 0 && r.chance(0.92) ? fit : all);
     if (key.type === "webauthn-es256" && r.chance(0.15)) return { keyId: key.id, assertion: { flags: r.pick([UP | UV | BE, UP, UV, 0, UP | UV | BE | 0x10]) } };
+    const origins = log.policy.allowedOrigins ?? [ORIGIN];
+    if (key.type === "webauthn-es256" && (!origins.includes(ORIGIN) || r.chance(0.1))) return { keyId: key.id, assertion: { origin: r.chance(0.9) ? r.pick(origins) : OTHER_ORIGIN } };
     return key.id;
   }
 
@@ -243,7 +271,7 @@ class Scenario {
     const open = stages.filter((digest) => this.state.stages.get(digest).promotedBy === undefined);
     const stage = stages.length > 0 ? r.pick(open.length > 0 && r.chance(0.9) ? open : stages) : undefined;
     const isLog = log.mode(ref) === "log";
-    const content = isLog ? { entries: this.entries() } : { files: this.files() };
+    const content = (base = log.heads[ref] ?? log.heads.main) => (isLog ? { entries: this.entries() } : this.content(base));
     const any = log.entries.map(({ digest }) => digest);
     const tree = this.of("stage", ({ targetRef, refMode }) => targetRef === ref && refMode === "tree");
     const kinds = {
@@ -257,18 +285,25 @@ class Scenario {
       case "stage": {
         const sources = !isLog && tree.length > 0 && r.chance(0.35) ? r.sample(tree, 1 + r.below(3)) : undefined;
         const base = r.chance(0.1) ? r.pick(any) : undefined;
-        const body = await log.stageBody({ ref, ...content, base, sources, ...(r.chance(0.25) ? { ttlMs: (1 + r.below(10)) * MINUTE } : {}), ...(r.chance(0.1) ? { stageId: "s-1" } : {}) });
+        const body = await log.stageBody({ ref, ...content(base), base, sources, ...(r.chance(0.25) ? { ttlMs: (1 + r.below(10)) * MINUTE } : {}), ...(r.chance(0.1) ? { stageId: "s-1" } : {}) });
         return [kind, body, { by: (r.chance(0.35) && this.delegated()) || this.signers(kindRoles.stage ?? ["stage", "contributor", "promoter"], r.chance(0.9) ? 1 : 2) }];
       }
       case "commit":
-        return [kind, await log.commitBody({ ref, ...content, ...(r.chance(0.05) ? { parents: [r.pick(any)] } : {}), ...(r.chance(0.1) ? { trailers: { a: "b" } } : {}) }), { by: this.signers(log.policy.commitRolesByRef?.[ref] ?? promotionQuorum.roles ?? ["promoter"], 2) }];
+        return [kind, await log.commitBody({ ref, ...content(), ...(r.chance(0.05) ? { parents: [r.pick(any)] } : {}), ...(r.chance(0.1) ? { trailers: { a: "b" } } : {}) }), { by: this.signers(log.policy.commitRolesByRef?.[ref] ?? promotionQuorum.roles ?? ["promoter"], 2) }];
       case "record": {
         const topic = r.pick(TOPICS);
         const series = r.chance(0.5) ? r.pick(["s", "t"]) : undefined;
         const lane = series && this.state.lanes.get(core.laneKey(topic, series));
         const prev = r.chance(0.92) ? lane?.head : r.pick(any);
+        const named = r.chance(0.12) ? { externalTargets: r.sample(ELSEWHERE, 1 + r.below(2)).map((repoId) => ({ repoId, digest: r.pick(["c", "e"]).repeat(64) })) } : {};
+        if (stage && r.chance(0.4)) {
+          // It lives as long as the stages it is about.
+          const targets = r.chance(0.92) ? r.sample(stages, 1 + r.below(2)) : r.sample(any, r.below(3));
+          const body = log.recordBody({ topic, targets, ephemeral: r.chance(0.97) ? true : r.pick([false, 1]), payload: { n: r.below(4) }, ...named, ...(r.chance(0.04) ? { series: "s" } : {}) });
+          return [kind, body, { by: (r.chance(0.35) && this.delegated()) || this.signer(log.policy.topicRoles?.[topic] ?? kindRoles.record ?? ROLES) }];
+        }
         const body = log.recordBody({
-          topic, prev, targets: r.chance(0.5) ? r.sample(any, 1 + r.below(3)) : [], payload: { n: r.below(4) },
+          ...named, topic, prev, targets: r.chance(0.5) ? r.sample(any, 1 + r.below(3)) : [], payload: { n: r.below(4) },
           ...(series ? { series } : {}), ...(r.chance(0.2) ? { schema: "x/1" } : {}), ...(r.chance(0.2) ? { attachments: [log.blob(`file ${r.below(3)}`)] } : {}),
         });
         return [kind, body, { by: (r.chance(0.35) && this.delegated()) || this.signer(log.policy.topicRoles?.[topic] ?? kindRoles.record ?? ROLES) }];
@@ -315,7 +350,7 @@ class Scenario {
         const keys = { ...log.policy.keys };
         const names = ["p0", "p1", "p2", "p3", "p4", "q0", "10"];
         const name = r.pick(names);
-        const turn = r.below(5);
+        const turn = r.below(6);
         if (turn === 0) delete keys[name];
         if (turn === 1) {
           const old = r.pick(names);
@@ -328,10 +363,20 @@ class Scenario {
           }
         }
         if (turn === 2) Object.assign(keys, await log.keyEntries({ [name]: clean(this.keySpec(r.chance(0.5) ? name : `${name} next`)) }));
+        if (turn === 5 && keys[name]) Object.assign(keys, await this.otherForm(name));
         if (turn === 3 && keys[name]) keys[name] = { ...keys[name], roles: r.some(ROLES), approvalScopes: r.some(SCOPES) };
         return [kind, { policy: clean({ ...log.policy, ...changes, keys }), ...(r.chance(0.2) ? { reason: "change" } : {}) }, { by: this.signers(["steward"], 2) }];
       }
     }
+  }
+
+  /** The entry of a registered key after it gains or loses its post-quantum companion. */
+  async otherForm(id) {
+    const { log } = this;
+    const { type, publicKey: _, companion, credentialId: __, ...rest } = log.policy.keys[id];
+    if (!CLASSICAL.includes(type)) return {};
+    log.keys[id] = await kit.key(log.keys[id].name, companion ? type : `${type}+ml-dsa-65`);
+    return { [id]: { ...rest, ...log.keys[id].material } };
   }
 
   async step() {
@@ -383,6 +428,7 @@ class Scenario {
       log.add({ digest: offline.value.digest, artifact: made.artifact }, seq);
       await accepted?.(offline.value);
       this.count(`accepted ${made.artifact.kind}`);
+      for (const name of ["treeDelta", "ephemeral", "externalTargets"]) if (made.artifact[name]) this.count(`accepted ${made.artifact.kind} with ${name}`);
     } else {
       log.keys = keys;
       this.count(`refused ${offline.error.code}`);
@@ -422,10 +468,10 @@ class Scenario {
     const pause = async () => {
       if (r.chance(0.15)) await this.step();
     };
-    const name = r.pick(["delegated stage", "renamed approver", "author seat", "gated landing", "integrated landing", "log landing"]);
+    const name = r.pick(["delegated stage", "renamed approver", "author seat", "gated landing", "integrated landing", "log landing", "changed profile", "revoked lineage", "author executor", "path gate", "passing record"]);
     this.count(`plot ${name}`);
     const ref = r.pick(["main", "release"]);
-    const stageFiles = async (by, extra = {}) => this.submit("stage", await log.stageBody({ ref, files: this.files(), ...extra }), { by });
+    const stageFiles = async (by, extra = {}) => this.submit("stage", await log.stageBody({ ref, ...this.content(log.heads[ref] ?? log.heads.main), ...extra }), { by });
     const vote = (target, by, decision, scope) => this.submit("approval", log.approvalBody(target, { decision, scope, comment: String(r.below(99)) }), { by });
     const scope = r.chance(0.6) ? r.pick(SCOPES) : undefined;
     switch (name) {
@@ -512,6 +558,88 @@ class Scenario {
         for (const id of Object.keys(log.policy.keys)) if (r.chance(0.5)) await vote(top, id, "approved", scope);
         await this.promoteAny(top);
         if (r.chance(0.4)) await this.promoteAny(r.pick(sources));
+        return;
+      }
+      case "changed profile": {
+        // One key decides as a standalone key and as part of a hybrid, in both directions.
+        const signed = await stageFiles(this.signer(["stage", "contributor"]));
+        if (!signed) return;
+        const key = kit.key("shifter", r.chance(0.8) ? r.pick(CLASSICAL) : `${r.pick(CLASSICAL)}+ml-dsa-65`);
+        const entries = await log.keyEntries({ shifter: { key, roles: [...new Set(["approver", "promoter", ...r.some(ROLES)])], approvalScopes: [...SCOPES] } });
+        const gates = r.chance(0.5) ? [{ scope: scope ?? "security", k: 1, ...(r.chance(0.3) ? { refs: [ref] } : {}) }] : undefined;
+        if (!(await this.policy({ approvalGates: gates, allowedOrigins: undefined, promotionQuorum: { k: 1 } }, { ...log.policy.keys, ...entries }))) return;
+        for (let i = 0; i < 2 + r.below(3); i++) {
+          await vote(signed, "shifter", r.chance(0.45) ? "approved" : "rejected", r.chance(0.8) ? scope : undefined);
+          if (r.chance(0.6)) await this.policy({}, { ...log.policy.keys, ...(await this.otherForm("shifter")) });
+          await pause();
+        }
+        await this.ask("gates", { bundle: await this.bundle(this.state, { blobs: "none" }), input: { stageDigest: signed, asOfMs: log.now } });
+        await this.promoteAny(signed);
+        return;
+      }
+      case "revoked lineage": {
+        // Someone behind a source stage is revoked after the stage that integrates it was signed.
+        if (!(await this.policy({ approvalGates: undefined, promotionQuorum: { k: 1 } }, { ...log.policy.keys, ...(await log.keyEntries({ leaf: { key: kit.key(`leaf ${r.below(3)}`), roles: ["stage", "contributor"] } })) }))) return;
+        const delegate = kit.key(`runner ${r.below(3)}`);
+        const delegation = await this.submit("delegation", await log.delegationBody({ issuer: "deputy", id: "runner", delegate }), { by: "deputy" });
+        const authors = ["leaf", ...(delegation ? [{ keyId: "runner", delegation, key: delegate }] : []), "founder"];
+        let top = await stageFiles(r.pick(authors));
+        for (let i = 0; top && i < 1 + r.below(3); i++) {
+          const beside = r.chance(0.4) ? await stageFiles(r.pick(authors)) : undefined;
+          top = await stageFiles(r.pick(["founder", "founder", ...authors]), { sources: [top, ...(beside ? [beside] : [])] });
+        }
+        if (!top) return;
+        const routes = [{ keyIds: ["leaf"] }, { keyIds: ["deputy"] }, ...(delegation ? [{ delegations: [delegation] }, { keyIds: ["leaf"], delegations: [delegation] }] : [])];
+        if (r.chance(0.85)) await this.submit("revocation", r.pick(routes), { by: this.governors() });
+        await pause();
+        await this.submit("promote", await log.promoteBody(top), { by: "founder" });
+        return;
+      }
+      case "author executor": {
+        // Everyone who may execute, or fill the quorum, may also be behind the stage.
+        const executors = { one: { key: kit.key("one"), roles: ["stage", "observer"] }, two: { key: kit.key("two"), roles: ["stage", "observer", "promoter"] } };
+        const approvalGates = r.chance(0.8) ? [{ scope: "security", k: 1, refs: [ref], distinctFromAuthor: r.chance(0.5) }] : undefined;
+        const judge = { judge: { key: kit.key("judge"), roles: ["approver"], approvalScopes: [...SCOPES] } };
+        if (!(await this.policy({ approvalGates, approvalGateExecutorRoles: ["observer"], pathRules: undefined, promotionQuorum: { k: 1 + r.below(2), distinctFromAuthor: r.chance(0.85) } }, { ...log.policy.keys, ...(await log.keyEntries({ ...executors, ...judge })) }))) return;
+        const source = r.chance(0.5) ? await stageFiles(r.pick(["one", "two", "founder"])) : undefined;
+        const signed = await stageFiles(r.pick(["one", "two", "founder"]), source ? { sources: [source] } : {});
+        if (!signed) return;
+        const yes = await vote(signed, "judge", "approved", "security");
+        for (const by of r.sample([["one"], ["two"], ["one", "two"], ["founder"], ["founder", "one"], ["deputy", "two"]], 3)) {
+          await this.submit("promote", await log.promoteBody(signed, yes ? { approvals: [yes] } : {}), { by });
+        }
+        return;
+      }
+      case "path gate": {
+        // Gates that share a scope or not, over paths that a stage touches or not.
+        const gate = (gated, k) => ({ scope: gated, k, refs: [ref], ...(r.chance(0.85) ? { pathPrefixes: r.some(PREFIXES).sort() } : {}) });
+        const judges = { judge: { key: kit.key("judge"), roles: ["approver"], approvalScopes: [...SCOPES] }, juror: { key: kit.key("juror"), roles: ["approver", "promoter"], approvalScopes: [...SCOPES] } };
+        const approvalGates = [gate("security", 1), gate(r.pick(SCOPES), 1 + r.below(2))];
+        if (!(await this.policy({ approvalGates, kindRoles: undefined, allowedKeyTypes: undefined, allowedKeyTypesByKind: undefined, deviceBoundOnly: undefined }, { ...log.policy.keys, ...(await log.keyEntries(judges)) }))) return;
+        const signed = await stageFiles(this.signer(["stage", "contributor"]));
+        if (!signed) return;
+        await this.submit("promote", await log.promoteBody(signed), { by: this.governors() });
+        for (const by of r.some(["judge", "juror"])) await vote(signed, by, r.chance(0.85) ? "approved" : "rejected", r.chance(0.9) ? r.pick(SCOPES) : undefined);
+        await this.promoteAny(signed);
+        await this.submit("commit", await log.commitBody({ ref, ...this.content(log.heads[ref] ?? log.heads.main) }), { by: "founder" });
+        return;
+      }
+      case "passing record": {
+        // Ephemeral records on several stages, of which some land and some never do.
+        const signed = [];
+        for (let i = 0; i < 1 + r.below(3); i++) signed.push(await stageFiles(this.signer(["stage", "contributor"])));
+        const targets = signed.filter(Boolean);
+        if (targets.length === 0) return;
+        const notes = [];
+        const note = (about, extra) => this.submit("record", log.recordBody({ topic: r.pick(TOPICS), targets: about, payload: { n: r.below(99) }, ...extra }), { by: this.signer(["observer", "contributor", "steward"]) });
+        for (let i = 0; i < 1 + r.below(4); i++) notes.push(await note(r.some(targets), { ephemeral: true }));
+        const written = notes.filter(Boolean);
+        if (written.length > 0 && r.chance(0.4)) await note([r.pick(written)], {});
+        await pause();
+        if (r.chance(0.6)) await this.promoteAny(r.pick(targets));
+        if (r.chance(0.4)) await note([r.pick(targets)], {});
+        if (written.length > 0) await note([r.pick(written)], {});
+        if (r.chance(0.5)) await note(r.some(targets), { ephemeral: true });
         return;
       }
       default: {
@@ -743,8 +871,8 @@ class Scenario {
     }
     for (let i = 0; i < 3; i++) {
       const any = r.pick(log.entries);
-      const filter = { ref: r.pick(REFS), kind: r.pick(KINDS), topic: r.pick(TOPICS), series: "s", authorKeyId: r.pick(["founder", "p0", "agent0"]), targetDigest: any.digest, sinceSeq: r.below(last + 2), limit: 1 + r.below(8) };
-      await this.ask("timeline", { bundle: plain, input: Object.fromEntries(r.sample(Object.entries(filter), r.below(4))) });
+      const filter = { ref: r.pick(REFS), kind: r.pick(KINDS), topic: r.pick(TOPICS), series: "s", authorKeyId: r.pick(["founder", "p0", "agent0"]), targetDigest: any.digest, sinceSeq: r.below(last + 2), beforeSeq: r.below(last + 3), order: r.pick(["desc", "desc", "asc", "up"]), externalTarget: { repoId: r.pick(ELSEWHERE), ...(r.chance(0.5) ? { digest: "c".repeat(64) } : {}) }, limit: 1 + r.below(8) };
+      await this.ask("timeline", { bundle: plain, input: Object.fromEntries(r.sample(Object.entries(filter), r.below(5))) });
       await this.ask("fingerprint", { bundle: plain, input: r.chance(0.8) ? { atSeq: r.below(last + 3) } : {} });
       const landed = log.entries.filter(({ artifact }) => ["inception", "commit", "promote"].includes(artifact.kind));
       const subjectOf = r.pick(landed);
@@ -757,7 +885,14 @@ class Scenario {
       const alike = content.filter(({ artifact }) => (artifact.refMode ?? "tree") === mode);
       const side = () => (r.chance(0.9) ? r.pick(alike) : r.pick(log.entries)).digest;
       await this.ask("diff", { bundle: plain, input: { from: side(), to: side(), bounds: this.bounds(["maxEntries"]) } });
+      await this.ask("changes", { bundle: plain, input: { from: side(), to: side(), bounds: this.bounds(["maxChanges", "maxJsonBytes", "maxTextPatchBytes"]) } });
     }
+    for (const { digest, artifact } of log.entries) {
+      if (!artifact.treeDelta) continue;
+      const tree = core.resolveTree(state, digest);
+      this.invariant("a delta stands for the tree it names", tree.ok && must(await core.digestJson(tree.value)) === artifact.treeDigest, { digest });
+    }
+    await this.policySource(plain);
     const [from, to] = [r.below(3), r.below(4)];
     const logs = [...state.refs].filter(([, { mode }]) => mode === "log").map(([name]) => name);
     const ref = logs.length > 0 && r.chance(0.9) ? r.pick(logs) : r.pick(["events", "main", "none"]);
@@ -774,16 +909,35 @@ class Scenario {
     await this.signatures();
   }
 
+  /** A repository that says its policy came from this one, and may have changed it since (§4.8). */
+  async policySource(source) {
+    const { r, log } = this;
+    const carriers = log.entries.filter(({ artifact }) => artifact.policy);
+    const named = r.chance(0.9) ? r.pick(carriers) : r.pick(log.entries);
+    const claim = { repoId: r.chance(0.9) ? log.repoId : r.pick(ELSEWHERE), artifactDigest: r.chance(0.95) ? named.digest : "0".repeat(64) };
+    const copied = structuredClone(named.artifact.policy ?? log.policy);
+    const changed = r.chance(0.5) ? { ...copied, ...clean(this.rules(true)) } : copied;
+    const { promotionQuorum, ...policy } = changed;
+    const body = await log.inceptionBody({ ...policy, promotionQuorum, keys: {} });
+    body.policy = clean({ ...changed, policySource: r.chance(0.95) ? claim : undefined });
+    const copy = await log.make("inception", body, { by: this.governors(), at: T0 });
+    const verified = await core.verifyCandidate(undefined, copy.artifact);
+    if (!verified.ok) return;
+    const bundle = await this.bundle(await core.appendArtifact(undefined, verified.value, 1), { blobs: "none" });
+    await this.ask("policy_source", { bundle, source });
+    if (r.chance(0.2)) await this.ask("policy_source", { bundle: source, source: bundle });
+  }
+
   /** Stages that a host may discard. */
   collectable() {
     return this.of("stage").filter((digest) => !this.state.durableAt.has(digest) && this.r.chance(0.5));
   }
 
-  /** The state without these stages, what integrates them, and the approvals of either (§13.3). */
+  /** The state without these stages, what integrates them, and the approvals and ephemeral records of either (§13.3). */
   async without(state, digests) {
     const gone = new Set(digests);
     for (const [digest, { lineage }] of state.stages) if (digests.some((source) => lineage.has(source))) gone.add(digest);
-    const kept = state.log.filter(({ digest, artifact }) => !gone.has(digest) && !(artifact.kind === "approval" && gone.has(artifact.targetDigest)));
+    const kept = state.log.filter(({ digest, artifact }) => !gone.has(digest) && !goesWith(artifact, gone));
     return must(await core.verifyRepository(kept.map(({ seq, digest, artifact }) => ({ seq, digest, artifact }))));
   }
 

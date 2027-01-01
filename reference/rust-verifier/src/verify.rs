@@ -8,11 +8,11 @@ use serde_json::{Value, json};
 use crate::crypto::{PublicKey, encode_b64u};
 use crate::error::{Code, Error, Result, ensure, err};
 use crate::fields::covers;
-use crate::gates::{Authors, Candidates, Context, Evaluation, Rule};
+use crate::gates::{Authors, Candidates, Context, Evaluation, Rule, gates_of, unmet_scopes};
 use crate::jcs::digest;
 use crate::manifest::{
-    Body, Content, Delegation, Kind, Landing, MAX_ENTRIES, Manifest, Promote, Record, RefMode,
-    Signature, Signer, Stage, check_blob,
+    Body, Content, Delegation, Files, Kind, Landing, MAX_ENTRIES, Manifest, Promote, Record,
+    RefMode, Signature, Signer, Stage, Tree, check_blob, nests_files, tree_digest,
 };
 use crate::policy::{Key, KeyEntry, Policy, Role};
 use crate::state::{Entry, MAX_REFS, State, changed_paths};
@@ -22,6 +22,10 @@ use crate::webauthn::RelyingParty;
 const MAX_CLOCK_SKEW_MS: u64 = 300_000;
 const MAX_LINEAGE: usize = 256;
 const MAX_PINS: usize = 32;
+/// Limits on a tree that is written as a delta (§5.3).
+const MAX_DELTA_TREE_FILES: usize = 10_000;
+const MAX_DELTA_TREE_PATH_METADATA: usize = 2_097_152;
+const FILE_METADATA: usize = 102;
 
 /// Blob contents by SHA-256.
 pub type Blobs = HashMap<String, Vec<u8>>;
@@ -29,6 +33,14 @@ pub type Blobs = HashMap<String, Vec<u8>>;
 /// Whether a reference may resolve to an artifact of a kind.
 type Permitted = fn(Kind) -> bool;
 type Reference<'a> = (&'a str, Permitted);
+
+/// What the kind checks establish about an artifact, for authorization and for later artifacts.
+#[derive(Default)]
+struct Established {
+    lineage: Vec<String>,
+    pins: Vec<String>,
+    tree: Option<Arc<Tree>>,
+}
 
 /// An artifact and its place in a numbering of the log.
 #[derive(Clone, Debug)]
@@ -113,14 +125,13 @@ fn check(state: &State, item: &Logged, now: Option<u64>, options: Options<'_>) -
         policy: &policy,
         now,
     };
-    let delegation = verifier.authenticate(
-        inception_rp
-            .as_ref()
-            .unwrap_or_else(|| state.relying_party()),
-    )?;
+    let rp = inception_rp
+        .as_ref()
+        .unwrap_or_else(|| state.relying_party());
+    let delegation = verifier.authenticate(&rp.under(&policy))?;
     verifier.references()?;
-    let (lineage, pins) = verifier.kind_checks()?;
-    verifier.authorize(delegation, &pins)?;
+    let established = verifier.kind_checks()?;
+    verifier.authorize(delegation, &established)?;
     if let Some(blobs) = options.blobs {
         for (sha256, size) in manifest.blobs() {
             match blobs.get(sha256) {
@@ -140,8 +151,9 @@ fn check(state: &State, item: &Logged, now: Option<u64>, options: Options<'_>) -
         manifest: Arc::clone(manifest),
         policy_digest,
         policy,
-        lineage,
-        pins,
+        lineage: established.lineage,
+        pins: established.pins,
+        tree: established.tree,
     })
 }
 
@@ -420,7 +432,6 @@ impl<'a> Verifier<'a> {
 
     /// Every reference of §5.13, with the kinds it may resolve to.
     fn reference_list(&self) -> Vec<Reference<'a>> {
-        let any: Permitted = |_| true;
         let content: Permitted = Kind::is_content;
         let stage: Permitted = |k| k == Kind::Stage;
         let delegation: Permitted = |k| k == Kind::Delegation;
@@ -449,7 +460,8 @@ impl<'a> Verifier<'a> {
                 add(&promote.approval_digests, |k| k == Kind::Approval);
             }
             Body::Record(record) => {
-                add(&record.target_digests, any);
+                let target: Permitted = if record.is_ephemeral { stage } else { |_| true };
+                add(&record.target_digests, target);
                 add(record.prev_record_digest.as_slice(), |k| k == Kind::Record);
             }
             Body::Revocation { delegations, .. } => add(delegations, delegation),
@@ -474,6 +486,14 @@ impl<'a> Verifier<'a> {
             Code::BindingMismatch,
             "a reference names an artifact of the wrong kind",
         )?;
+        // Only an ephemeral record can be a record that is not durable. It may still be collected.
+        ensure(
+            resolved.iter().all(|(entry, _)| {
+                entry.kind() != Kind::Record || self.state.is_durable(entry.digest())
+            }),
+            Code::BindingMismatch,
+            "an ephemeral record cannot be referenced before it is durable",
+        )?;
         ensure(
             resolved
                 .iter()
@@ -483,31 +503,93 @@ impl<'a> Verifier<'a> {
         )
     }
 
-    /// The kind checks of §7.7. Returns a stage's lineage and a record's pins.
-    fn kind_checks(&self) -> Result<(Vec<String>, Vec<String>)> {
-        let none = Vec::new;
+    /// The kind checks of §7.7.
+    fn kind_checks(&self) -> Result<Established> {
+        let mut out = Established::default();
         match &self.manifest.body {
-            Body::Inception { .. } | Body::Approval { .. } => {}
+            Body::Approval { .. } => {}
+            Body::Inception { tree, .. } => out.tree = Some(Arc::clone(tree)),
             Body::Policy { policy } => self.check_policy(policy)?,
             Body::Commit {
                 reference,
                 parents,
                 content,
                 log_length,
-            } => self.check_commit(reference, parents, content, *log_length)?,
-            Body::Stage(stage) => return Ok((self.check_stage(stage)?, none())),
-            Body::Promote(promote) => self.check_promote(promote)?,
+            } => out.tree = self.check_commit(reference, parents, content, *log_length)?,
+            Body::Stage(stage) => {
+                out.lineage = self.check_stage(stage)?;
+                out.tree = self.complete_tree(
+                    &stage.content,
+                    &stage.target_ref,
+                    Some(&stage.base_commit),
+                )?;
+            }
+            Body::Promote(promote) => {
+                self.check_promote(promote)?;
+                out.tree.clone_from(&self.stages(promote)[0].tree);
+            }
             Body::Delegation(delegation) => self.check_delegation(delegation)?,
             Body::Revocation {
                 key_ids,
                 delegations,
             } => self.check_revocation(key_ids, delegations)?,
-            Body::Record(record) => return Ok((none(), self.check_record(record)?)),
+            Body::Record(record) => out.pins = self.check_record(record)?,
         }
-        Ok((none(), none()))
+        Ok(out)
+    }
+
+    /// The tree that `content` stands for. A delta is applied to the tree of `base` and held to
+    /// the five checks of §5.3.
+    fn complete_tree(
+        &self,
+        content: &Content,
+        name: &str,
+        base: Option<&String>,
+    ) -> Result<Option<Arc<Tree>>> {
+        let Content::Tree { files, digest } = content else {
+            return Ok(None);
+        };
+        let delta = match files {
+            Files::Full(tree) => return Ok(Some(Arc::clone(tree))),
+            Files::Delta(delta) => delta,
+        };
+        let bind = |condition, message| ensure(condition, Code::BindingMismatch, message);
+        bind(
+            self.state.head(name).is_some(),
+            "the first content of a ref is written in full",
+        )?;
+        let base = base.and_then(|base| self.state.logged(base).tree.as_deref());
+        let mut tree = base.expect("the base is a tree artifact").clone();
+        for path in &delta.remove {
+            bind(
+                tree.remove(path).is_some(),
+                "a removed path is not in the base tree",
+            )?;
+        }
+        tree.extend(delta.set.clone());
+        bind(
+            !nests_files(&tree),
+            "a path of the reconstructed tree is a prefix of another",
+        )?;
+        let metadata: usize = tree.keys().map(|path| path.len() + FILE_METADATA).sum();
+        bind(
+            tree.len() <= MAX_DELTA_TREE_FILES && metadata <= MAX_DELTA_TREE_PATH_METADATA,
+            "the reconstructed tree is too large to be written as a delta",
+        )?;
+        ensure(
+            tree_digest(&tree) == *digest,
+            Code::DigestMismatch,
+            "treeDigest is not that of the reconstructed tree",
+        )?;
+        Ok(Some(Arc::new(tree)))
     }
 
     fn check_policy(&self, policy: &Policy) -> Result<()> {
+        ensure(
+            policy.origins_fit(&self.state.relying_party().rp_id),
+            Code::InvalidManifest,
+            "policy.allowedOrigins has an origin that is not one of the repository's rpId",
+        )?;
         let refs = self.state.refs();
         ensure(
             policy
@@ -582,7 +664,7 @@ impl<'a> Verifier<'a> {
         parents: &[String],
         content: &Content,
         log_length: u64,
-    ) -> Result<()> {
+    ) -> Result<Option<Arc<Tree>>> {
         let mode = content.mode();
         self.check_mode(name, mode)?;
         self.check_head(name, mode, parents)?;
@@ -603,7 +685,7 @@ impl<'a> Verifier<'a> {
                 "logLength is not the new length of the ref",
             )?;
         }
-        Ok(())
+        self.complete_tree(content, name, parents.first())
     }
 
     fn check_stage(&self, stage: &Stage) -> Result<Vec<String>> {
@@ -660,18 +742,7 @@ impl<'a> Verifier<'a> {
             Code::BindingMismatch,
             "a source stage has already been promoted",
         )?;
-        for stage in &stages {
-            self.check_stage_signers(stage)?;
-        }
-        ensure(
-            !stages.iter().any(|stage| {
-                stage
-                    .delegation_digest()
-                    .is_some_and(|d| state.is_delegation_revoked(state.logged(d)))
-            }),
-            Code::DelegationRevoked,
-            "a source stage was signed through a delegation that is now revoked",
-        )?;
+        self.check_stage_signers(&stages)?;
         let expired = |stage: &Entry, at: u64| {
             let ttl = stage.as_stage().ttl_ms;
             ttl.is_some_and(|ttl| at >= stage.signed_at() + ttl)
@@ -734,17 +805,32 @@ impl<'a> Verifier<'a> {
         stages.map(|digest| self.state.logged(digest)).collect()
     }
 
-    /// No policy key that signed `stage` is revoked now (§8.2 step 5). A delegate key belongs to
-    /// its delegation, which is tested after this.
-    fn check_stage_signers(&self, stage: &Entry) -> Result<()> {
-        let signers = 0..stage.manifest.signers.len();
-        let revoked = signers
-            .filter_map(|i| stage.signer_key(i))
-            .any(|entry| self.state.is_key_revoked(&entry.key));
+    /// No policy key, and then no delegation, that signed a source stage or a stage it was built
+    /// from is revoked now (§8.2 step 5). A delegate key belongs to its delegation.
+    fn check_stage_signers(&self, stages: &[&Arc<Entry>]) -> Result<()> {
+        let state = self.state;
+        let reached = || {
+            stages.iter().flat_map(|stage| {
+                let sources = stage.lineage.iter().map(|digest| state.logged(digest));
+                std::iter::once(*stage).chain(sources)
+            })
+        };
+        let by_revoked_key = |stage: &Entry| {
+            (0..stage.manifest.signers.len())
+                .filter_map(|i| stage.signer_key(i))
+                .any(|entry| state.is_key_revoked(&entry.key))
+        };
         ensure(
-            !revoked,
+            !reached().any(|stage| by_revoked_key(stage)),
             Code::KeyRevoked,
-            "a source stage was signed by a key that is now revoked",
+            "a stage behind the promotion was signed by a key that is now revoked",
+        )?;
+        ensure(
+            !reached()
+                .filter_map(|stage| stage.delegation_digest())
+                .any(|digest| state.is_delegation_revoked(state.logged(digest))),
+            Code::DelegationRevoked,
+            "a stage behind the promotion was signed through a delegation that is now revoked",
         )
     }
 
@@ -833,6 +919,9 @@ impl<'a> Verifier<'a> {
                 "prevRecordDigest is not the head of the lane",
             )?;
         }
+        if record.is_ephemeral {
+            return Ok(Vec::new());
+        }
         let pins: Vec<String> = record
             .target_digests
             .iter()
@@ -877,10 +966,10 @@ impl<'a> Verifier<'a> {
     }
 
     /// §7.8: roles, then path rules, then enough signers.
-    fn authorize(&self, delegated: Option<Delegated<'a>>, pins: &[String]) -> Result<()> {
+    fn authorize(&self, delegated: Option<Delegated<'a>>, established: &Established) -> Result<()> {
         if let Some(delegated) = delegated {
             return ensure(
-                self.in_scope(delegated, pins),
+                self.in_scope(delegated, established),
                 Code::DelegationScopeExceeded,
                 "the artifact is outside what the delegation and its issuer allow",
             );
@@ -900,7 +989,7 @@ impl<'a> Verifier<'a> {
                 let (roles, required) = policy.commit_rule(reference);
                 self.require_roles(roles)?;
                 if let Content::Tree { .. } = content {
-                    self.check_paths(&self.landed_paths(parents))?;
+                    self.check_paths(&self.landed_paths(parents, established))?;
                 }
                 self.require_count(required)
             }
@@ -909,12 +998,12 @@ impl<'a> Verifier<'a> {
             }
             Body::Record(record) => {
                 self.require_roles(policy.record_roles(&record.topic))?;
-                if pins.is_empty() {
+                if established.pins.is_empty() {
                     return Ok(());
                 }
                 self.require_roles(&policy.pin_roles)
             }
-            Body::Promote(promote) => self.authorize_promote(promote),
+            Body::Promote(promote) => self.authorize_promote(promote, established),
             Body::Revocation {
                 key_ids,
                 delegations,
@@ -924,18 +1013,9 @@ impl<'a> Verifier<'a> {
 
     /// The paths a tree-mode artifact changes on its ref. When the ref has a head, `parents[0]`
     /// is that head.
-    fn landed_paths(&self, parents: &[String]) -> Vec<&'a str> {
-        let after = match &self.manifest.body {
-            Body::Commit {
-                content: Content::Tree { tree, .. },
-                ..
-            } => Some(tree.as_ref()),
-            Body::Promote(promote) => self
-                .state
-                .tree(self.state.logged(&promote.source_stages[0])),
-            _ => None,
-        };
-        changed_paths(self.state.tree(self.state.logged(&parents[0])), after)
+    fn landed_paths<'t>(&'t self, parents: &[String], landed: &'t Established) -> Vec<&'t str> {
+        let before = self.state.logged(&parents[0]);
+        changed_paths(before.tree.as_deref(), landed.tree.as_deref())
     }
 
     fn check_paths(&self, changed: &[&str]) -> Result<()> {
@@ -948,7 +1028,7 @@ impl<'a> Verifier<'a> {
     }
 
     /// Step 9 of §9.3.
-    fn in_scope(&self, delegated: Delegated<'_>, pins: &[String]) -> bool {
+    fn in_scope(&self, delegated: Delegated<'_>, established: &Established) -> bool {
         let Delegated { delegation, issuer } = delegated;
         let listed = |digest: &String| {
             let targets = delegation.target_digests.as_ref();
@@ -960,11 +1040,11 @@ impl<'a> Verifier<'a> {
         match &self.manifest.body {
             Body::Stage(stage) => {
                 let paths_covered = delegation.allowed_path_prefixes.as_ref().is_none_or(|p| {
-                    let Content::Tree { tree, .. } = &stage.content else {
+                    let Some(tree) = &established.tree else {
                         return false;
                     };
-                    let base = self.state.tree(self.state.logged(&stage.base_commit));
-                    changed_paths(base, Some(tree))
+                    let base = self.state.logged(&stage.base_commit);
+                    changed_paths(base.tree.as_deref(), Some(tree))
                         .iter()
                         .all(|path| p.iter().any(|prefix| covers(prefix, path)))
                 });
@@ -989,7 +1069,8 @@ impl<'a> Verifier<'a> {
                         .allowed_topics
                         .as_ref()
                         .is_none_or(|topics| topics.contains(&record.topic))
-                    && (pins.is_empty() || (bounded && issuer.holds_any(&self.policy.pin_roles)))
+                    && (established.pins.is_empty()
+                        || (bounded && issuer.holds_any(&self.policy.pin_roles)))
             }
             _ => false,
         }
@@ -1044,9 +1125,11 @@ impl<'a> Verifier<'a> {
     }
 
     /// §8.3.
-    fn authorize_promote(&self, promote: &Promote) -> Result<()> {
+    fn authorize_promote(&self, promote: &Promote, landed: &Established) -> Result<()> {
         let policy = self.policy;
-        let gates = policy.gates_for(&promote.reference);
+        let stages = self.stages(promote);
+        // Several stages are all in log mode, where every gate on the ref applies to each.
+        let gates = gates_of(self.state, policy, stages[0]);
         let executors = policy
             .approval_gate_executor_roles
             .as_deref()
@@ -1055,11 +1138,11 @@ impl<'a> Verifier<'a> {
         let quorum_roles = &policy.promotion_quorum.roles;
         self.require_roles(&[quorum_roles, executors].concat())?;
         let changed = match promote.mode() {
-            RefMode::Tree => self.landed_paths(&promote.parents),
+            RefMode::Tree => self.landed_paths(&promote.parents, landed),
             RefMode::Log => Vec::new(),
         };
         self.check_paths(&changed)?;
-        for stage in self.stages(promote) {
+        for stage in stages {
             let context = Context {
                 state: self.state,
                 policy,
@@ -1109,31 +1192,39 @@ impl<'a> Verifier<'a> {
                 ));
             }
             let gate = |g: &&Evaluation<'_>| {
-                json!({
+                let mut out = json!({
                     "scope": g.rule.scope,
                     "required": g.rule.k,
                     "achieved": g.achieved(),
                     "distinctFromAuthor": g.rule.distinct_from_author,
-                })
+                });
+                if let Some(prefixes) = g.rule.path_prefixes {
+                    out["pathPrefixes"] = prefixes.into();
+                }
+                out
             };
-            let request =
-                |g: &&Evaluation<'_>| json!({"kind": "request_approval", "scope": g.rule.scope});
+            let request = |scope| json!({"kind": "request_approval", "scope": scope});
+            let scopes = unmet_scopes(&evaluations);
             return Some(
                 Self::quorum_not_met("unmet_gates", first.rule.k, first.achieved())
                     .with("unmetGates", unmet.iter().map(gate).collect::<Vec<_>>())
-                    .with("nextActions", unmet.iter().map(request).collect::<Vec<_>>()),
+                    .with(
+                        "nextActions",
+                        scopes.into_iter().map(request).collect::<Vec<_>>(),
+                    ),
             );
         }
-        if self.signers().any(|signer| signer.holds_any(executors)) {
-            return None;
-        }
+        // An author neither executes nor fills a place in the quorum, whatever roles it holds.
         let quorum = &self.policy.promotion_quorum;
         let authors = Authors::of(self.state, context.stage, self.policy);
-        let (excluded, counted): (Vec<_>, Vec<_>) = self
+        let (excluded, standing): (Vec<_>, Vec<_>) = self
             .signers()
-            .filter(|signer| signer.holds_any(&quorum.roles))
             .partition(|signer| quorum.distinct_from_author && authors.contains(signer));
-        let achieved = counted.len() as u64;
+        if standing.iter().any(|signer| signer.holds_any(executors)) {
+            return None;
+        }
+        let promoters = standing.iter().filter(|s| s.holds_any(&quorum.roles));
+        let achieved = promoters.count() as u64;
         (achieved < quorum.k).then(|| {
             let reason = if excluded.is_empty() {
                 "insufficient_signatures"

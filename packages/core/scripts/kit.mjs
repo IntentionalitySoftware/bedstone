@@ -76,6 +76,11 @@ async function primitiveKey(type, name) {
   return { privateKey, publicKey: b64(point) };
 }
 
+function applyDelta(base, { set = {}, remove = [] }) {
+  const kept = Object.entries(base).filter(([path]) => !remove.includes(path));
+  return { ...Object.fromEntries(kept), ...set };
+}
+
 export function createKit(core) {
   const must = (result) => {
     if (!result.ok) throw new Error(`${result.error.code}: ${result.error.message} ${result.error.path ?? ""}`);
@@ -263,19 +268,37 @@ export function createKit(core) {
       return this.entries.find((entry) => entry.digest === digest).artifact;
     }
 
+    /** The complete tree of an artifact in the log. */
+    treeAt(digest) {
+      const artifact = this.get(digest);
+      if (artifact.kind === "promote") return this.treeAt(artifact.sourceStages[0]);
+      return artifact.tree ?? applyDelta(this.treeAt(artifact.parents?.[0] ?? artifact.baseCommit), artifact.treeDelta);
+    }
+
+    /** The tree members of a commit or stage: complete `files`, or a `delta` of `{ set: files, remove }` against `base`. */
+    async treeMembers(files, delta, base) {
+      if (!delta) {
+        const tree = this.tree(files);
+        return { tree, treeDigest: await digestOf(tree) };
+      }
+      const treeDelta = { ...(delta.set ? { set: this.tree(delta.set) } : {}), ...(delta.remove ? { remove: delta.remove } : {}) };
+      return { treeDelta, treeDigest: await digestOf(applyDelta(this.treeAt(base), treeDelta)) };
+    }
+
     mode(ref) {
       return this.entries.some(({ artifact }) => artifact.policy?.refModes?.[ref] === "log") ? "log" : "tree";
     }
 
-    async inceptionBody({ keys, files = { "README.md": "# Example\n" }, rpId = RP_ID, allowedOrigins = [ORIGIN], metadata, ...policy }) {
+    async inceptionBody({ keys, files = { "README.md": "# Example\n" }, rpId = RP_ID, allowedOrigins = [ORIGIN], metadata, forkedFrom, policyOrigins, ...policy }) {
       const tree = this.tree(files);
       return {
         rpId,
         allowedOrigins,
-        policy: { keys: await this.keyEntries(keys), promotionQuorum: { k: 1 }, ...policy },
+        policy: { keys: await this.keyEntries(keys), promotionQuorum: { k: 1 }, ...policy, ...(policyOrigins ? { allowedOrigins: policyOrigins } : {}) },
         tree,
         treeDigest: await digestOf(tree),
         ...(metadata ? { metadata } : {}),
+        ...(forkedFrom ? { forkedFrom } : {}),
       };
     }
 
@@ -290,7 +313,7 @@ export function createKit(core) {
       return this.policyBody(changes).then((body) => this.push("policy", body, options));
     }
 
-    async commitBody({ ref = "main", files, entries, parents, message = "Update", ...rest } = {}) {
+    async commitBody({ ref = "main", files, delta, entries, parents, message = "Update", ...rest } = {}) {
       const head = this.heads[ref];
       if (this.mode(ref) === "log") {
         const appended = entries ?? [this.blob(`entry on ${ref} at ${this.now}\n`)];
@@ -305,22 +328,23 @@ export function createKit(core) {
           ...rest,
         };
       }
-      const tree = this.tree(files ?? { "README.md": `# Example at ${this.now}\n` });
-      return { ref, refMode: "tree", parents: parents ?? [head ?? this.heads.main], tree, treeDigest: await digestOf(tree), message, ...rest };
+      const from = parents ?? [head ?? this.heads.main];
+      const members = await this.treeMembers(files ?? { "README.md": `# Example at ${this.now}\n` }, delta, from[0]);
+      return { ref, refMode: "tree", parents: from, ...members, message, ...rest };
     }
 
     commit(body, options) {
       return this.commitBody(body).then((full) => this.push("commit", full, options));
     }
 
-    async stageBody({ ref = "main", files, entries, base, sources, summary = "Proposal", ...rest } = {}) {
+    async stageBody({ ref = "main", files, delta, entries, base, sources, summary = "Proposal", ...rest } = {}) {
       const common = { targetRef: ref, baseCommit: base ?? this.heads[ref] ?? this.heads.main, summary, ...rest };
       if (this.mode(ref) === "log") {
         const proposed = entries ?? [this.blob(`proposal on ${ref} at ${this.now}\n`)];
         return { ...common, refMode: "log", entries: proposed, entriesDigest: await digestOf(proposed) };
       }
-      const tree = this.tree(files ?? { "README.md": `# Proposal at ${this.now}\n` });
-      return { ...common, refMode: "tree", tree, treeDigest: await digestOf(tree), ...(sources ? { sourceStages: sources } : {}) };
+      const members = await this.treeMembers(files ?? { "README.md": `# Proposal at ${this.now}\n` }, delta, common.baseCommit);
+      return { ...common, refMode: "tree", ...members, ...(sources ? { sourceStages: sources } : {}) };
     }
 
     stage(body, options = { by: "builder" }) {

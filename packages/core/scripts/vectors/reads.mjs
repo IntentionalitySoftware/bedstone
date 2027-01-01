@@ -17,7 +17,7 @@ export async function timelineVectors(suite) {
   await log.revoke({ delegations: [delegation] });
   const fixture = await suite.log("timeline", log);
   const filter = (id, description, input, seqs, rest = {}) => suite.add(id, "timeline", description, {
-    fixture, input, expect: (result) => { if (result.nextSinceSeq !== rest.nextSinceSeq) return false; return JSON.stringify(result.entries?.map(({ seq }) => seq)) === JSON.stringify(seqs); },
+    fixture, input, expect: (result) => { if (result.nextSinceSeq !== rest.nextSinceSeq || result.nextBeforeSeq !== rest.nextBeforeSeq) return false; return JSON.stringify(result.entries?.map(({ seq }) => seq)) === JSON.stringify(seqs); },
   });
 
   await suite.add("timeline-all", "timeline", "Every entry of a log that has each kind but a policy", {
@@ -50,11 +50,63 @@ export async function timelineVectors(suite) {
   await filter("timeline-pagination", "The first page of two records", { kind: "record", limit: 2 }, [6, 7], { nextSinceSeq: 7 });
   await filter("timeline-pagination-last-page", "The page after it", { kind: "record", limit: 2, sinceSeq: 7 }, [9]);
   await filter("timeline-pagination-exact-page", "A page that holds every match has no successor", { kind: "record", limit: 3 }, [6, 7, 9]);
+  const DESC = { order: "desc" };
+  await filter("timeline-descending", "Every entry, newest first", DESC, [10, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
+  await filter("timeline-descending-pagination", "The newest two records", { ...DESC, kind: "record", limit: 2 }, [9, 7], { nextBeforeSeq: 7 });
+  await filter("timeline-descending-pagination-last-page", "The page after it", { ...DESC, kind: "record", limit: 2, beforeSeq: 7 }, [6]);
+  await filter("timeline-before-seq", "Artifacts before a position, in ascending order", { beforeSeq: 3 }, [1, 2]);
+  await filter("timeline-since-and-before-seq", "Artifacts between two positions, newest first", { ...DESC, sinceSeq: 3, beforeSeq: 7 }, [6, 5, 4]);
+  await externalTargetVectors(suite);
   const refused = (id, description, input) => suite.add(id, "timeline", description, { fixture, input, expect: "InvalidManifest" });
   await refused("neg-timeline-unknown-filter", "A filter that does not exist", { author: "auditor" });
   await refused("neg-timeline-limit-0", "A limit of 0", { limit: 0 });
   await refused("neg-timeline-limit-1001", "A limit of 1,001", { limit: 1001 });
+  await refused("neg-timeline-unknown-order", "An order that does not exist", { order: "newest" });
+  await refused("neg-timeline-external-target-malformed", "An external target without a repository", { externalTarget: { digest: inception } });
   await refused("neg-timeline-malformed-value", "A kind that does not exist", { kind: "note" });
+}
+
+async function externalTargetVectors(suite) {
+  const { kit } = suite;
+  const log = await base(kit);
+  const [one, two] = ["1", "2"].map((n) => `bedstone:${n.repeat(64)}`);
+  const [a, b] = ["a", "b"].map((n) => n.repeat(64));
+  await log.record({ externalTargets: [{ repoId: one, digest: a }] });
+  await log.record({ externalTargets: [{ repoId: two, digest: a }, { repoId: one, digest: b }] });
+  await log.record({ targets: [log.heads.main] });
+  const fixture = await suite.log("timeline-external-targets", log);
+  const filter = (id, description, externalTarget, seqs) => suite.add(id, "timeline", description, { fixture, input: { externalTarget }, expect: { entries: seqs.map((seq) => ({ seq })) } });
+  await filter("timeline-external-target-repo", "Records about any artifact of another repository", { repoId: one }, [2, 3]);
+  await filter("timeline-external-target-digest", "Records about one artifact of another repository", { repoId: one, digest: a }, [2]);
+}
+
+/** Content changes between any two trees (§18.4). */
+export async function changesVectors(suite) {
+  const { kit } = suite;
+  const log = await base(kit, { files: { "config.json": '{"limit":1}', "notes.txt": "one\n", same: "s" }, ...EVENTS });
+  const from = log.heads.main;
+  const to = await log.commit({ files: { "config.json": '{"limit":2}', "new.txt": "n\n", same: "s" } });
+  const left = await log.stage({ files: { "a.txt": "left\n" } });
+  const right = await log.stage({ ref: "topic", files: { "a.txt": "right\n" } }, { by: "deputy" });
+  const record = await log.record();
+  const entry = await log.commit({ ref: "events" });
+  const changes = async (id, description, a, b, expect, { bounds, blobs = "all" } = {}) =>
+    suite.add(id, "changes", description, { fixture: await suite.log(blobs === "all" ? "changes" : "changes-without-blobs", log, { blobs }), input: { from: a, to: b, ...(bounds ? { bounds } : {}) }, expect });
+  const whole = [
+    { path: "config.json", pointer: "/limit", before: 1, after: 2 },
+    { path: "new.txt", patch: "@@ -1,0 +1,1 @@\n+n" },
+    { path: "notes.txt", patch: "@@ -1,1 +1,0 @@\n-one" },
+  ];
+  await changes("changes-between-commits", "A commit against the inception artifact", from, to, { from, to, changes: whole, evidenceGaps: [], truncated: false });
+  await changes("changes-between-unrelated-stages", "Two stages for different refs", left, right, { changes: [{ path: "a.txt", patch: "@@ -1,1 +1,1 @@\n-left\n+right" }], truncated: false });
+  await changes("changes-same-artifact", "An artifact against itself", to, to, { from: to, to, changes: [], evidenceGaps: [], truncated: false });
+  await changes("changes-truncated", "The two commits with maxChanges of 1", from, to, { changes: whole.slice(0, 1), truncated: true }, { bounds: { maxChanges: 1 } });
+  await changes("changes-without-blobs", "The two commits without blobs", from, to, (result) =>
+    result.truncated === false && result.evidenceGaps.length === 4 && result.changes.every(({ omittedReason }) => omittedReason === "blob_unavailable"), { blobs: "none" });
+  await changes("neg-changes-unknown-digest", "An artifact that carries no tree against a digest that is not in the log", record, "ab".repeat(32), "NotFound");
+  await changes("neg-changes-not-content", "A log commit against a record", entry, record, "InvalidManifest");
+  await changes("neg-changes-log-artifact", "A tree artifact against a log artifact", to, entry, "RefModeMismatch");
+  await changes("neg-changes-bad-bounds", "maxChanges of 0 and a digest that is not in the log", "ab".repeat(32), to, "InvalidManifest", { bounds: { maxChanges: 0 } });
 }
 
 export async function diffVectors(suite) {

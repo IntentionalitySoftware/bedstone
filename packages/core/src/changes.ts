@@ -1,8 +1,9 @@
-import { isObject } from "./checks.js";
+import { integer, isObject, object } from "./checks.js";
 import { diffTrees } from "./diff.js";
 import { compareCodeUnits, sha256Hex, utf8Decode, utf8Encode } from "./encoding.js";
-import { err, ok, type PlainError, type Result } from "./errors.js";
+import { err, invalid, ok, type PlainError, type Result } from "./errors.js";
 import { inspectJson } from "./json-inspect.js";
+import { resolveTree, type ArtifactStore } from "./state.js";
 import { parseStrictJson, type JsonValue } from "./strict-json.js";
 import type { BlobSource, FileEntry, FileTree } from "./types.js";
 
@@ -16,6 +17,15 @@ export interface ChangeBounds {
   readonly maxChanges: number;
   readonly maxJsonBytes: number;
   readonly maxTextPatchBytes: number;
+}
+
+const DEFAULT_BOUNDS: ChangeBounds = { maxChanges: 256, maxJsonBytes: 65_536, maxTextPatchBytes: 16_384 };
+const boundsShape = object({}, { maxChanges: integer(1), maxJsonBytes: integer(1), maxTextPatchBytes: integer(1) });
+
+/** Checks the bounds of §19.1 and fills in their defaults. */
+export function changeBounds(bounds: Partial<ChangeBounds> = {}): Result<ChangeBounds, PlainError> {
+  const malformed = boundsShape(bounds, "bounds");
+  return malformed ? err(invalid(malformed.message, malformed.path)) : ok({ ...DEFAULT_BOUNDS, ...bounds });
 }
 
 /** One difference in one file (§19.4). */
@@ -45,6 +55,44 @@ export interface ContentChanges {
   readonly changes: readonly Change[];
   readonly evidenceGaps: readonly EvidenceGap[];
   readonly truncated: boolean;
+}
+
+/** The result of §18.4. */
+export interface TreeContentChanges extends ContentChanges {
+  readonly from: string;
+  readonly to: string;
+}
+
+/** Lists what changed inside each file between the trees of any two artifacts that have one (§18.4). */
+export async function changes(
+  store: ArtifactStore,
+  from: string,
+  to: string,
+  options: { readonly bounds?: Partial<ChangeBounds>; readonly blobs?: BlobSource } = {},
+): Promise<Result<TreeContentChanges, PlainError>> {
+  const bounds = changeBounds(options.bounds);
+  if (!bounds.ok) return bounds;
+  const before = resolveTree(store, from);
+  const after = resolveTree(store, to);
+  const failures = [before, after].flatMap((tree) => (tree.ok ? [] : [tree.error]));
+  const first = (["NotFound", "InvalidManifest"] as const)
+    .map((code) => failures.find((failure) => failure.code === code))
+    .find((failure) => failure !== undefined);
+  if (first) return err(first);
+  if (!before.ok) return before;
+  if (!after.ok) return after;
+  const described = await describeChanges(before.value, after.value, options.blobs, bounds.value);
+  return described.ok ? ok({ from, to, ...described.value }) : described;
+}
+
+/** One difference between two JSON values, as rule 6 of §19.4 finds them. */
+export type JsonDifference = Required<Pick<Change, "pointer">> & Pick<Change, "before" | "after">;
+
+/** Every difference between two JSON values, in the order of §19.4 rule 6. */
+export function jsonDifferences(before: JsonValue, after: JsonValue, cap = Number.POSITIVE_INFINITY): readonly JsonDifference[] {
+  const differences: JsonDifference[] = [];
+  collectPointers("", before, after, cap, differences);
+  return differences;
 }
 
 type Detail = Pick<Change, "pointer" | "before" | "after" | "patch" | "omittedReason">;
@@ -168,10 +216,8 @@ function compareJson(before: Side, after: Side, bounds: ChangeBounds): readonly 
       ? [{ pointer: "", before: old, after: now }]
       : boundedPatch(before.text!, after.text!, bounds);
   }
-  const details: Detail[] = [];
   // One more than the cap is enough to know that the result is truncated.
-  collectPointers("", old, now, bounds.maxChanges + 1, details);
-  return details;
+  return jsonDifferences(old, now, bounds.maxChanges + 1);
 }
 
 function jsonEqual(a: JsonValue, b: JsonValue): boolean {
@@ -187,7 +233,7 @@ function jsonEqual(a: JsonValue, b: JsonValue): boolean {
   );
 }
 
-function collectPointers(pointer: string, before: JsonValue, after: JsonValue, cap: number, out: Detail[]): void {
+function collectPointers(pointer: string, before: JsonValue, after: JsonValue, cap: number, out: JsonDifference[]): void {
   if (out.length >= cap || jsonEqual(before, after)) return;
   const compareMembers = (names: readonly string[]): void => {
     for (const name of names) {

@@ -201,8 +201,8 @@ impl<'a> Explainer<'a> {
     /// The tree changes or appended entries of `entry` (§19.4).
     fn content(&self, entry: &Entry, base: Option<&str>, out: &mut Explained) -> Result<()> {
         if !matches!(entry.manifest.target(), Some((_, RefMode::Log))) {
-            let before = base.and_then(|digest| self.state.tree(self.state.logged(digest)));
-            let after = self.state.tree(entry);
+            let before = base.and_then(|digest| self.state.logged(digest).tree.as_deref());
+            let after = entry.tree.as_deref();
             out.changes = describe(before, after, self.blobs, &self.bounds)?;
             return Ok(());
         }
@@ -416,6 +416,10 @@ impl<'a> Explainer<'a> {
             .entries()
             .iter()
             .find(|other| other.kind() == Kind::Policy && other.policy_digest == entry.digest());
+        let forked_from = match &entry.manifest.body {
+            Body::Inception { forked_from, .. } => forked_from.as_ref(),
+            _ => None,
+        };
         let mut details = Object::default();
         details
             .set("keyIds", policy.keys.keys().cloned().collect::<Vec<_>>())
@@ -425,6 +429,12 @@ impl<'a> Explainer<'a> {
             )
             .set("allowedKeyTypes", names(&policy.allowed_key_types))
             .maybe("allowedKeyTypesByKind", by_kind)
+            .set(
+                "allowedOrigins",
+                state.relying_party().under(policy).allowed_origins,
+            )
+            .maybe("policySource", policy.policy_source.clone())
+            .maybe("forkedFrom", forked_from.cloned())
             .maybe("replacedBy", replacement.map(|other| other.digest()));
         let status = if active { "active" } else { "historical" };
         let mut out = Self::artifact(entry, status, details);
@@ -455,6 +465,8 @@ impl<'a> Explainer<'a> {
             .set("targetDigests", record.target_digests.clone())
             .set("pinned", entry.pins.clone())
             .set("attachments", record.attachments.clone())
+            .maybe("externalTargets", record.external_targets.clone())
+            .maybe("ephemeral", record.is_ephemeral.then_some(true))
             .maybe("lane", lane);
         Self::artifact(entry, "recorded", details)
     }

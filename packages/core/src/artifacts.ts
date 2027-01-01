@@ -1,5 +1,6 @@
 import {
   all,
+  ascending,
   integer,
   isObject,
   list,
@@ -18,7 +19,6 @@ import {
   LIMITS,
   digest,
   fingerprint,
-  isTreePath,
   keyId,
   longText,
   opaque,
@@ -28,11 +28,13 @@ import {
   stringMap,
   symbol,
   timestamp,
+  treePath,
 } from "./grammar.js";
 import { decodeAssertion, decodeSignature } from "./keys.js";
-import { isOriginForRpId, isRpId } from "./origins.js";
+import { checkOrigins, isRpId } from "./origins.js";
 import { checkPolicy, credentialId, delegateKey } from "./policy.js";
 import { parseStrictJson } from "./strict-json.js";
+import { fileInsideFile } from "./trees.js";
 import {
   ARTIFACT_KINDS,
   DELEGATABLE_KINDS,
@@ -43,12 +45,15 @@ import {
   type Checkpoint,
   type CheckpointPin,
   type DelegationArtifact,
+  type ExternalTarget,
+  type FileTree,
   type InceptionArtifact,
   type KeyType,
   type RecordArtifact,
   type RevocationArtifact,
   type SignatureEntry,
   type SignerRef,
+  type TreeDelta,
 } from "./types.js";
 
 const MAX_PAYLOAD_BYTES = 65_536;
@@ -113,16 +118,22 @@ const fileEntry: Check = object({
   mode: text("six octal digits", (value) => /^[0-7]{6}$/.test(value)),
 });
 
-const tree: Check = all(map(text("a tree path", isTreePath), fileEntry), (value, path) => {
-  const paths = value as Members;
-  for (const name of Object.keys(paths)) {
-    for (let at = name.indexOf("/"); at !== -1; at = name.indexOf("/", at + 1)) {
-      const parent = name.slice(0, at);
-      if (Object.hasOwn(paths, parent)) return problem(`${path}.${name}`, `${parent} is a file in this tree`);
-    }
-  }
-  return undefined;
-});
+const fileTree = (min: number): Check =>
+  all(map(treePath, fileEntry, { min }), (value, path) => {
+    const inside = fileInsideFile(value as FileTree);
+    return inside === undefined ? undefined : problem(`${path}.${inside}`, "A parent of this path is a file in this tree");
+  });
+const tree: Check = fileTree(0);
+
+const treeDelta: Check = all(
+  object({}, { set: fileTree(1), remove: all(list(treePath, { min: 1 }), ascending) }),
+  (value, path) => {
+    const { set, remove } = value as TreeDelta;
+    if (!set && !remove) return problem(path, "A tree delta sets or removes at least one path");
+    const both = remove?.find((name) => set && Object.hasOwn(set, name));
+    return both === undefined ? undefined : problem(path, `${both} is both set and removed`);
+  },
+);
 
 const logEntry: Check = object({ sha256: digest, size: integer() }, { type: opaque });
 const entries: Check = list(logEntry, { min: 1, max: LIMITS.entries }, "repeatable");
@@ -155,7 +166,15 @@ const duration: Check = integer(1, LIMITS.durationMs);
 const mode = (value: "tree" | "log"): Check => oneOf([value]);
 const deferred: Check = () => undefined;
 
-const treeBody = { refMode: mode("tree"), tree, treeDigest: digest };
+/** A tree-mode commit or stage. Its tree has exactly one of two forms (§5.3). */
+const treeContent = (required: Readonly<Record<string, Check>>, optional: Readonly<Record<string, Check>>): Check =>
+  all(
+    object({ ...required, refMode: mode("tree"), treeDigest: digest }, { ...optional, tree, treeDelta }),
+    (value, path) =>
+      Object.hasOwn(value as Members, "tree") === Object.hasOwn(value as Members, "treeDelta")
+        ? problem(path, "Exactly one of tree and treeDelta is present")
+        : undefined,
+  );
 const entriesBody = { refMode: mode("log"), entries, entriesDigest: digest };
 
 /** The closed shape of each kind (§5). Commit, stage, and promote have one for each ref mode (§12.2). */
@@ -170,21 +189,24 @@ const SHAPES: Readonly<Record<ArtifactKind, (artifact: Members) => Check>> = {
         tree,
         treeDigest: digest,
       },
-      { metadata: stringMap },
+      {
+        metadata: stringMap,
+        forkedFrom: object({ repoId, artifactDigest: digest }, { stateFingerprint: fingerprint }),
+      },
     ),
   policy: () => object({ ...commonMembers, policy: deferred }, { reason: longText }),
   commit: ({ refMode }) => {
     const members = { ...commonMembers, ref: refName, message: longText };
     return refMode === "log"
       ? object({ ...members, ...entriesBody, parents: digests(0, 1), logLength: integer() }, { trailers: stringMap })
-      : object({ ...members, ...treeBody, parents: digests(1, 8) }, { trailers: stringMap });
+      : treeContent({ ...members, parents: digests(1, 8) }, { trailers: stringMap });
   },
   stage: ({ refMode }) => {
     const members = { ...commonMembers, targetRef: refName, baseCommit: digest, summary: longText };
     const optional = { stageId: opaque, ttlMs: duration };
     return refMode === "log"
       ? object({ ...members, ...entriesBody }, optional)
-      : object({ ...members, ...treeBody }, { ...optional, sourceStages: digests(1, 64) });
+      : treeContent(members, { ...optional, sourceStages: digests(1, 64) });
   },
   approval: () =>
     object(
@@ -246,6 +268,12 @@ const SHAPES: Readonly<Record<ArtifactKind, (artifact: Members) => Check>> = {
         schema: opaque,
         series: opaque,
         prevRecordDigest: digest,
+        ephemeral: (value, path) => (value === true ? undefined : problem(path, "Expected true, or no member")),
+        externalTargets: list(
+          object({ repoId, digest }),
+          { min: 1, max: 256 },
+          (target: ExternalTarget) => `${target.repoId}/${target.digest}`,
+        ),
         attachments: list(
           object({ sha256: digest, size: integer() }, { name: opaque, type: opaque }),
           { min: 1, max: 256 },
@@ -282,9 +310,12 @@ function checkRelations(artifact: Artifact, path: string): Problem | undefined {
 }
 
 function checkInception(artifact: InceptionArtifact, path: string): Problem | undefined {
-  const origin = artifact.allowedOrigins.find((candidate) => !isOriginForRpId(candidate, artifact.rpId));
-  if (origin !== undefined) return problem(`${path}.allowedOrigins`, `${origin} is not an origin of the rpId`);
-  return checkPolicy(artifact.policy, `${path}.policy`, artifact.signedAt);
+  const { rpId, allowedOrigins, policy, signedAt } = artifact;
+  return (
+    checkOrigins(allowedOrigins, rpId, `${path}.allowedOrigins`) ??
+    checkPolicy(policy, `${path}.policy`, signedAt) ??
+    checkOrigins(policy.allowedOrigins, rpId, `${path}.policy.allowedOrigins`)
+  );
 }
 
 function checkDelegation(artifact: DelegationArtifact, path: string): Problem | undefined {
@@ -303,8 +334,14 @@ function checkRevocation(artifact: RevocationArtifact, path: string): Problem | 
 }
 
 function checkRecord(artifact: RecordArtifact, path: string): Problem | undefined {
-  return artifact.prevRecordDigest !== undefined && artifact.series === undefined
-    ? problem(`${path}.prevRecordDigest`, "Only a record with a series has a predecessor")
+  const { prevRecordDigest, series, ephemeral, targetDigests } = artifact;
+  if (prevRecordDigest !== undefined && series === undefined) {
+    return problem(`${path}.prevRecordDigest`, "Only a record with a series has a predecessor");
+  }
+  if (!ephemeral) return undefined;
+  if (series !== undefined) return problem(`${path}.series`, "An ephemeral record is in no lane");
+  return targetDigests.length < 1 || targetDigests.length > LIMITS.ephemeralTargets
+    ? problem(`${path}.targetDigests`, `An ephemeral record has 1 to ${LIMITS.ephemeralTargets} targets`)
     : undefined;
 }
 
@@ -431,7 +468,7 @@ function mismatch(message: string, expected: string, actual: string): PlainError
 
 async function checkEmbeddedDigests(artifact: Artifact): Promise<Result<void>> {
   const pairs: (readonly [unknown, string])[] = [];
-  if ("tree" in artifact) pairs.push([artifact.tree, artifact.treeDigest]);
+  if ("tree" in artifact && artifact.tree) pairs.push([artifact.tree, artifact.treeDigest]);
   if ("entries" in artifact) pairs.push([artifact.entries, artifact.entriesDigest]);
   for (const [body, claimed] of pairs) {
     const actual = await digestJson(body);
@@ -491,13 +528,16 @@ export async function decodeCheckpoint(input: JsonInput, expectedDigest?: string
 
 /** The blobs an artifact names (§7.9), each with its declared size. A blob can appear more than once. */
 export function namedBlobs(artifact: Artifact): readonly { readonly sha256: string; readonly size: number }[] {
-  if ("tree" in artifact) {
-    const { tree } = artifact;
-    return Object.keys(tree).sort(compareCodeUnits).map((path) => tree[path]!);
-  }
+  const files = "treeDigest" in artifact && artifact.kind !== "promote" ? filesNamedBy(artifact) : undefined;
+  if (files) return Object.keys(files).sort(compareCodeUnits).map((path) => files[path]!);
   if ("entries" in artifact) return artifact.entries;
   if (artifact.kind === "record") return artifact.attachments ?? [];
   return [];
+}
+
+/** A delta names only what it sets. Its base tree names the rest (§7.9). */
+function filesNamedBy({ tree: full, treeDelta: delta }: { readonly tree?: FileTree; readonly treeDelta?: TreeDelta }): FileTree {
+  return full ?? delta?.set ?? {};
 }
 
 export function checkpointPinOf(digestValue: string, checkpoint: Checkpoint): CheckpointPin {
