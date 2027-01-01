@@ -118,15 +118,16 @@ describe("a read", () => {
     await client.follow(log);
     await client.setLimits({ maxOpenStagesPerRepo: 2_000, maxOpenStagesPerSigner: 2_000 });
     const files = log.treeAt(log.heads.main);
-    for (let i = 0; i < 1_002; i++) await log.stage({ tree: files, summary: `s${i}`, ...(i === 1_001 ? { ttlMs: 1 } : {}) });
+    for (let i = 0; i < 1_002; i++) await log.stage({ tree: files, summary: `s${i}`, ...(i === 1_001 ? { ttlMs: 86_400_000 } : {}) });
     await client.uploadAll(log);
     for (let at = 1; at < log.entries.length; at += 50) {
       const answers = await Promise.all(log.entries.slice(at, at + 50).map((entry: Loose) => client.submit(entry)));
       expect(new Set(answers.map(({ code }) => code))).toEqual(new Set(["ok"]));
     }
-    const first = (await client.get("/stages?status=expired")).value;
+    const expired = `/stages?status=expired&asOfMs=${Date.now() + 86_400_000}`;
+    const first = (await client.get(expired)).value;
     expect([first.stages, first.nextAfterSeq]).toEqual([[], 1_001]);
-    const second = (await client.get(`/stages?status=expired&afterSeq=${first.nextAfterSeq}`)).value;
+    const second = (await client.get(`${expired}&afterSeq=${first.nextAfterSeq}`)).value;
     expect([second.stages.length, second.nextAfterSeq]).toEqual([1, undefined]);
     const page = (await client.get("/stages?limit=2")).value;
     expect([page.stages.length, page.nextAfterSeq]).toEqual([2, 3]);
