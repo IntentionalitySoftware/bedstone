@@ -1,11 +1,14 @@
 import { compareCodeUnits, err, ok, sha256Hex, type BedstoneError, type BlobSource, type Result } from "@bedstone/core";
 import type { RateWindow } from "./admission.js";
 import { capacityExceeded, type ResourceLimits } from "./resources.js";
+import { edgeCacheUrl } from "./types.js";
 
 /** Workers allows six connections to be open at once for each request. */
 const R2_CONCURRENCY = 6;
 /** R2 deletes at most this many keys in one call. */
 const R2_DELETE_BATCH = 1_000;
+/** Each deletion from the edge cache is a call of its own, and one request may make only so many. */
+const CACHED_DELETE_BATCH = 100;
 const SIZE_CACHE_ENTRIES = 100_000;
 /** Bytes read ahead of a reader. A Durable Object has 128 MB of memory in all. */
 const READ_AHEAD_BYTES = 8 * 1024 * 1024;
@@ -77,6 +80,7 @@ export class BlobStore {
     private readonly keyPrefix: string,
     private readonly limits: ResourceLimits,
     private readonly uploadWindow: RateWindow,
+    private readonly isEdgeCached = false,
   ) {}
 
   key(sha256: string): string {
@@ -253,9 +257,13 @@ export class BlobStore {
 
   /**
    * A source for core functions. Blobs they will ask for next can be named in the order they will be asked for. Some are
-   * then read ahead at once, within a bound on their number and on their bytes.
+   * then read ahead at once, within a bound on their number and on their bytes. `hold` is told the size of each blob
+   * before it is returned, and may refuse by throwing.
    */
-  source(upcoming: readonly string[] = []): BlobSource & { failure: BedstoneError | undefined } {
+  source(
+    upcoming: readonly string[] = [],
+    hold: (bytes: number) => void = () => {},
+  ): BlobSource & { failure: BedstoneError | undefined } {
     const store = this;
     const ahead = new Map<string, { readonly size: number; readonly read: Promise<Result<Uint8Array>> }>();
     let next = 0;
@@ -275,6 +283,7 @@ export class BlobStore {
           read.catch(() => {});
           ahead.set(name, { size, read });
         }
+        hold(store.lookup(sha256)?.size ?? 0);
         const held = ahead.get(sha256);
         const read = await (held?.read ?? store.read(sha256));
         aheadBytes -= held?.size ?? 0;
@@ -339,14 +348,18 @@ export class BlobStore {
     return row.at === null ? undefined : row.at + this.limits.orphanBlobGraceMs;
   }
 
-  /** Deletes every object under the prefix of this repository, uploads in progress included. */
+  /** Deletes every object under the prefix of this repository and its copy in the edge cache, uploads in progress included. */
   async purge(): Promise<void> {
     this.closed = true;
     await Promise.allSettled([...this.uploads, ...this.deletes.values()]);
     for (;;) {
-      const { objects } = await this.bucket.list({ prefix: this.keyPrefix, limit: R2_DELETE_BATCH });
+      const limit = this.isEdgeCached ? CACHED_DELETE_BATCH : R2_DELETE_BATCH;
+      const { objects } = await this.bucket.list({ prefix: this.keyPrefix, limit });
       if (objects.length === 0) return;
-      await this.bucket.delete(objects.map(({ key }) => key));
+      const keys = objects.map(({ key }) => key);
+      // The copy goes first: an object that is still there is found again when this is repeated.
+      if (this.isEdgeCached) await mapConcurrently(keys, (key) => caches.default.delete(edgeCacheUrl(key)));
+      await this.bucket.delete(keys);
     }
   }
 }

@@ -19,7 +19,7 @@ describe("collection", () => {
     const due = await log.stage({ files: { "due.txt": "due\n" }, ttlMs: 1_000 });
     await log.approve(due);
     const note = await log.record({ topic: "check", targets: [due], ephemeral: true }, { by: "auditor" });
-    const integrated = await log.stage({ files: { "both.txt": "both\n" }, sources: [due] });
+    const integrated = await log.stage({ files: { "both.txt": "both\n" }, sources: [due], ttlMs: 1_000 });
     const pinned = await log.stage({ files: { "pinned.txt": "p\n" }, ttlMs: 1_000 });
     await log.record({ topic: "pin", targets: [pinned] }, { by: "auditor" });
     const landed = await log.stage({ files: { "landed.txt": "l\n" }, ttlMs: 3_600_000 });
@@ -221,8 +221,6 @@ describe("rebuilding", () => {
   });
 
   it("fails closed when the log or a blob is altered or missing", async () => {
-    const log = await newLog();
-    await log.commit({ files: { "a.txt": "text\n" } });
     const damage: [string, string][] = [
       ["UPDATE manifests SET bytes = CAST(replace(CAST(bytes AS TEXT), 'Update', 'Forged') AS BLOB) WHERE seq = 2", "DigestMismatch"],
       ["DELETE FROM log WHERE seq = 2", "CorruptProjection"],
@@ -230,6 +228,8 @@ describe("rebuilding", () => {
       ["DELETE FROM blobs", "BlobUnavailable"],
     ];
     for (const [i, [statement, code]] of damage.entries()) {
+      const log = await newLog();
+      await log.commit({ files: { "a.txt": "text\n" } });
       const client = new Client(`damage-${i}`);
       await client.follow(log);
       await client.inside((_host, { storage }) => void storage.sql.exec(statement));

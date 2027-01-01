@@ -96,7 +96,8 @@ export function resetSearch(store: Store): void {
 
 /** A query for FTS5 that finds every document with all the terms. Quotes make each character literal. */
 function matchExpression(terms: readonly string[]): string | undefined {
-  const words = terms.filter((term) => /[\p{L}\p{N}]/u.test(term));
+  // FTS5 takes a NUL for the end of the query. No indexed text has one, so the literal check refuses such a term.
+  const words = terms.filter((term) => /[\p{L}\p{N}]/u.test(term) && !term.includes("\0"));
   return words.length === 0 ? undefined : words.map((term) => `"${term.replaceAll('"', '""')}"`).join(" AND ");
 }
 
@@ -139,16 +140,14 @@ export function search(store: Store, blobs: BlobStore, digest: string, tree: Fil
   const match = matchExpression(terms);
   const matching = (kind: string): ReadonlySet<string> =>
     new Set(
-      match === undefined
-        ? []
-        : store.sql
-            .exec<{ key: string }>(
-              "SELECT doc.key FROM search_fts AS fts JOIN search_docs AS doc ON doc.id = fts.rowid WHERE fts.text MATCH ? AND doc.kind = ?",
-              match,
-              kind,
-            )
-            .toArray()
-            .map(({ key }) => key),
+      store.sql
+        .exec<{ key: string }>(
+          "SELECT doc.key FROM search_fts AS fts JOIN search_docs AS doc ON doc.id = fts.rowid WHERE fts.text MATCH ? AND doc.kind = ?",
+          match!,
+          kind,
+        )
+        .toArray()
+        .map(({ key }) => key),
     );
   const hits: SearchResult["hits"][number][] = [];
   const page = (partial: boolean, nextCursor?: string): SearchResult => ({
@@ -172,7 +171,9 @@ export function search(store: Store, blobs: BlobStore, digest: string, tree: Fil
       .toArray()
       .map(({ sha256 }) => sha256),
   );
-  const partial = searched.some((path) => !indexed.has(tree[path]!.sha256));
+  // Without a term that the index knows, nothing was searched.
+  const partial = match === undefined || searched.some((path) => !indexed.has(tree[path]!.sha256));
+  if (match === undefined) return page(partial);
 
   if (searched.length > 0 && cursorKind !== "record") {
     const found = matching("file");

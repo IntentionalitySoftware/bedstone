@@ -34,6 +34,9 @@ export const invalid = (message: string, path?: string): BedstoneError => ({
 });
 export const notFound = (message: string): BedstoneError => ({ code: "NotFound", message });
 
+/** For a fault of the host itself. §20 has one code for those, and what went wrong is in the log of the host. */
+export const unexpected = (): BedstoneError => ({ code: "CorruptProjection", message: "The host could not finish the request" });
+
 const JSON_TYPE = "application/json; charset=utf-8";
 
 export function errorResponse(error: BedstoneError): Response {
@@ -43,10 +46,10 @@ export function errorResponse(error: BedstoneError): Response {
 }
 
 /** A success without a validator. It is never stored by a cache (§21.1). */
-export function valueResponse(value: unknown): Response {
-  return new Response(JSON.stringify({ ok: true, value }), {
-    headers: { "content-type": JSON_TYPE, "cache-control": "no-store" },
-  });
+export const valueResponse = (value: unknown): Response => textResponse(successBody(value));
+
+export function textResponse(body: string): Response {
+  return new Response(body, { headers: { "content-type": JSON_TYPE, "cache-control": "no-store" } });
 }
 
 /** How a response may be reused. What a digest fixes never changes. What a ref names does. */
@@ -124,6 +127,18 @@ export class Query {
 
   digest(name: string): string | undefined {
     return this.checked(name, isDigest, "a 64-character lowercase hex digest");
+  }
+
+  logId(name: string): string | undefined {
+    return this.checked(name, (value) => /^[0-9a-f]{32}$/.test(value), "a log ID");
+  }
+
+  fingerprint(name: string): string | undefined {
+    return this.checked(name, (value) => /^sha256:[0-9a-f]{64}$/.test(value), "a state fingerprint");
+  }
+
+  keyId(name: string): string | undefined {
+    return this.checked(name, (value) => /^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$/.test(value), "a key ID");
   }
 
   ref(name: string): string | undefined {

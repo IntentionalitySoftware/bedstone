@@ -28,6 +28,9 @@ export interface ResourceLimits {
   readonly maxOrphanBytes: number;
   readonly maxConcurrentOperations: number;
   readonly maxInFlightBytes: number;
+  readonly maxDiffChanges: number;
+  readonly maxDiffJsonBytes: number;
+  readonly maxDiffPatchBytes: number;
   readonly operatingStorageBudgetBytes: number;
   readonly recoveryReserveBytes: number;
   readonly maxPendingOutboxEvents: number;
@@ -73,6 +76,9 @@ export const DEFAULT_LIMITS: ResourceLimits = {
   maxOrphanBytes: 512 * MIB,
   maxConcurrentOperations: 32,
   maxInFlightBytes: 48 * MIB,
+  maxDiffChanges: 10_000,
+  maxDiffJsonBytes: MIB,
+  maxDiffPatchBytes: MIB,
   operatingStorageBudgetBytes: 8_000_000_000,
   recoveryReserveBytes: 64 * MIB,
   maxPendingOutboxEvents: 50_000,

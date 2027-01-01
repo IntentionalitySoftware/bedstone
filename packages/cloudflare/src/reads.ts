@@ -3,6 +3,7 @@ import {
   bytesToBase64Url,
   changes,
   compareCodeUnits,
+  DEFAULT_CHANGE_BOUNDS,
   diff,
   encodeBundleLines,
   evaluateStageGates,
@@ -18,6 +19,7 @@ import {
   timeline,
   utf8Encode,
   type BedstoneError,
+  type ChangeBounds,
   type Checkpoint,
   type ExplainStatus,
   type FileEntry,
@@ -37,12 +39,12 @@ import {
   Query,
   refuse,
   successBody,
+  textResponse,
   validatedResponse,
-  valueResponse,
   type Reuse,
 } from "./http.js";
 import { EDGE_KEY_HEADER, EDGE_SIZE_HEADER } from "./types.js";
-import type { ResourceLimits } from "./resources.js";
+import { payloadTooLarge, type ResourceLimits } from "./resources.js";
 import { search } from "./search.js";
 import type { Store } from "./store.js";
 import { confineRead } from "./access.js";
@@ -72,6 +74,8 @@ const DEFAULT_FILES = 256;
 const MAX_INLINE_FILES = 256;
 const MAX_INLINE_BYTES = 1_048_576;
 const MAX_INLINE_PAGE_BYTES = 4_194_304;
+/** Stages that one request looks at. Each can cost an evaluation of its gates. */
+const MAX_SCANNED_STAGES = 1_000;
 const EXPORT_CHUNK_BYTES = 65_536;
 /** A reader that takes nothing of a bundle for this long is dropped, so that it does not hold collection back. */
 const EXPORT_STALL_MS = 60_000;
@@ -110,24 +114,50 @@ function sortedPaths(tree: FileTree, prefix: string | undefined): readonly strin
     .sort(compareCodeUnits);
 }
 
+/**
+ * Answers with a value. The text of the answer, and whatever `work` holds while it makes it, count against
+ * `maxInFlightBytes` until the answer is complete.
+ */
+async function budgeted({ reserve }: ReadContext, work: (hold: (bytes: number) => void) => unknown): Promise<Response> {
+  const held: (() => void)[] = [];
+  const hold = (bytes: number): void => void held.push(reserve(bytes));
+  try {
+    const body = successBody(await work(hold));
+    hold(body.length);
+    return textResponse(body);
+  } finally {
+    for (const release of held) release();
+  }
+}
+
+/** Counts a text that is already complete. */
+function measured({ reserve }: ReadContext, body: string): string {
+  reserve(body.length)();
+  return body;
+}
+
 type ReadRoute = (context: ReadContext, request: Request, query: Query, claims: TokenClaims) => Response | Promise<Response>;
 
-const getState: ReadRoute = ({ store }, request) => {
+const getState: ReadRoute = (context, request) => {
+  const { store } = context;
   const fingerprint = computeStateFingerprint(store);
   return validatedResponse(request, { tag: fingerprint.stateFingerprint, reuse: "revalidate" }, () =>
-    successBody({
-      repoId: store.repoId,
-      activePolicyDigest: store.activePolicyDigest,
-      activePolicy: store.activePolicy,
-      refs: [...store.refs].map(([ref, { mode, head }]) => ({
-        ref,
-        mode,
-        ...(head !== undefined ? { head } : {}),
-        ...(mode === "log" ? { logLength: logLengthOf(store, ref) } : {}),
-      })),
-      lanes: [...store.lanes.values()],
-      fingerprint,
-    }),
+    measured(
+      context,
+      successBody({
+        repoId: store.repoId,
+        activePolicyDigest: store.activePolicyDigest,
+        activePolicy: store.activePolicy,
+        refs: [...store.refs].map(([ref, { mode, head }]) => ({
+          ref,
+          mode,
+          ...(head !== undefined ? { head } : {}),
+          ...(mode === "log" ? { logLength: logLengthOf(store, ref) } : {}),
+        })),
+        lanes: [...store.lanes.values()],
+        fingerprint,
+      }),
+    ),
   );
 };
 
@@ -142,13 +172,13 @@ const getFingerprint: ReadRoute = ({ store, logId, lastSeq }, request, query) =>
   );
 };
 
-const getRefs: ReadRoute = ({ store }, _request, _query, { refs: listed }) =>
-  valueResponse({
-    activePolicyDigest: store.activePolicyDigest,
-    refs: [...store.refs]
+const getRefs: ReadRoute = (context, _request, _query, { refs: listed }) =>
+  budgeted(context, () => ({
+    activePolicyDigest: context.store.activePolicyDigest,
+    refs: [...context.store.refs]
       .filter(([ref]) => listed === undefined || listed.includes(ref))
       .map(([ref, { mode, head }]) => ({ ref, mode, ...(head !== undefined ? { head } : {}) })),
-  });
+  }));
 
 /** A page of the files of a tree, before their content is read. */
 function filePage(
@@ -262,21 +292,22 @@ export function getBlob(context: ReadContext, request: Request, sha256: string):
   return blobResponse(context, request, { sha256, size: known.size }, "immutable");
 }
 
-export function getArtifact({ store }: ReadContext, request: Request, digest: string): Promise<Response> {
+export function getArtifact(context: ReadContext, request: Request, digest: string): Promise<Response> {
+  const { store } = context;
   const entry = store.getEntry(digest) ?? refuse(missing(store, digest));
   return validatedResponse(
     request,
     { tag: digest, reuse: "immutable" },
     // The manifest is served as it is stored, and is not parsed.
-    () => `{"ok":true,"value":{"seq":${entry.seq},"digest":"${digest}","manifest":${store.manifestText(entry.seq)}}}`,
+    () => measured(context, `{"ok":true,"value":{"seq":${entry.seq},"digest":"${digest}","manifest":${store.manifestText(entry.seq)}}}`),
   );
 }
 
-const getLog: ReadRoute = ({ store }, _request, query) => {
+const getLog: ReadRoute = (context, _request, query) => {
   const ref = query.ref("ref") ?? query.required("ref");
   const [start, end] = [query.integer("start"), query.integer("end")];
-  return valueResponse(
-    must(logEntries(store, ref, start ?? Number(query.required("start")), end ?? Number(query.required("end")))),
+  return budgeted(context, () =>
+    must(logEntries(context.store, ref, start ?? Number(query.required("start")), end ?? Number(query.required("end")))),
   );
 };
 
@@ -312,7 +343,8 @@ export function openStageStatus(store: Store, digest: string, seq: number, stage
   return ready ? "ready_to_promote" : "awaiting_approval";
 }
 
-const getStages: ReadRoute = ({ store, nowMs }, _request, query) => {
+const getStages: ReadRoute = (context, _request, query) => {
+  const { store, nowMs } = context;
   const asOfMs = query.integer("asOfMs") ?? nowMs;
   const limit = query.integer("limit", 1, MAX_LIMIT) ?? DEFAULT_LIMIT;
   const wanted = query.text("status");
@@ -329,48 +361,54 @@ const getStages: ReadRoute = ({ store, nowMs }, _request, query) => {
   };
   where("stage.target_ref = ?", query.ref("targetRef"));
   where("entry.delegation = ?", query.digest("delegation"));
-  where("stage.seq IN (SELECT seq FROM $authors WHERE key_id = ?)", query.text("authorKeyId"));
-  const rows = store.rows<{ digest: string; seq: number; durable: number }>(
-    `SELECT stage.digest, stage.seq, stage.durable FROM $stages AS stage JOIN $entries AS entry ON entry.seq = stage.seq
-     WHERE ${conditions.join(" AND ")} ORDER BY stage.seq`,
+  where("stage.seq IN (SELECT seq FROM $authors WHERE key_id = ?)", query.keyId("authorKeyId"));
+  const rows = store.rows<{ digest: string; seq: number; durable: number; bytes: number }>(
+    `SELECT stage.digest, stage.seq, stage.durable, (SELECT SUM(LENGTH(bytes)) FROM manifests WHERE seq = stage.seq) AS bytes
+     FROM $stages AS stage JOIN $entries AS entry ON entry.seq = stage.seq
+     WHERE ${conditions.join(" AND ")} ORDER BY stage.seq LIMIT ?`,
     ...bindings,
+    MAX_SCANNED_STAGES + 1,
   );
-  const stages: object[] = [];
-  let last = 0;
-  for (const { digest, seq, durable } of rows) {
-    const stage = store.entry(digest).artifact as StageArtifact;
-    const status = openStageStatus(store, digest, seq, stage, asOfMs);
-    if (wanted !== undefined && status !== wanted) continue;
-    if (stages.length === limit) return valueResponse({ asOfMs, stages, nextAfterSeq: last });
-    last = seq;
-    const { stageId, ttlMs, sourceStages } = stage;
-    const [described] = must(timeline(store.restrictedTo([seq]))).entries;
-    stages.push({
-      digest,
-      seq,
-      signedAt: stage.signedAt,
-      targetRef: stage.targetRef,
-      refMode: stage.refMode,
-      baseCommit: stage.baseCommit,
-      ...(stage.refMode === "tree" ? { treeDigest: stage.treeDigest } : { entriesDigest: stage.entriesDigest }),
-      summary: stage.summary,
-      ...(stageId !== undefined ? { stageId } : {}),
-      ...(ttlMs !== undefined ? { ttlMs } : {}),
-      ...(sourceStages ? { sourceStages } : {}),
-      authorKeyIds: described!.authorKeyIds,
-      ...(described!.delegation ? { delegation: described!.delegation } : {}),
-      durable: durable === 1,
-      status,
-      ...(includeManifest ? { manifest: stage } : {}),
-    });
-  }
-  return valueResponse({ asOfMs, stages });
+  return budgeted(context, (hold) => {
+    const stages: object[] = [];
+    let last = 0;
+    for (const { digest, seq, durable, bytes } of rows.slice(0, MAX_SCANNED_STAGES)) {
+      const stage = store.entry(digest).artifact as StageArtifact;
+      const status = openStageStatus(store, digest, seq, stage, asOfMs);
+      if (wanted === undefined || status === wanted) {
+        if (stages.length === limit) return { asOfMs, stages, nextAfterSeq: last };
+        if (includeManifest) hold(bytes);
+        const { stageId, ttlMs, sourceStages } = stage;
+        const [described] = must(timeline(store.restrictedTo([seq]))).entries;
+        stages.push({
+          digest,
+          seq,
+          signedAt: stage.signedAt,
+          targetRef: stage.targetRef,
+          refMode: stage.refMode,
+          baseCommit: stage.baseCommit,
+          ...(stage.refMode === "tree" ? { treeDigest: stage.treeDigest } : { entriesDigest: stage.entriesDigest }),
+          summary: stage.summary,
+          ...(stageId !== undefined ? { stageId } : {}),
+          ...(ttlMs !== undefined ? { ttlMs } : {}),
+          ...(sourceStages ? { sourceStages } : {}),
+          authorKeyIds: described!.authorKeyIds,
+          ...(described!.delegation ? { delegation: described!.delegation } : {}),
+          durable: durable === 1,
+          status,
+          ...(includeManifest ? { manifest: stage } : {}),
+        });
+      }
+      last = seq;
+    }
+    return { asOfMs, stages, ...(rows.length > MAX_SCANNED_STAGES ? { nextAfterSeq: last } : {}) };
+  });
 };
 
-export function getStageGates({ store, nowMs }: ReadContext, query: Query, digest: string): Response {
-  const asOfMs = query.integer("asOfMs") ?? nowMs;
-  requireHeld(store, digest);
-  return valueResponse(must(evaluateStageGates(store, digest, asOfMs)));
+export function getStageGates(context: ReadContext, query: Query, digest: string): Promise<Response> {
+  const asOfMs = query.integer("asOfMs") ?? context.nowMs;
+  requireHeld(context.store, digest);
+  return budgeted(context, () => must(evaluateStageGates(context.store, digest, asOfMs)));
 }
 
 function parseExternalTarget(value: string | undefined): TimelineFilter["externalTarget"] {
@@ -380,7 +418,8 @@ function parseExternalTarget(value: string | undefined): TimelineFilter["externa
 }
 
 /** Finds one page of matches with indexes, and lets core filter, describe, and page them. */
-const getTimeline: ReadRoute = ({ store }, _request, query) => {
+const getTimeline: ReadRoute = (context, _request, query) => {
+  const { store } = context;
   const filter = query.given({
     ref: query.text("ref"),
     kind: query.text("kind"),
@@ -425,27 +464,43 @@ const getTimeline: ReadRoute = ({ store }, _request, query) => {
     ...bindings,
     limit + 1,
   );
-  return valueResponse(must(timeline(store.restrictedTo(rows.map(({ seq }) => seq)), filter)));
+  return budgeted(context, () => must(timeline(store.restrictedTo(rows.map(({ seq }) => seq)), filter)));
 };
 
-const getDiff: ReadRoute = async ({ store, blobs, consistently }, _request, query) => {
+/** The bounds of §19.1 that a request gives, up to what this host allows (§21.6). */
+function changeBoundsOf(query: Query, limits: ResourceLimits): Partial<ChangeBounds> {
+  const ceilings = {
+    maxChanges: limits.maxDiffChanges,
+    maxJsonBytes: limits.maxDiffJsonBytes,
+    maxTextPatchBytes: limits.maxDiffPatchBytes,
+  };
+  const bounds: Partial<Record<keyof ChangeBounds, number>> = {};
+  for (const [name, max] of Object.entries(ceilings) as [keyof ChangeBounds, number][]) {
+    const given = query.integer(name, 1);
+    if (given !== undefined && given > max) refuse(payloadTooLarge(`${name} is at most ${max} on this host`));
+    bounds[name] = given ?? Math.min(DEFAULT_CHANGE_BOUNDS[name], max);
+  }
+  return bounds;
+}
+
+const getDiff: ReadRoute = async (context, _request, query) => {
+  const { store, blobs, consistently, limits } = context;
   const content = query.flag("content");
   const named = [query.digest("from") ?? query.required("from"), query.digest("to") ?? query.required("to")] as const;
   const maxEntries = query.integer("maxEntries", 1);
-  const bounds = query.given({
-    maxChanges: query.integer("maxChanges", 1),
-    maxJsonBytes: query.integer("maxJsonBytes", 1),
-    maxTextPatchBytes: query.integer("maxTextPatchBytes", 1),
-  });
-  if (content ? maxEntries !== undefined : Object.keys(bounds).length > 0) {
+  if (content ? maxEntries !== undefined : CHANGE_BOUNDS.some((name) => query.has(name))) {
     refuse(invalid("The bound does not apply to this form of diff"));
   }
+  const bounds = changeBoundsOf(query, limits);
   for (const digest of named) requireHeld(store, digest);
-  if (!content) return valueResponse(must(diff(store, ...named, query.given({ maxEntries }))));
-  return valueResponse(must(await consistently(() => changes(store, ...named, { bounds, blobs: blobs.source() }))));
+  if (!content) return budgeted(context, () => must(diff(store, ...named, query.given({ maxEntries }))));
+  return consistently(() =>
+    budgeted(context, async (hold) => must(await changes(store, ...named, { bounds, blobs: blobs.source([], hold) }))),
+  );
 };
 
-const getBlame: ReadRoute = ({ store }, _request, query) => {
+const getBlame: ReadRoute = (context, _request, query) => {
+  const { store } = context;
   const subject = query.subject();
   const path = query.text("path");
   const [start, end] = [query.integer("start"), query.integer("end")];
@@ -453,25 +508,36 @@ const getBlame: ReadRoute = ({ store }, _request, query) => {
     refuse(invalid("Either path, or start and end, is required"));
   }
   resolve(store, subject);
-  return valueResponse(must(blame(store, subject, path ?? { start: start!, end: end! })));
+  return budgeted(context, () => must(blame(store, subject, path ?? { start: start!, end: end! })));
 };
 
-const getExplain: ReadRoute = async ({ store, blobs, nowMs, consistently }, _request, query) => {
+const getExplain: ReadRoute = async (context, _request, query) => {
+  const { store, blobs, nowMs, consistently, limits } = context;
   const subject = query.subject();
-  const bounds = query.given({
-    maxChanges: query.integer("maxChanges", 1),
-    maxJsonBytes: query.integer("maxJsonBytes", 1),
-    maxTextPatchBytes: query.integer("maxTextPatchBytes", 1),
-  });
+  const bounds = changeBoundsOf(query, limits);
   const asOfMs = query.integer("asOfMs") ?? nowMs;
-  const explained = await consistently(async () => {
-    resolve(store, subject);
-    return explainArtifact({ state: store.scan(), subject, asOfMs, source: "remote", bounds, blobs: blobs.source() });
-  });
-  return valueResponse(must(explained));
+  return consistently(() =>
+    budgeted(context, async (hold) => {
+      resolve(store, subject);
+      const latest = latestCheckpoint(store);
+      return must(
+        await explainArtifact({
+          state: store.scan(),
+          subject,
+          asOfMs,
+          source: "remote",
+          bounds,
+          blobs: blobs.source([], hold),
+          // The host verified it when it signed it, and it has no pin of its own.
+          ...(latest ? { checkpoint: { status: "verified", digest: latest.digest, version: latest.version, pinned: false } } : {}),
+        }),
+      );
+    }),
+  );
 };
 
 interface CheckpointRow extends Record<string, SqlStorageValue> {
+  readonly version: number;
   readonly digest: string;
   readonly at_seq: number;
   readonly json: string;
@@ -481,42 +547,47 @@ function placed({ digest, at_seq, json }: CheckpointRow): { checkpoint: Checkpoi
   return { checkpoint: JSON.parse(json) as Checkpoint, digest, atSeq: at_seq };
 }
 
-const getCheckpoint: ReadRoute = ({ store }) => {
-  const latest = store.row<CheckpointRow>("SELECT digest, at_seq, json FROM checkpoints ORDER BY version DESC LIMIT 1");
-  return valueResponse(placed(latest ?? refuse(notFound("The repository has no checkpoint"))));
-};
+function latestCheckpoint(store: Store): CheckpointRow | undefined {
+  return store.row<CheckpointRow>("SELECT version, digest, at_seq, json FROM checkpoints ORDER BY version DESC LIMIT 1");
+}
 
-const getCheckpoints: ReadRoute = ({ store }, _request, query) => {
+const getCheckpoint: ReadRoute = (context) =>
+  budgeted(context, () => placed(latestCheckpoint(context.store) ?? refuse(notFound("The repository has no checkpoint"))));
+
+const getCheckpoints: ReadRoute = (context, _request, query) => {
+  const { store } = context;
   const afterVersion = query.integer("afterVersion") ?? Number(query.required("afterVersion"));
   const limit = query.integer("limit", 1, MAX_LIMIT) ?? DEFAULT_LIMIT;
   const rows = store.rows<CheckpointRow>(
-    "SELECT digest, at_seq, json FROM checkpoints WHERE version > ? ORDER BY version LIMIT ?",
+    "SELECT version, digest, at_seq, json FROM checkpoints WHERE version > ? ORDER BY version LIMIT ?",
     afterVersion,
     limit + 1,
   );
   const checkpoints = rows.slice(0, limit).map(placed);
-  return valueResponse({
+  return budgeted(context, () => ({
     checkpoints,
     ...(rows.length > limit ? { nextAfterVersion: checkpoints.at(-1)!.checkpoint.checkpointVersion } : {}),
-  });
+  }));
 };
 
 /** Streams a bundle (§16.6). Stages that are not durable stay pinned until the reader is done. */
 const getBundle: ReadRoute = async (context, _request, query) => {
   const { store, blobs, logId, lastSeq } = context;
   const sinceSeq = query.integer("sinceSeq") ?? 0;
-  const baseStateFingerprint = query.text("baseStateFingerprint");
-  const withoutBlobs = query.text("blobs");
-  if (withoutBlobs !== undefined && withoutBlobs !== "none") refuse(invalid("blobs is none, or absent", "blobs"));
+  const baseStateFingerprint = query.fingerprint("baseStateFingerprint");
+  const cursorLog = query.logId("logId");
+  const blobsParameter = query.text("blobs") ?? "all";
+  if (blobsParameter !== "all" && blobsParameter !== "none") refuse(invalid("blobs is all or none", "blobs"));
+  const withBlobs = blobsParameter === "all";
   const after = query.integer("checkpointsAfter");
   if (sinceSeq > 0) {
     if (baseStateFingerprint === undefined) refuse(invalid("A delta needs baseStateFingerprint", "baseStateFingerprint"));
-    if (query.required("logId") !== logId) refuse({ code: "CursorStale", message: "The cursor is for another log" });
+    if ((cursorLog ?? query.required("logId")) !== logId) refuse({ code: "CursorStale", message: "The cursor is for another log" });
     if (sinceSeq > lastSeq) refuse({ code: "CursorStale", message: `The log ends at seq ${lastSeq}` });
   }
   const checkpoints = store
     .rows<CheckpointRow>(
-      `SELECT digest, at_seq, json FROM checkpoints WHERE at_seq <= ?
+      `SELECT version, digest, at_seq, json FROM checkpoints WHERE at_seq <= ?
        AND ${after === undefined ? "version = (SELECT MAX(version) FROM checkpoints WHERE at_seq <= ?)" : "version > ?"}
        ORDER BY version`,
       lastSeq,
@@ -528,7 +599,7 @@ const getBundle: ReadRoute = async (context, _request, query) => {
 
   // Ahead of a full export, every blob it will ask for is known. A delta reads its few blobs one at a time.
   const upcoming =
-    withoutBlobs === undefined && sinceSeq === 0
+    withBlobs && sinceSeq === 0
       ? store.rows<{ sha256: string }>(
           "SELECT sha256 FROM $retained_blobs UNION SELECT sha256 FROM $open_blobs ORDER BY sha256",
         ).map(({ sha256 }) => sha256)
@@ -540,7 +611,7 @@ const getBundle: ReadRoute = async (context, _request, query) => {
     toSeq: lastSeq,
     sinceSeq,
     ...(sinceSeq > 0 ? { baseStateFingerprint: baseStateFingerprint! } : {}),
-    blobs: withoutBlobs === undefined ? source : "none",
+    blobs: withBlobs ? source : "none",
     checkpoints,
   });
   const nextLine = async (): Promise<string | undefined> => {
@@ -595,18 +666,19 @@ const getBundle: ReadRoute = async (context, _request, query) => {
   return new Response(body, { headers: { "content-type": "application/x-ndjson", "cache-control": "no-store" } });
 };
 
-const getSearch: ReadRoute = ({ store, blobs }, _request, query) => {
+const getSearch: ReadRoute = (context, _request, query) => {
+  const { store, blobs } = context;
   const [digest, ref] = [query.digest("digest"), query.ref("ref")];
   if (digest !== undefined && ref !== undefined) refuse(invalid("At most one of digest and ref is allowed"));
   const subject = resolve(store, digest !== undefined ? { digest } : { ref: ref ?? "main" });
-  return valueResponse(search(store, blobs, subject, treeOfSubject(store, subject), query));
+  return budgeted(context, () => search(store, blobs, subject, treeOfSubject(store, subject), query));
 };
 
 const TIMELINE_PARAMETERS = [
   "ref", "kind", "topic", "series", "authorKeyId", "targetDigest", "externalTarget",
   "sinceSeq", "beforeSeq", "order", "limit",
 ];
-const CHANGE_BOUNDS = ["maxChanges", "maxJsonBytes", "maxTextPatchBytes"];
+const CHANGE_BOUNDS = ["maxChanges", "maxJsonBytes", "maxTextPatchBytes"] as const;
 
 /** The read routes with a fixed path, each with the parameters it knows. */
 const ROUTES: Readonly<Record<string, readonly [ReadRoute, readonly string[]]>> = {
@@ -645,6 +717,7 @@ export async function handleRead(context: ReadContext, request: Request, url: UR
   const path = rest.join("/");
   if (collection === "files" && path !== "") {
     const query = new Query(url, ["ref", "digest"]);
+    if (!isTreePath(path)) refuse(invalid("The path is not one that a tree can have", "path"));
     confineRead(claims, "/files/*", query, path);
     return getFile(context, request, query, path);
   }

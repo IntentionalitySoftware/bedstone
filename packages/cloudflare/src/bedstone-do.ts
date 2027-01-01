@@ -23,7 +23,7 @@ import { attribute, prepareTransition } from "./apply.js";
 import { BlobStore } from "./blobs.js";
 import { Checkpointer } from "./checkpoints.js";
 import { collectStages, nextStageAt, openStages } from "./collect.js";
-import { errorResponse, invalid, must, notFound, Query, Refusal, refuse, valueResponse } from "./http.js";
+import { errorResponse, invalid, must, notFound, Query, Refusal, refuse, unexpected, valueResponse } from "./http.js";
 import { BodyIntake, ByteBudget, Reservation, type ReceivedBody } from "./ingress.js";
 import { Outbox, type OutboxSink } from "./outbox.js";
 import { handleRead, missing, type ReadContext } from "./reads.js";
@@ -56,7 +56,16 @@ import {
   verifyToken,
   type TokenClaims,
 } from "./tokens.js";
-import { describeHost, EDGE_LOOKUP_HEADER, SUMMARY_HEADER, tokenKeysOf, type BedstoneEnv } from "./types.js";
+import {
+  ADDRESS_HEADER,
+  CLAIM_HEADER,
+  describeHost,
+  EDGE_LOOKUP_HEADER,
+  HOLDS_HEADER,
+  SUMMARY_HEADER,
+  tokenKeysOf,
+  type BedstoneEnv,
+} from "./types.js";
 
 /** How long a request waits for a free operation slot, and how many requests of one token may wait. */
 const SLOT_WAIT_MS = 30_000;
@@ -89,6 +98,9 @@ interface Erased {
   readonly purged: boolean;
 }
 
+/** What a Durable Object says when another asks whether it holds a repository. */
+type Standing = "held" | "erased" | "creating" | "absent";
+
 /** What `GET /repos` says about a repository (§21.9). */
 export interface RepositorySummary {
   readonly repoId: string;
@@ -99,6 +111,8 @@ export interface RepositorySummary {
 
 interface Caller {
   readonly claims: TokenClaims;
+  /** The name in the path of the request: an alias, or a repository ID. */
+  readonly address: string;
   /** Identifies the token in counters, without holding a usable token. */
   readonly id: string;
 }
@@ -154,6 +168,13 @@ export class BedstoneDO implements DurableObject {
   private repository: Repository | undefined;
   private store: Store | undefined;
   private erased: Erased | undefined;
+  /** In the object named by a repository ID: the alias that was last let create the repository. */
+  private alias: string | undefined;
+  private isAliasSettled = false;
+  /** The repository that an inception in progress creates here. */
+  private creating: string | undefined;
+  /** Held while this object decides who may create the repository it is named by. */
+  private readonly claims = new WriteLock();
   /** Changes whenever an artifact is accepted or collected. */
   private revision = 0;
   private alarmAt: number | undefined;
@@ -166,7 +187,7 @@ export class BedstoneDO implements DurableObject {
     this.limits = resolveLimits(env.BEDSTONE_RESOURCE_LIMITS);
     const { limits, sql } = this;
     this.rates = new RateWindow(limits.rateWindowMs);
-    this.blobs = new BlobStore(sql, env.BEDSTONE_BLOBS, `repositories/${ctx.id.toString()}/`, limits, this.rates);
+    this.blobs = new BlobStore(sql, env.BEDSTONE_BLOBS, `repositories/${ctx.id.toString()}/`, limits, this.rates, env.BEDSTONE_EDGE_BLOB_CACHE === "true");
     this.outbox = new Outbox(sql, limits, this.outboxSink());
     this.telemetry = new Telemetry(sql);
     this.checkpointer = new Checkpointer(
@@ -186,6 +207,7 @@ export class BedstoneDO implements DurableObject {
       const row = sql.exec<{ repo_id: string; erased_at: number; purged: number }>("SELECT * FROM erased").one();
       this.erased = { repoId: row.repo_id, erasedAt: row.erased_at, purged: row.purged === 1 };
     }
+    if (tables.has("alias")) this.alias = sql.exec<{ name: string }>("SELECT name FROM alias").one().name;
   }
 
   /** Where outbox events go. By default that is the queue `BEDSTONE_EVENTS`, when it is bound. */
@@ -221,23 +243,28 @@ export class BedstoneDO implements DurableObject {
 
   async fetch(request: Request): Promise<Response> {
     try {
+      const claimant = request.headers.get(CLAIM_HEADER);
+      if (claimant !== null) return valueResponse(await this.grant(claimant));
+      const asked = request.headers.get(HOLDS_HEADER);
+      if (asked !== null) return valueResponse(this.standing(asked));
+      if (await this.isHeldByAlias()) return await this.peer(this.alias!).fetch(request);
       return await this.handle(request);
     } catch (cause) {
       const error = this.errorOf(cause);
-      if (!error) throw cause;
       if (this.repository) this.telemetry.refused(error.code, Date.now());
       return errorResponse(error);
     }
   }
 
-  private errorOf(cause: unknown): BedstoneError | undefined {
+  private errorOf(cause: unknown): BedstoneError {
     if (cause instanceof Refusal) return cause.error;
     if (this.erased) return this.erasedError();
     if (isFull(cause)) return capacityExceeded("The database is full");
     if (cause instanceof CorruptStoreError || cause instanceof HostConfigError) {
       return { code: "CorruptProjection", message: cause.message };
     }
-    return undefined;
+    console.error(cause);
+    return unexpected();
   }
 
   private erasedError(): BedstoneError {
@@ -250,12 +277,97 @@ export class BedstoneDO implements DurableObject {
     const token = bearerToken(request) ?? refuse(refused);
     const claims = must(await verifyToken(token, tokenKeysOf(this.env), Date.now()));
     const held = this.repository?.repoId ?? this.erased?.repoId ?? (isRepoId(this.repoKey) ? this.repoKey : undefined);
+    const isNamed = (name: string): boolean => name === this.repoKey || name === held;
     const isHere =
       claims.repoKey !== undefined
-        ? claims.repoKey === this.repoKey && (claims.repoId === undefined || held === undefined || claims.repoId === held)
+        ? isNamed(claims.repoKey) && (claims.repoId === undefined || held === undefined || claims.repoId === held)
         : held !== undefined && claims.repoId === held;
-    if (!isHere) refuse(refused);
-    return { claims, id: token.slice(token.lastIndexOf(".") + 1) };
+    const address = request.headers.get(ADDRESS_HEADER) ?? this.repoKey;
+    // An inception may be addressed by the ID that it creates. Until then an alias does not know its ID.
+    const creates = held === undefined && request.method === "POST" && new URL(request.url).pathname === "/inception";
+    if (!isHere || !(isNamed(address) || creates)) refuse(refused);
+    return { claims, address, id: token.slice(token.lastIndexOf(".") + 1) };
+  }
+
+  // One repository, two names
+
+  private peer(name: string): DurableObjectStub {
+    return this.env.BEDSTONE_DO.get(this.env.BEDSTONE_DO.idFromName(name));
+  }
+
+  private async askPeer<T>(name: string, header: string, value: string): Promise<T> {
+    const response = await this.peer(name).fetch("https://bedstone.invalid/", { headers: { [header]: value } });
+    return must((await response.json()) as Result<T, BedstoneError>);
+  }
+
+  private standing(repoId: string): Standing {
+    if (this.repository?.repoId === repoId) return "held";
+    if (this.erased?.repoId === repoId) return "erased";
+    return this.creating === repoId ? "creating" : "absent";
+  }
+
+  /** What the recorded alias says. Once it holds the repository, or has erased it, that never changes. */
+  private async aliasStanding(): Promise<Standing> {
+    const alias = this.alias!;
+    const standing = await this.askPeer<Standing>(alias, HOLDS_HEADER, this.repoKey);
+    if (alias === this.alias && (standing === "held" || standing === "erased")) this.isAliasSettled = true;
+    return standing;
+  }
+
+  private async isHeldByAlias(): Promise<boolean> {
+    if (this.alias === undefined || this.repository || this.erased) return false;
+    if (!this.isAliasSettled) await this.aliasStanding();
+    return this.isAliasSettled;
+  }
+
+  /** Refuses unless nobody else holds or creates the repository that this object is named by. */
+  private async requireUnclaimed(claimant?: string): Promise<void> {
+    if (this.alias === undefined || this.alias === claimant) return;
+    const standing = await this.aliasStanding();
+    if (standing === "erased") refuse(this.erasedError());
+    if (standing === "creating") refuse(rateLimited("The repository is being created under another name", 1_000));
+    if (standing === "held") refuse(this.existsError());
+  }
+
+  /**
+   * Lets an alias create the repository that this object is named by, and records it, so that requests which name the ID
+   * find the alias. An alias that was let and then failed holds nothing, and gives way to the next.
+   */
+  private grant(alias: string): Promise<null> {
+    return this.claims.run(async () => {
+      if (this.erased) refuse(this.erasedError());
+      if (this.repository) refuse(this.existsError());
+      if (this.creating !== undefined) refuse(rateLimited("The repository is being created under another name", 1_000));
+      await this.requireUnclaimed(alias);
+      if (this.alias === alias) return null;
+      this.ctx.storage.transactionSync(() => {
+        this.sql.exec("CREATE TABLE IF NOT EXISTS alias (name TEXT NOT NULL)");
+        this.sql.exec("DELETE FROM alias");
+        this.sql.exec("INSERT INTO alias VALUES (?)", alias);
+      });
+      this.alias = alias;
+      this.isAliasSettled = false;
+      return null;
+    });
+  }
+
+  private existsError(): BedstoneError {
+    return { code: "DuplicateArtifact", message: "This host already holds the repository under another name" };
+  }
+
+  /**
+   * Makes sure that a repository is created once, whatever names it is created under. The object named by its ID decides.
+   * `creating` is set before anyone is asked, so that of two creations that meet at least one is refused.
+   */
+  private async createOnce<T>(repoId: string, create: () => Promise<T>): Promise<T> {
+    this.creating = repoId;
+    try {
+      if (isRepoId(this.repoKey)) await this.claims.run(() => this.requireUnclaimed());
+      else await this.askPeer<null>(repoId, CLAIM_HEADER, this.repoKey);
+      return await create();
+    } finally {
+      this.creating = undefined;
+    }
   }
 
   private requirePresent(): { readonly repository: Repository; readonly store: Store } {
@@ -337,7 +449,7 @@ export class BedstoneDO implements DurableObject {
     const { claims } = caller;
     requireScope(claims, route === "/telemetry" ? "telemetry" : "read");
     if (route === "/telemetry") requireUnconfined(claims);
-    const { repository, store } = this.requirePresent();
+    this.requirePresent();
     const nowMs = Date.now();
     this.charge("reads", 1, this.limits.repoMaxRequestsPerWindow, "Reading this repository");
     this.telemetry.count("reads", 0, nowMs);
@@ -350,20 +462,24 @@ export class BedstoneDO implements DurableObject {
       new Query(url, []);
       return valueResponse({ ...describeHost(this.env, await this.supportedKeyTypes(), this.limits), usage: this.usage() });
     }
-    const context: ReadContext = {
-      store,
-      blobs: this.blobs,
-      limits: this.limits,
-      logId: repository.logId,
-      lastSeq: repository.lastSeq,
-      nowMs,
-      edgeLookup: request.headers.has(EDGE_LOOKUP_HEADER),
-      consistently: (work) => this.consistently(work),
-      reserve: (bytes) => this.reserve(bytes),
-      pinStages: () => this.pinStages(store),
+    // A heavy request waits for its slot first, and then reads the state as it is by then.
+    const answer = async (): Promise<Response> => {
+      const { repository, store } = this.requirePresent();
+      const context: ReadContext = {
+        store,
+        blobs: this.blobs,
+        limits: this.limits,
+        logId: repository.logId,
+        lastSeq: repository.lastSeq,
+        nowMs,
+        edgeLookup: request.headers.has(EDGE_LOOKUP_HEADER),
+        consistently: (work) => this.consistently(work),
+        reserve: (bytes) => this.reserve(bytes),
+        pinStages: () => this.pinStages(store),
+      };
+      return handleRead(context, request, url, route, claims);
     };
-    const answer = (): Promise<Response> => handleRead(context, request, url, route, claims);
-    const isHeavy = ["/bundle", "/explain", "/diff", "/search"].includes(route);
+    const isHeavy = ["/bundle", "/explain", "/diff", "/search", "/stages"].includes(route);
     return isHeavy ? this.inSlot(caller, answer) : answer();
   }
 
@@ -455,14 +571,14 @@ export class BedstoneDO implements DurableObject {
     const { limits } = this;
     const maxBytes = limits.maxManifestBytesByKind[kind];
     if (bytes.length > maxBytes) refuse(payloadTooLarge(`A ${kind} is at most ${maxBytes} bytes on this host`));
-    if (isContainment(kind)) return this.inSlot(caller, () => this.accept(text, kind), this.containment);
+    if (isContainment(kind)) return this.inSlot(caller, () => this.accept(text, kind, caller), this.containment);
 
     this.charge("writes", 1, limits.repoMaxRequestsPerWindow, "Writing to this repository");
     // Until an artifact is accepted it counts against its token alone, so that forged and repeated artifacts use up
     // only the allowance of whoever sends them. The charge comes first, so that they cannot all slip through at once.
     const unproven = `unproven:${id}`;
     this.charge(unproven, 1, limits.repoMaxWritesPerWindow, "Refused artifacts of this token");
-    const accepted = await this.inSlot(caller, () => this.accept(text, kind));
+    const accepted = await this.inSlot(caller, () => this.accept(text, kind, caller));
     this.rates.refund(unproven, 1, Date.now());
     return accepted;
   }
@@ -474,7 +590,7 @@ export class BedstoneDO implements DurableObject {
   }
 
   /** Steps 2 and 3 of §21.5, except for the blobs. */
-  private async verify(text: string, kind: ArtifactKind): Promise<Result<DecodedArtifact>> {
+  private async verify(text: string, kind: ArtifactKind, { claims, address }: Caller): Promise<Result<DecodedArtifact>> {
     const { store } = this;
     if (kind === "stage" && store?.row("SELECT 1 FROM gc_stage_tombstones LIMIT 1")) {
       const decoded = await decodeArtifact(text);
@@ -483,11 +599,14 @@ export class BedstoneDO implements DurableObject {
     }
     const verified = await verifyCandidate(store, text, {
       nowMs: Date.now(),
-      ...(isRepoId(this.repoKey) ? { expectedId: this.repoKey } : {}),
+      ...(isRepoId(address) ? { expectedId: address } : {}),
     });
     if (!verified.ok) {
       const { error } = verified;
       return error.code === "ReferenceUnresolved" ? err(this.tombstoned(error.digest) ?? error) : verified;
+    }
+    if (kind === "inception" && claims.repoId !== undefined && claims.repoId !== `bedstone:${verified.value.digest}`) {
+      return err(unauthorized("The access token is for another repository than the one this creates"));
     }
     const policy = policyOf(verified.value.artifact);
     if (policy) {
@@ -509,15 +628,18 @@ export class BedstoneDO implements DurableObject {
    * Verifies an artifact and appends it. Object storage is asked about blobs while the write lock is free, so a slow
    * answer never holds up another write, and the artifact is verified again if the log changed in the meantime.
    */
-  private async accept(text: string, kind: ArtifactKind): Promise<Accepted> {
+  private async accept(text: string, kind: ArtifactKind, caller: Caller): Promise<Accepted> {
     const urgent = isContainment(kind);
     const unpin = this.blobs.pinInFlightBlobs(blobNamesIn(text));
     try {
       // A revocation that does not verify is refused without the lock, so that forged ones cannot hold up the log.
-      if (urgent) must(await this.consistently(() => this.verify(text, kind)));
+      if (urgent) must(await this.consistently(() => this.verify(text, kind, caller)));
       const first = await this.writes.run(async () => {
-        const verified = must(await this.verify(text, kind));
+        if (this.erased) refuse(this.erasedError());
+        const verified = must(await this.verify(text, kind, caller));
         const named = namedBlobs(verified.artifact);
+        // The blobs of an inception are looked up before anything else is stored here.
+        this.createSchema();
         if (this.blobs.hasExternal(named.map(({ sha256 }) => sha256))) return { verified, named, revision: this.revision };
         return this.append(verified, text, named);
       }, { urgent });
@@ -526,7 +648,7 @@ export class BedstoneDO implements DurableObject {
       if (unavailable) refuse(unavailable);
       return await this.writes.run(
         async () =>
-          this.append(first.revision === this.revision ? first.verified : must(await this.verify(text, kind)), text),
+          this.append(first.revision === this.revision ? first.verified : must(await this.verify(text, kind, caller)), text),
         { urgent },
       );
     } finally {
@@ -540,16 +662,19 @@ export class BedstoneDO implements DurableObject {
     text: string,
     unchecked: ReturnType<typeof namedBlobs> = [],
   ): Promise<Accepted> {
-    const { artifact, digest } = verified;
-    const { kind } = artifact;
     if (this.erased) refuse(this.erasedError());
     const unavailable = await this.blobs.check(unchecked);
     if (unavailable) refuse(unavailable);
-    this.checkTreeBudget(artifact);
+    this.checkTreeBudget(verified.artifact);
+    const write = (): Promise<Accepted> => this.write(verified, text);
+    return this.repository ? write() : this.createOnce(`bedstone:${verified.digest}`, write);
+  }
 
+  private async write(verified: DecodedArtifact, text: string): Promise<Accepted> {
+    const { artifact, digest } = verified;
+    const { kind } = artifact;
     const bytes = utf8Encode(text);
     const nowMs = Date.now();
-    this.createSchema();
     const store = this.store ?? new Store(this.sql, `bedstone:${digest}`, this.cache);
     const refund = await this.admit(store, artifact, bytes.length, nowMs);
     const seq = (this.repository?.lastSeq ?? 0) + 1;
@@ -824,7 +949,7 @@ export class BedstoneDO implements DurableObject {
   }
 
   private async issueToken(body: Readonly<Record<string, unknown>>): Promise<object> {
-    if (this.erased) refuse(this.erasedError());
+    const { repoId } = this.requirePresent().repository;
     const { ttlMs = DEFAULT_TOKEN_TTL_MS, ...given } = body;
     if (!Number.isSafeInteger(ttlMs) || (ttlMs as number) < 1 || (ttlMs as number) > MAX_TOKEN_TTL_MS) {
       refuse(invalid(`ttlMs is an integer from 1 to ${MAX_TOKEN_TTL_MS}`, "ttlMs"));
@@ -835,7 +960,7 @@ export class BedstoneDO implements DurableObject {
     const expiresAt = issuedAt + (ttlMs as number);
     const claims = {
       ...given,
-      ...(this.repository ? { repoId: this.repository.repoId } : {}),
+      repoId,
       repoKey: this.repoKey,
       issuedAt,
       expiresAt,

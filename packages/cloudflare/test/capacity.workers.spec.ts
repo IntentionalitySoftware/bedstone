@@ -80,7 +80,7 @@ describe("many writers", () => {
 
     const quiet = new Client("quiet");
     await quiet.inside((host) => void (host.outbox.sink = undefined));
-    await quiet.follow(log);
+    await quiet.follow(await newLog());
     expect((await quiet.get("/resources")).value.usage.pendingOutboxEvents).toBe(0);
   });
 

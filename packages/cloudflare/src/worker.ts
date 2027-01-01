@@ -1,21 +1,27 @@
 import { detectKeyTypeSupport, PROTOCOL_VERSION, sha256Hex, type BedstoneError, type KeyType } from "@bedstone/core";
 import { requireScope, requireUnconfined } from "./access.js";
 import { BedstoneDO, type RepositorySummary } from "./bedstone-do.js";
-import { errorResponse, invalid, must, notFound, Query, Refusal, refuse, valueResponse } from "./http.js";
+import { errorResponse, invalid, must, notFound, Query, Refusal, refuse, unexpected, valueResponse } from "./http.js";
 import { checkDeclaredSize } from "./ingress.js";
 import { HostConfigError, rateLimited, resolveLimits } from "./resources.js";
 import { bearerToken, isRepoId, isRepoKey, unauthorized, verifyToken, type TokenClaims } from "./tokens.js";
 import {
+  ADDRESS_HEADER,
   describeHost,
   EDGE_KEY_HEADER,
   EDGE_LOOKUP_HEADER,
   EDGE_SIZE_HEADER,
+  edgeCacheUrl,
+  INTERNAL_HEADERS,
   SUMMARY_HEADER,
   tokenKeysOf,
   type BedstoneEnv,
 } from "./types.js";
 
 export { BedstoneDO };
+
+/** How long the edge cache may keep a copy of a blob. Erasure reaches only the copies of one data center. */
+const EDGE_CACHE_SECONDS = 86_400;
 
 let keyTypes: Promise<Readonly<Record<KeyType, boolean>>> | undefined;
 const supportedKeyTypes = (): NonNullable<typeof keyTypes> => (keyTypes ??= detectKeyTypeSupport());
@@ -49,7 +55,7 @@ async function getRepos(request: Request, env: BedstoneEnv, url: URL): Promise<R
   query.integer("limit", 1, 1_000);
   const asked = new Request(url.origin, { headers: request.headers });
   asked.headers.set(SUMMARY_HEADER, "1");
-  const response = await openRepository(env, claims.repoKey ?? claims.repoId!).fetch(asked);
+  const response = await openRepository(env, claims).fetch(asked);
   const answer = (await response.json()) as
     | { readonly ok: true; readonly value: RepositorySummary | null }
     | { readonly ok: false; readonly error: BedstoneError };
@@ -57,8 +63,35 @@ async function getRepos(request: Request, env: BedstoneEnv, url: URL): Promise<R
   return valueResponse({ repos: held && (after === undefined || held.repoId > after) ? [held] : [] });
 }
 
-function openRepository(env: BedstoneEnv, repo: string): DurableObjectStub {
-  return env.BEDSTONE_DO.get(env.BEDSTONE_DO.idFromName(repo));
+/**
+ * What the host can do, with the usage of the repository that the token is for. Until that exists, nothing is used.
+ */
+async function getResources(request: Request, env: BedstoneEnv, url: URL): Promise<Response> {
+  const claims = await authenticate(request, env);
+  requireScope(claims, "read");
+  new Query(url, []);
+  const held = await openRepository(env, claims).fetch(new Request(`${url.origin}/resources`, { headers: internalHeaders(request) }));
+  if (held.status !== 404) return held;
+  await held.body?.cancel();
+  const usage = { storageBytes: 0, openStages: 0, pendingOutboxEvents: 0, capacityBand: "normal" };
+  return valueResponse({ ...describeHost(env, await supportedKeyTypes(), resolveLimits(env.BEDSTONE_RESOURCE_LIMITS)), usage });
+}
+
+/** The headers of a request, without those that only the host itself may set. */
+function internalHeaders(request: Request): Headers {
+  const headers = new Headers(request.headers);
+  for (const name of INTERNAL_HEADERS) headers.delete(name);
+  return headers;
+}
+
+const homeOf = ({ repoKey, repoId }: TokenClaims): string => repoKey ?? repoId!;
+
+/**
+ * Opens the Durable Object that a token names, and never one that only the path names: opening it creates its database.
+ * The object named by a repository ID passes requests on to the alias that holds the repository.
+ */
+function openRepository(env: BedstoneEnv, claims: TokenClaims): DurableObjectStub {
+  return env.BEDSTONE_DO.get(env.BEDSTONE_DO.idFromName(homeOf(claims)));
 }
 
 /**
@@ -80,7 +113,7 @@ async function fetchThroughCache(
   for (const name of [EDGE_KEY_HEADER, EDGE_SIZE_HEADER, "content-length"]) headers.delete(name);
   if (authorized.status !== 200) return new Response(null, { status: authorized.status, headers });
 
-  const cacheKey = `https://bedstone-edge-cache.invalid/${key}`;
+  const cacheKey = edgeCacheUrl(key);
   const hit = await caches.default.match(cacheKey).catch(() => undefined);
   if (hit?.status === 200 && hit.headers.get("content-length") === size) return new Response(hit.body, { headers });
 
@@ -88,15 +121,24 @@ async function fetchThroughCache(
   const bytes = object && String(object.size) === size ? new Uint8Array(await object.arrayBuffer()) : undefined;
   if (!bytes || !key.endsWith(await sha256Hex(bytes))) return stub.fetch(request);
   // The cache does not take a private response. This one is stored under a name that no client can request.
-  const stored = new Response(bytes, { headers: { "cache-control": "public, max-age=31536000, immutable" } });
-  ctx.waitUntil(caches.default.put(cacheKey, stored).catch(() => {}));
+  const stored = new Response(bytes, { headers: { "cache-control": `public, max-age=${EDGE_CACHE_SECONDS}` } });
+  const keep = async (): Promise<void> => {
+    await caches.default.put(cacheKey, stored);
+    // An erasure that ran since the blob was authorized did not see this copy.
+    const again = await stub.fetch(new Request(lookup));
+    await again.body?.cancel();
+    if (again.status === 410) await caches.default.delete(cacheKey);
+  };
+  ctx.waitUntil(keep().catch(() => {}));
   return new Response(bytes, { headers });
 }
 
-/** Whether a token can be for a repository, as far as its name tells. The Durable Object checks the rest. */
+/**
+ * Whether a token can be for a repository, as far as the names tell. Two aliases or two IDs have to be equal. Whether an
+ * alias and an ID name the same repository is for the Durable Object to say.
+ */
 function mayBeFor({ repoKey, repoId }: TokenClaims, repo: string): boolean {
-  if (repoKey !== undefined && repoKey !== repo) return false;
-  return repoId === undefined || !isRepoId(repo) || repoId === repo;
+  return [repoKey, repoId].every((name) => name === undefined || isRepoId(name) !== isRepoId(repo) || name === repo);
 }
 
 async function handle(request: Request, env: BedstoneEnv, ctx: ExecutionContext): Promise<Response> {
@@ -105,11 +147,7 @@ async function handle(request: Request, env: BedstoneEnv, ctx: ExecutionContext)
   if (isGet && url.pathname === "/health") return getHealth(url);
   const limits = resolveLimits(env.BEDSTONE_RESOURCE_LIMITS);
   if (isGet && url.pathname === "/repos") return getRepos(request, env, url);
-  if (isGet && url.pathname === "/resources") {
-    requireScope(await authenticate(request, env), "read");
-    new Query(url, []);
-    return valueResponse(describeHost(env, await supportedKeyTypes(), limits));
-  }
+  if (isGet && url.pathname === "/resources") return getResources(request, env, url);
 
   const [, encoded, route] = /^\/repos\/([^/]+)(\/.*)$/.exec(url.pathname) ?? [];
   let repo: string | undefined;
@@ -120,13 +158,15 @@ async function handle(request: Request, env: BedstoneEnv, ctx: ExecutionContext)
   }
   if (!isRepoKey(repo) || route === undefined) return refuse(notFound("The host has no such route"));
 
-  // Opening a Durable Object creates its database, so a request without a genuine token never gets that far.
-  if (!mayBeFor(await authenticate(request, env), repo)) {
+  if (isGet && route === "/health") return getHealth(url);
+
+  const claims = await authenticate(request, env);
+  if (!mayBeFor(claims, repo)) {
     refuse(unauthorized("The request needs an access token for this repository"));
   }
   const isSubmission = request.method === "POST" && route === "/artifacts";
   if (env.BEDSTONE_RATE_LIMITER && !isSubmission) {
-    const { success } = await env.BEDSTONE_RATE_LIMITER.limit({ key: repo });
+    const { success } = await env.BEDSTONE_RATE_LIMITER.limit({ key: homeOf(claims) });
     if (!success) refuse(rateLimited("Requests for this repository are over their rate limit", 1_000));
   }
   const maxBytes = request.method === "PUT" ? limits.maxBlobRequestBytes : limits.maxJsonRequestBytes;
@@ -134,9 +174,9 @@ async function handle(request: Request, env: BedstoneEnv, ctx: ExecutionContext)
   if (tooLarge) refuse(tooLarge);
 
   url.pathname = route;
-  const forwarded = new Request(url, request);
-  for (const name of [EDGE_LOOKUP_HEADER, SUMMARY_HEADER]) forwarded.headers.delete(name);
-  const stub = openRepository(env, repo);
+  const forwarded = new Request(new Request(url, request), { headers: internalHeaders(request) });
+  forwarded.headers.set(ADDRESS_HEADER, repo);
+  const stub = openRepository(env, claims);
   const mayBeCached = isGet && env.BEDSTONE_EDGE_BLOB_CACHE === "true" && /^\/(?:blobs|files)\//.test(route);
   return mayBeCached ? fetchThroughCache(forwarded, stub, env, ctx) : stub.fetch(forwarded);
 }
@@ -152,7 +192,11 @@ const worker = {
         console.error(cause.message);
         return errorResponse({ code: "CorruptProjection", message: "The host is misconfigured and refuses to run" });
       }
-      throw cause;
+      console.error(cause);
+      // The platform says so when a Durable Object moved or has too much to do, and the same request may work next time.
+      const { retryable, overloaded } = Object(cause) as { readonly retryable?: boolean; readonly overloaded?: boolean };
+      if (retryable || overloaded) return errorResponse(rateLimited("The repository is not available at the moment", 1_000));
+      return errorResponse(unexpected());
     }
   },
 };

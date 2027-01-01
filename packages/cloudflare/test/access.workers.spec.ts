@@ -126,8 +126,9 @@ describe("access tokens", () => {
   });
 
   it("takes the blobs of an inception before the repository exists, from a token for that name alone", async () => {
-    const log = await newLog({ files: { "a.txt": "a\n", "big.bin": "b".repeat(300_000) } });
-    for (const [name, claims] of [["fresh", { repoKey: "fresh" }], [log.repoId, { repoId: log.repoId }]] as const) {
+    for (const isAlias of [true, false]) {
+      const log = await newLog({ files: { "a.txt": "a\n", "big.bin": "b".repeat(300_000) } });
+      const [name, claims] = isAlias ? ["fresh", { repoKey: "fresh" }] : [log.repoId, { repoId: log.repoId }];
       const client = new Client(name, { ...claims, scopes: ["promote"] });
       // Nothing is accepted, and nothing is created, for a token that is for something else.
       for (const other of [{ repoKey: "other" }, { repoId: `bedstone:${"0".repeat(64)}` }]) {
@@ -153,13 +154,18 @@ describe("access tokens", () => {
 
   it("issues tokens for this repository, and never an admin token", async () => {
     const admin = new Client("issuer", { repoKey: "issuer", scopes: ["admin"] });
-    const issued = await admin.post("/tokens", { subject: "ci", scopes: ["promote", "read"], ttlMs: 60_000 });
-    expect(issued.value.expiresAt).toBeGreaterThan(Date.now());
+    const wanted = { subject: "ci", scopes: ["promote", "read"], ttlMs: 60_000 };
+    // Until the repository exists there is nothing that a token could be for.
+    expect((await admin.post("/tokens", wanted)).code).toBe("NotFound");
     const log = await newLog();
+    await new Client("issuer").follow(log);
+    const issued = await admin.post("/tokens", wanted);
+    expect(issued.value.expiresAt).toBeGreaterThan(Date.now());
     const use = async (path: string, init: RequestInit = {}) =>
       answerOf(await SELF.fetch(`${ORIGIN}/repos/issuer${path}`, { ...init, headers: { authorization: `Bearer ${issued.value.token}` } }));
+    const commit = await log.make("commit", await log.commitBody());
     for (const bytes of log.blobs.values()) expect((await use("/blobs", { method: "PUT", body: bytes })).code).toBe("ok");
-    expect((await use("/inception", { method: "POST", body: kit.jcs(log.entries[0].artifact) })).code).toBe("ok");
+    expect((await use("/artifacts", { method: "POST", body: kit.jcs(commit.artifact) })).code).toBe("ok");
     expect((await use("/state")).code).toBe("ok");
     for (const body of [{ scopes: ["read"] }, { subject: "x", scopes: ["admin"] }, { subject: "x", scopes: ["read"], ttlMs: 0 },
       { subject: "x", scopes: ["read"], repoId: log.repoId }, { subject: "x", scopes: ["read"], more: 1 }, { subject: "x", scopes: [] }]) {

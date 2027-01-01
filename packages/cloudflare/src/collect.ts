@@ -22,20 +22,26 @@ function dueStages(store: Store, { defaultStageRetentionMs }: ResourceLimits, no
     .map(({ digest }) => digest);
 }
 
-/** When the next stage may be collected. */
+/**
+ * When the next stage may be collected. Only stages that no other stage integrates are asked: one that is integrated
+ * waits for those that integrate it, so the first to be collected is always one of the others.
+ */
 export function nextStageAt(store: Store, { defaultStageRetentionMs }: ResourceLimits): number | undefined {
-  const { expires } = store.row<{ expires: number | null }>("SELECT MIN(expires_at) AS expires FROM $stages WHERE durable = 0")!;
-  const { ingested } = store.row<{ ingested: number | null }>(
-    "SELECT MIN(ingested_at) AS ingested FROM $stages WHERE durable = 0 AND expires_at IS NULL",
-  )!;
-  const times = [expires, ingested === null ? null : ingested + defaultStageRetentionMs].filter((at) => at !== null);
+  const first = (column: string, condition: string): number | undefined =>
+    store.row<{ at: number }>(
+      `SELECT ${column} AS at FROM $stages AS stage WHERE durable = 0 AND ${condition}
+       AND NOT EXISTS (SELECT 1 FROM $lineage WHERE ancestor = stage.digest) ORDER BY ${column} LIMIT 1`,
+    )?.at;
+  const expires = first("expires_at", "expires_at IS NOT NULL");
+  const ingested = first("ingested_at", "expires_at IS NULL");
+  const times = [expires, ingested === undefined ? undefined : ingested + defaultStageRetentionMs].filter((at) => at !== undefined);
   return times.length === 0 ? undefined : Math.min(...times);
 }
 
 /**
  * Discards one batch of stages that are due and are not durable, each with every stage that integrates it, their
- * approvals, and the ephemeral records that target them (§13.3). Call it inside a transaction. Nothing it removes ever
- * entered the durable order, so no fingerprint changes.
+ * approvals, and the ephemeral records that target them (§13.3). A stage stays while one that integrates it is not due.
+ * Call it inside a transaction. Nothing it removes ever entered the durable order, so no fingerprint changes.
  */
 export function collectStages(
   store: Store,
@@ -45,13 +51,14 @@ export function collectStages(
   pinned: ReadonlySet<string>,
 ): readonly string[] {
   const collected = new Set<string>();
-  for (const root of dueStages(store, limits, nowMs)) {
+  const due = new Set(dueStages(store, limits, nowMs));
+  for (const root of due) {
     if (collected.size >= BATCH) break;
     const members = [
       root,
       ...store.rows<{ stage: string }>("SELECT stage FROM $lineage WHERE ancestor = ?", root).map(({ stage }) => stage),
     ];
-    if (members.some((member) => pinned.has(member))) continue;
+    if (members.some((member) => pinned.has(member) || !due.has(member))) continue;
     for (const member of members) if (!collected.has(member)) discardStage(store, member);
     for (const member of members) collected.add(member);
   }

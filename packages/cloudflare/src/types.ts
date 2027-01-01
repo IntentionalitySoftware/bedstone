@@ -54,7 +54,18 @@ export function describeHost(
 
 /** Set by the Worker to ask for the line of a repository in `GET /repos`. */
 export const SUMMARY_HEADER = "x-bedstone-summary";
+/** Set by the Worker to the name in the path, which may be another name of the repository than the one that opened it. */
+export const ADDRESS_HEADER = "x-bedstone-address";
+/** Between Durable Objects: asks the one named by a repository ID to record that an alias holds the repository. */
+export const CLAIM_HEADER = "x-bedstone-claim";
+/** Between Durable Objects: asks the one named by an alias whether it holds the repository with this ID. */
+export const HOLDS_HEADER = "x-bedstone-holds";
 /** Set by the Worker, and removed from client requests, to ask the Durable Object for the place of a blob. */
 export const EDGE_LOOKUP_HEADER = "x-bedstone-edge-lookup";
 export const EDGE_KEY_HEADER = "x-bedstone-edge-key";
 export const EDGE_SIZE_HEADER = "x-bedstone-edge-size";
+/** What a client may not say. The Worker removes these headers from every request. */
+export const INTERNAL_HEADERS = [SUMMARY_HEADER, ADDRESS_HEADER, CLAIM_HEADER, HOLDS_HEADER, EDGE_LOOKUP_HEADER] as const;
+
+/** The name of a blob in the edge cache. No client can request it. */
+export const edgeCacheUrl = (key: string): string => `https://bedstone-edge-cache.invalid/${key}`;

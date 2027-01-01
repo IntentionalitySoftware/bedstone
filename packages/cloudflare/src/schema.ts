@@ -185,7 +185,7 @@ export function dropSchema(sql: SqlStorage): void {
   dropSearchTables(sql);
   dropProjections(sql, LIVE);
   dropProjections(sql, SHADOW);
-  for (const name of LOG_TABLE_NAMES) sql.exec(`DROP TABLE IF EXISTS ${name}`);
+  for (const name of [...LOG_TABLE_NAMES, "alias"]) sql.exec(`DROP TABLE IF EXISTS ${name}`);
 }
 
 export function createLogTables(sql: SqlStorage): void {
