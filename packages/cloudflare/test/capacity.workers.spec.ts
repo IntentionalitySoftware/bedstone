@@ -1,6 +1,6 @@
 import { env, runDurableObjectAlarm } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { capacityBand, DEFAULT_LIMITS } from "../src/resources.js";
+import { capacityBand, DEFAULT_LIMITS, storageCeiling } from "../src/resources.js";
 import { checkpointKey, Client, core, fingerprintOf, kit, newLog, type Loose } from "./host.js";
 
 const HYBRID = "webauthn-es256+ml-dsa-65";
@@ -207,10 +207,25 @@ describe("budgets", () => {
   });
 
   it("moves between capacity bands with hysteresis", () => {
-    const at = (previous: Parameters<typeof capacityBand>[0], share: number): string => capacityBand(previous, share * 1_000, 1_000);
+    const at = (previous: Parameters<typeof capacityBand>[0], share: number, reserve = 0): string =>
+      capacityBand(previous, share * 1_000, { operatingStorageBudgetBytes: 1_000, recoveryReserveBytes: reserve });
     expect([at("normal", 0.69), at("normal", 0.7), at("elevated", 0.66), at("elevated", 0.64)]).toEqual(["normal", "elevated", "elevated", "normal"]);
     expect([at("elevated", 0.86), at("constrained", 0.81), at("constrained", 0.96), at("critical", 0.91), at("critical", 0.89)]).toEqual([
       "constrained", "constrained", "critical", "critical", "constrained",
+    ]);
+    // Where only the reserve is left, ordinary writes are refused, and the band says so whatever the share.
+    expect([at("normal", 0.49, 500), at("normal", 0.5, 500), at("critical", 0.5, 500), at("critical", 0.49, 500)]).toEqual([
+      "normal", "critical", "critical", "normal",
+    ]);
+    expect([at("normal", 0.87, 128), at("normal", 0.88, 128), at("critical", 0.87, 128)]).toEqual(["constrained", "critical", "constrained"]);
+  });
+
+  it("keeps the reserve for promotions and containment, and holds containment to no budget", () => {
+    const limits = { ...DEFAULT_LIMITS, operatingStorageBudgetBytes: 1_000, recoveryReserveBytes: 101 };
+    const ceilings = ["stage", "commit", "approval", "record", "delegation", "blob", "promote", "policy", "revocation"].map((kind) => [kind, storageCeiling(kind, limits)]);
+    expect(ceilings).toEqual([
+      ["stage", 899], ["commit", 899], ["approval", 899], ["record", 899], ["delegation", 899], ["blob", 899],
+      ["promote", 974], ["policy", Number.POSITIVE_INFINITY], ["revocation", Number.POSITIVE_INFINITY],
     ]);
   });
 });

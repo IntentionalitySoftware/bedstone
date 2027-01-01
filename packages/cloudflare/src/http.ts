@@ -37,6 +37,15 @@ export const notFound = (message: string): BedstoneError => ({ code: "NotFound",
 /** For a fault of the host itself. §20 has one code for those, and what went wrong is in the log of the host. */
 export const unexpected = (): BedstoneError => ({ code: "CorruptProjection", message: "The host could not finish the request" });
 
+/**
+ * Whether the platform says that a Durable Object moved or has too much to do. The same request may work next time, so
+ * the host answers `RateLimited` and not that something is broken.
+ */
+export function isTransient(cause: unknown): boolean {
+  const { retryable, overloaded } = Object(cause) as { readonly retryable?: boolean; readonly overloaded?: boolean };
+  return retryable === true || overloaded === true;
+}
+
 const JSON_TYPE = "application/json; charset=utf-8";
 
 export function errorResponse(error: BedstoneError): Response {

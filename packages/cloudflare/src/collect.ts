@@ -81,6 +81,8 @@ function discardStage(store: Store, digest: string): void {
   store.run("DELETE FROM $open_ephemerals WHERE stage = ?", digest);
   store.run("DELETE FROM $lineage WHERE stage = ?", digest);
   store.run("DELETE FROM $stages WHERE digest = ?", digest);
+  // The tree of a stage that is gone answers no later question about it.
+  store.cache.trees.delete(digest);
   discardEntry(store, digest);
 }
 

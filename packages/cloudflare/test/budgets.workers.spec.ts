@@ -162,6 +162,12 @@ describe("the host", () => {
       answerOf(await SELF.fetch(ORIGIN + path, claims ? { headers: { authorization: `Bearer ${await token(claims)}` } } : {}));
     const before = (await ask("/resources", { repoKey: "contract" })).value;
     expect(before.usage).toEqual({ storageBytes: 0, openStages: 0, pendingOutboxEvents: 0, capacityBand: "normal" });
+    // Before the repository exists its own route says the same, and to the same tokens.
+    const early = await client.get("/resources");
+    expect([early.status, early.value]).toEqual([200, before]);
+    expect([(await client.as({ refs: ["main"] }).get("/resources")).value, (await client.get("/resources?x=1")).code]).toEqual([before, "InvalidManifest"]);
+    expect((await client.as({ scopes: ["stage"] }).get("/resources")).code).toBe("Forbidden");
+    expect((await client.get("/state")).code).toBe("NotFound");
     await client.follow(log);
     await log.stage();
     await client.follow(log, 1);

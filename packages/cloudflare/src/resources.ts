@@ -153,8 +153,16 @@ const BANDS: readonly (readonly [CapacityBand, enter: number, exit: number])[] =
 ];
 const SEVERITY: readonly CapacityBand[] = ["normal", "elevated", "constrained", "critical"];
 
-/** The capacity band for a database size. It has hysteresis, so usage near a boundary does not flap. */
-export function capacityBand(previous: CapacityBand, storageBytes: number, budget: number): CapacityBand {
+/**
+ * The capacity band for a database size. It has hysteresis, so usage near a boundary does not flap. Where only the
+ * recovery reserve is left the band is critical whatever the share, because ordinary writes are refused from there.
+ */
+export function capacityBand(
+  previous: CapacityBand,
+  storageBytes: number,
+  { operatingStorageBudgetBytes: budget, recoveryReserveBytes: reserve }: Pick<ResourceLimits, "operatingStorageBudgetBytes" | "recoveryReserveBytes">,
+): CapacityBand {
+  if (storageBytes >= budget - reserve) return "critical";
   const share = storageBytes / budget;
   const held = SEVERITY.indexOf(previous);
   const found = BANDS.find(([band, enter, exit]) => share >= (SEVERITY.indexOf(band) <= held ? exit : enter));
@@ -167,14 +175,14 @@ export function isContainment(kind: string): boolean {
 }
 
 /**
- * How many bytes of database a write of this kind may fill up to. Ordinary writes stop where the recovery reserve
- * begins. Promotions and delegations may use three quarters of the reserve, and key containment the rest and more, as
- * long as the database itself takes it.
+ * How many bytes of database a write of this kind may fill up to. Ordinary writes, a delegation among them, stop where
+ * the recovery reserve begins. Promotions may use three quarters of the reserve, and key containment the rest and more,
+ * as long as the database itself takes it (§21.6).
  */
 export function storageCeiling(kind: string, limits: ResourceLimits): number {
   const { operatingStorageBudgetBytes: budget, recoveryReserveBytes: reserve } = limits;
   if (isContainment(kind)) return Number.POSITIVE_INFINITY;
-  return kind === "promote" || kind === "delegation" ? budget - reserve / 4 : budget - reserve;
+  return budget - (kind === "promote" ? Math.ceil(reserve / 4) : reserve);
 }
 
 export const capacityExceeded = (message: string): BedstoneError => ({ code: "CapacityExceeded", message });

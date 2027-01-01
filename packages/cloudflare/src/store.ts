@@ -309,10 +309,12 @@ export class Store implements RepositoryState {
     const artifact = this.getEntry(digest)?.artifact;
     switch (artifact?.kind) {
       case "inception":
+        return treeOf(this, artifact);
       case "commit":
       case "promote":
       case "stage":
-        return treeOf(this, artifact);
+        // An artifact in log mode has no tree, which is not the same as an empty one.
+        return artifact.refMode === "tree" ? treeOf(this, artifact) : undefined;
       default:
         return undefined;
     }

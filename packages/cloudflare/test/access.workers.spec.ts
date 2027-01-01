@@ -125,6 +125,90 @@ describe("access tokens", () => {
     expect((await inside.submit(await log.make("policy", await log.policyBody({ maxDelegationTtlMs: 5 })))).code).toBe("Forbidden");
   });
 
+  it("tells a token confined to paths nothing about what another ref holds", async () => {
+    const shared = { "docs/a.md": "a\n", "src/b.ts": "b\n" };
+    const onMain = { ...shared, "docs/main-only.md": "m\n" };
+    const log = await newLog({ refModes: { events: "log" }, files: shared });
+    const inception = log.heads.main;
+    await log.commit({ files: onMain });
+    await log.commit({ ref: "side", files: shared });
+    await log.commit({ ref: "events" });
+    const staged = await log.stage({ delta: { set: { "docs/staged.md": "s\n" } } });
+    const collected = await log.stage({ ref: "side", delta: { set: { "docs/gone.md": "g\n" } }, ttlMs: 1_000 });
+    const client = new Client("cross-ref");
+    await client.follow(log);
+    const inside = client.as({ refs: ["side"], pathPrefixes: ["docs"] });
+    const both = client.as({ refs: ["main", "side"], pathPrefixes: ["docs"] });
+
+    const unknown = "f".repeat(64);
+    const based = (baseCommit?: string) => (unsigned: Loose) => {
+      const { baseCommit: _, ...rest } = unsigned;
+      return baseCommit === undefined ? rest : { ...rest, baseCommit };
+    };
+    const stage = async (body: object, edit?: (unsigned: Loose) => Loose): Promise<Loose> =>
+      log.make("stage", await log.stageBody({ ref: "side", ...body }), { by: "builder", edit });
+    const commit = async (body: object, edit?: (unsigned: Loose) => Loose): Promise<Loose> =>
+      log.make("commit", await log.commitBody({ ref: "side", ...body }), { edit });
+    const promote = async (of: string, body: object, edit?: (unsigned: Loose) => Loose): Promise<Loose> =>
+      log.make("promote", await log.promoteBody(of, body), { edit });
+    const probe = { delta: { set: { "docs/probe.md": "p\n" } } };
+    const only = { files: { "docs/only.md": "o\n" } };
+
+    // What is asked of a digest that nobody holds, and then of one that another ref holds.
+    const outside: readonly (readonly [string, Loose, Loose])[] = [
+      ["a delta", await stage({ ...probe, base: log.heads.main }, based(unknown)), await stage({ ...probe, base: log.heads.main })],
+      ["a tree in full", await stage({ files: onMain }, based(unknown)), await stage({ files: onMain, base: log.heads.main })],
+      ["the inception", await stage({ files: shared }, based(unknown)), await stage({ files: shared, base: inception })],
+      ["a log ref", await stage(only, based(unknown)), await stage({ ...only, base: log.heads.events })],
+      ["an open stage", await stage(only, based(unknown)), await stage({ ...only, base: staged })],
+      ["no base", await stage(only, based(unknown)), await stage(only, based())],
+      [
+        "a commit",
+        await commit({ files: onMain }, (unsigned) => ({ ...unsigned, parents: [unknown] })),
+        await commit({ files: onMain, parents: [log.heads.main] }),
+      ],
+      ["a commit without a parent", await commit(only, (unsigned) => ({ ...unsigned, parents: [unknown] })), await commit(only, (unsigned) => ({ ...unsigned, parents: [] }))],
+      [
+        "a promotion",
+        await promote(staged, { ref: "side", parents: [log.heads.side] }, (unsigned) => ({ ...unsigned, sourceStages: [unknown] })),
+        await promote(staged, { ref: "side", parents: [log.heads.side] }),
+      ],
+      [
+        "a promotion from another ref",
+        await promote(collected, {}, (unsigned) => ({ ...unsigned, parents: [unknown] })),
+        await promote(collected, { parents: [log.heads.main] }),
+      ],
+    ];
+    const landing = await promote(collected, {});
+    const allowed = await stage(probe);
+    const branch = await stage({ files: onMain, base: log.heads.main, summary: "A branch from a listed ref" });
+    const fromInception = await stage({ files: shared, base: inception, summary: "A branch from the inception" });
+    await client.uploadAll(log);
+
+    const answer = async (as: Client, made: Loose): Promise<unknown[]> => {
+      const { status, code, error } = await as.submit(made);
+      return [status, code, error?.message];
+    };
+    for (const [name, absent, held] of outside) {
+      const refused = await answer(inside, absent);
+      expect([name, ...refused]).toEqual([name, 403, "Forbidden", expect.any(String)]);
+      expect([name, ...(await answer(inside, held))]).toEqual([name, ...refused]);
+    }
+
+    // A stage that was collected is one that the repository does not hold, whatever is still in memory.
+    expect((await client.get(`/files?digest=${collected}`)).code).toBe("ok");
+    expect((await inside.submit(landing)).code).toBe("BindingMismatch");
+    expect((await client.as({ scopes: ["admin"] }).post("/gc-stages")).value).toMatchObject({ collectedStages: 1 });
+    expect((await client.submit(landing)).code).toBe("StageCollected");
+    expect(await answer(inside, landing)).toEqual(await answer(inside, outside[0]![1]));
+
+    // What is inside is still taken: a change to the ref itself, and a branch from a ref that the token lists.
+    expect((await inside.submit(allowed)).code).toBe("ok");
+    expect((await inside.submit(branch)).code).toBe("Forbidden");
+    expect((await both.submit(branch)).code).toBe("ok");
+    expect((await both.submit(fromInception)).code).toBe("ok");
+  });
+
   it("takes the blobs of an inception before the repository exists, from a token for that name alone", async () => {
     for (const isAlias of [true, false]) {
       const log = await newLog({ files: { "a.txt": "a\n", "big.bin": "b".repeat(300_000) } });

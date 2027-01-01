@@ -185,6 +185,46 @@ describe("checkpoints", () => {
     });
   }
 
+  it("signs with the keys that a verifier takes at the time of the checkpoint, and with no other", async () => {
+    const signAt = (client: Client, nowMs: number): Promise<void> =>
+      client.inside(async (host) => {
+        host.checkpointer.retryAt = 0;
+        await host.checkpointer.signIfDue(host.store, host.repository.lastSeq, host.repository.stateFingerprint, nowMs);
+      });
+    const config = (...keys: Loose[]): string => JSON.stringify(keys.map((key) => key.config));
+
+    // A key is valid through both ends of its window, at the time that the checkpoint carries. That is the time of the
+    // policy when the clock of the host is behind it.
+    const windowed = await checkpointKey("windowed", "ed25519");
+    const until = Date.now() + 60_000;
+    const policyAt = Date.now() - 3_600_000;
+    const keys = { windowed: { key: windowed.handle, roles: [], notBefore: policyAt, notAfter: until } };
+    for (const [nowMs, signedAt] of [[policyAt - 10, policyAt], [policyAt, policyAt], [until, until], [until + 1, undefined]] as const) {
+      const log = await newLog({ keys, checkpointPolicy: { keyIds: ["windowed"] }, metadata: { name: `window ${nowMs}` } }, { at: policyAt });
+      const client = new Client(`window-${nowMs}`);
+      await client.follow(log);
+      await client.inside((host) => void (host.checkpointer.config = config(windowed)));
+      await signAt(client, nowMs);
+      const held = await client.get("/checkpoint");
+      expect([nowMs - policyAt, held.value?.checkpoint.signedAt]).toEqual([nowMs - policyAt, signedAt]);
+      if (signedAt !== undefined) kit.must(await core.verifyCheckpoint(await kit.stateOf(log), held.value.checkpoint));
+    }
+
+    // A key of a profile that the policy does not allow for checkpoints is passed over, and the next one signs.
+    const [plain, lattice] = [await checkpointKey("plain", "ed25519"), await checkpointKey("lattice", "ml-dsa-65")];
+    const strict = await newLog({
+      keys: { plain: { key: plain.handle, roles: [] }, lattice: { key: lattice.handle, roles: [] } },
+      allowedKeyTypesByKind: { checkpoint: ["ml-dsa-65"] },
+      checkpointPolicy: { keyIds: ["plain", "lattice"] },
+    });
+    const client = new Client("profile");
+    await client.inside((host) => void (host.checkpointer.config = config(plain, lattice)));
+    await client.follow(strict);
+    const { checkpoint } = (await client.get("/checkpoint")).value;
+    expect(checkpoint.signers).toEqual([{ keyId: "lattice" }]);
+    kit.must(await core.verifyCheckpoint(await kit.stateOf(strict), checkpoint));
+  });
+
   it("signs nothing when the quorum needs a key from elsewhere, or its own key is revoked", async () => {
     const key = await checkpointKey("host", "ed25519");
     const keys = { host: { key: key.handle, roles: [] } };

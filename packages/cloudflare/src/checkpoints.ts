@@ -3,7 +3,9 @@ import {
   buildCheckpoint,
   canonicalizeJcs,
   createSigner,
+  isInWindow,
   isKeyRevoked,
+  isProfileAllowed,
   signManifest,
   utf8Encode,
   verifyCheckpoint,
@@ -120,8 +122,11 @@ export class Checkpointer {
     this.retryAt = nowMs + RETRY_MS;
     this.keys ??= importKeys(this.config!);
     const held = await this.keys;
-    const { keys, checkpointPolicy } = store.activePolicy;
+    const policy = store.activePolicy;
+    const { keys, checkpointPolicy } = policy;
     const required = checkpointPolicy!.k ?? 1;
+    // A checkpoint is never signed before the policy it is signed under, and a key has to be valid at that time (§15.2).
+    const signedAt = Math.max(nowMs, store.entry(store.activePolicyDigest).artifact.signedAt);
     const signers = held
       .filter(({ keyId, type, hasCompanion }) => {
         const key = Object.hasOwn(keys, keyId) ? keys[keyId] : undefined;
@@ -129,9 +134,9 @@ export class Checkpointer {
           key?.type === type &&
           (key.companion !== undefined) === hasCompanion &&
           checkpointPolicy!.keyIds.includes(keyId) &&
+          isProfileAllowed(policy, "checkpoint", key) &&
           !isKeyRevoked(store, key) &&
-          (key.notBefore ?? 0) <= nowMs &&
-          nowMs < (key.notAfter ?? Number.POSITIVE_INFINITY)
+          isInWindow(key, signedAt)
         );
       })
       .slice(0, required);
@@ -140,7 +145,7 @@ export class Checkpointer {
 
     const previous = this.latestOf(store);
     const unsigned = buildCheckpoint(store, {
-      signedAt: Math.max(nowMs, store.entry(store.activePolicyDigest).artifact.signedAt),
+      signedAt,
       signers: signers.map(({ keyId }) => ({ keyId })),
       ...(previous ? { previous: { checkpointVersion: previous.version, checkpointDigest: previous.digest } } : {}),
     });

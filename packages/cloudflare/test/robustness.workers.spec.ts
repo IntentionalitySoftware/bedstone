@@ -143,18 +143,40 @@ describe("a host under attack or in trouble", () => {
     await client.follow(log, 1);
   });
 
-  it("stops ordinary writes at the recovery reserve, and lets governance use it", async () => {
+  it("stops ordinary writes at the recovery reserve, and lets promotions and governance use it", async () => {
     const log = await newLog();
+    const stage = await log.stage();
     const client = new Client("reserve");
     await client.follow(log);
     const size = await client.inside((host) => host.sql.databaseSize);
-    await log.commit();
+    const commit = await log.make("commit", await log.commitBody());
+    const delegation = await log.make("delegation", await log.delegationBody());
     await client.uploadAll(log);
     await client.setLimits({ operatingStorageBudgetBytes: size + 300_000, recoveryReserveBytes: 400_000 });
     expect((await client.put("more")).code).toBe("CapacityExceeded");
-    expect((await client.submit(log.entries[1])).code).toBe("CapacityExceeded");
-    const delegation = await log.make("delegation", await log.delegationBody());
-    expect((await client.submit(delegation)).code).toBe("ok");
+    expect((await client.submit(commit)).code).toBe("CapacityExceeded");
+    // A delegation is an ordinary write (§21.6): the reserve is for governance, promotions, and collection.
+    expect((await client.submit(delegation)).code).toBe("CapacityExceeded");
+    expect((await client.get("/resources")).value.usage.capacityBand).toBe("normal");
+    await log.promote(stage);
+    expect((await client.submit(log.entries.at(-1))).code).toBe("ok");
+    // Only the reserve is left, and the band says so with the first write that finds it so.
+    expect((await client.get("/resources")).value.usage.capacityBand).toBe("critical");
+
+    // A promotion uses three quarters of the reserve and no more, and no budget at all stops containment.
+    const second = await log.make("stage", await log.stageBody(), { by: "builder" });
+    await client.setLimits({ operatingStorageBudgetBytes: 8_000_000_000, recoveryReserveBytes: 400_000 });
+    await client.uploadAll(log);
+    expect((await client.submit(second)).code).toBe("ok");
+    log.add(second);
+    const landing = await log.make("promote", await log.promoteBody(second.digest));
+    const quarter = Math.floor((await client.inside((host) => host.sql.databaseSize)) / 4);
+    await client.setLimits({ operatingStorageBudgetBytes: 5 * quarter, recoveryReserveBytes: 4 * quarter });
+    expect((await client.submit(landing)).code).toBe("CapacityExceeded");
+    const policy = await log.make("policy", await log.policyBody({ reason: "Containment" }));
+    expect((await client.submit(policy)).code).toBe("ok");
+    log.add(policy);
+    expect((await client.submit(await log.make("revocation", { keyIds: ["auditor"], reason: "lost" }))).code).toBe("ok");
   });
 
   it("finishes a rebuild while artifacts keep arriving, and loses none", async () => {

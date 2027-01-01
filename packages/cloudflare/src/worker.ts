@@ -1,13 +1,12 @@
 import { detectKeyTypeSupport, PROTOCOL_VERSION, sha256Hex, type BedstoneError, type KeyType } from "@bedstone/core";
 import { requireScope, requireUnconfined } from "./access.js";
 import { BedstoneDO, type RepositorySummary } from "./bedstone-do.js";
-import { errorResponse, invalid, must, notFound, Query, Refusal, refuse, unexpected, valueResponse } from "./http.js";
+import { errorResponse, invalid, isTransient, must, notFound, Query, Refusal, refuse, unexpected, valueResponse } from "./http.js";
 import { checkDeclaredSize } from "./ingress.js";
 import { HostConfigError, rateLimited, resolveLimits } from "./resources.js";
 import { bearerToken, isRepoId, isRepoKey, unauthorized, verifyToken, type TokenClaims } from "./tokens.js";
 import {
   ADDRESS_HEADER,
-  describeHost,
   EDGE_KEY_HEADER,
   EDGE_LOOKUP_HEADER,
   EDGE_SIZE_HEADER,
@@ -53,7 +52,7 @@ async function getRepos(request: Request, env: BedstoneEnv, url: URL): Promise<R
   const after = query.text("afterRepoId");
   if (after !== undefined && !isRepoId(after)) refuse(invalid("afterRepoId is a repository ID", "afterRepoId"));
   query.integer("limit", 1, 1_000);
-  const asked = new Request(url.origin, { headers: request.headers });
+  const asked = new Request(url.origin, { headers: internalHeaders(request) });
   asked.headers.set(SUMMARY_HEADER, "1");
   const response = await openRepository(env, claims).fetch(asked);
   const answer = (await response.json()) as
@@ -64,17 +63,14 @@ async function getRepos(request: Request, env: BedstoneEnv, url: URL): Promise<R
 }
 
 /**
- * What the host can do, with the usage of the repository that the token is for. Until that exists, nothing is used.
+ * What the host can do, with the usage of the repository that the token is for. Until that exists, nothing is used, and
+ * the Durable Object says so under this route and under the one of the repository alike.
  */
 async function getResources(request: Request, env: BedstoneEnv, url: URL): Promise<Response> {
   const claims = await authenticate(request, env);
   requireScope(claims, "read");
   new Query(url, []);
-  const held = await openRepository(env, claims).fetch(new Request(`${url.origin}/resources`, { headers: internalHeaders(request) }));
-  if (held.status !== 404) return held;
-  await held.body?.cancel();
-  const usage = { storageBytes: 0, openStages: 0, pendingOutboxEvents: 0, capacityBand: "normal" };
-  return valueResponse({ ...describeHost(env, await supportedKeyTypes(), resolveLimits(env.BEDSTONE_RESOURCE_LIMITS)), usage });
+  return openRepository(env, claims).fetch(new Request(`${url.origin}/resources`, { headers: internalHeaders(request) }));
 }
 
 /** The headers of a request, without those that only the host itself may set. */
@@ -193,9 +189,7 @@ const worker = {
         return errorResponse({ code: "CorruptProjection", message: "The host is misconfigured and refuses to run" });
       }
       console.error(cause);
-      // The platform says so when a Durable Object moved or has too much to do, and the same request may work next time.
-      const { retryable, overloaded } = Object(cause) as { readonly retryable?: boolean; readonly overloaded?: boolean };
-      if (retryable || overloaded) return errorResponse(rateLimited("The repository is not available at the moment", 1_000));
+      if (isTransient(cause)) return errorResponse(rateLimited("The repository is not available at the moment", 1_000));
       return errorResponse(unexpected());
     }
   },

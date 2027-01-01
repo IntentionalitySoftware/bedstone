@@ -70,7 +70,7 @@ export function confineSubmission(claims: TokenClaims, artifact: Loose, store: S
     const ref = artifact[kind === "stage" ? "targetRef" : "ref"];
     if (typeof ref !== "string" || !lists(refs, ref)) return outside();
     if (pathPrefixes === undefined) return;
-    const paths = submittedPaths(artifact, store);
+    const paths = submittedPaths(artifact, ref, refs, store);
     return paths?.every((path) => covers(pathPrefixes, path)) ? undefined : outside();
   }
   if (kind === "approval" || kind === "record") {
@@ -92,17 +92,32 @@ function refOfContent(artifact: Artifact): string | undefined {
 
 const isObject = (value: unknown): value is Loose => typeof value === "object" && value !== null && !Array.isArray(value);
 
+/**
+ * The tree that a submission changes: that of a tree-mode inception, commit, or promotion on a listed ref. A digest on
+ * another ref is as unknown to the token as one that the repository does not hold.
+ */
+function baseTree(store: Store, refs: readonly string[] | undefined, digest: unknown): FileTree | undefined {
+  const base = isDigest(digest) ? store.getEntry(digest)?.artifact : undefined;
+  if (base?.kind !== "inception" && base?.kind !== "commit" && base?.kind !== "promote") return undefined;
+  if (base.kind !== "inception" && base.refMode !== "tree") return undefined;
+  return lists(refs, base.kind === "inception" ? "main" : base.ref) ? store.getTree(digest as string) : undefined;
+}
+
+/** The tree of an open or promoted tree-mode stage for this ref. */
+function stageTree(store: Store, ref: string, digest: unknown): FileTree | undefined {
+  const stage = isDigest(digest) ? store.getEntry(digest)?.artifact : undefined;
+  return stage?.kind === "stage" && stage.refMode === "tree" && stage.targetRef === ref ? store.getTree(digest as string) : undefined;
+}
+
 /** The paths that a tree-mode stage, commit, or promotion changes, or undefined when they cannot be told. */
-function submittedPaths(artifact: Loose, store: Store): readonly string[] | undefined {
+function submittedPaths(artifact: Loose, ref: string, refs: readonly string[] | undefined, store: Store): readonly string[] | undefined {
   if (artifact["refMode"] !== "tree") return undefined;
   const first = (name: string): unknown => (Array.isArray(artifact[name]) ? (artifact[name] as unknown[])[0] : undefined);
-  const base = artifact["kind"] === "stage" ? artifact["baseCommit"] : first("parents");
-  const before = base === undefined ? {} : isDigest(base) ? store.getTree(base) : undefined;
+  const before = baseTree(store, refs, artifact["kind"] === "stage" ? artifact["baseCommit"] : first("parents"));
   if (!before) return undefined;
   const { tree, treeDelta } = artifact;
   if (artifact["kind"] === "promote") {
-    const stage = first("sourceStages");
-    const after = isDigest(stage) ? store.getTree(stage) : undefined;
+    const after = stageTree(store, ref, first("sourceStages"));
     return after && changedPaths(before, after);
   }
   if (isObject(tree)) return Object.values(tree).every(isObject) ? changedPaths(before, tree as unknown as FileTree) : undefined;

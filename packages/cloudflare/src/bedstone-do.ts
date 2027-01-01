@@ -23,7 +23,7 @@ import { attribute, prepareTransition } from "./apply.js";
 import { BlobStore } from "./blobs.js";
 import { Checkpointer } from "./checkpoints.js";
 import { collectStages, nextStageAt, openStages } from "./collect.js";
-import { errorResponse, invalid, must, notFound, Query, Refusal, refuse, unexpected, valueResponse } from "./http.js";
+import { errorResponse, invalid, isTransient, must, notFound, Query, Refusal, refuse, unexpected, valueResponse } from "./http.js";
 import { BodyIntake, ByteBudget, Reservation, type ReceivedBody } from "./ingress.js";
 import { Outbox, type OutboxSink } from "./outbox.js";
 import { handleRead, missing, type ReadContext } from "./reads.js";
@@ -264,6 +264,8 @@ export class BedstoneDO implements DurableObject {
       return { code: "CorruptProjection", message: cause.message };
     }
     console.error(cause);
+    // The object of the other name of this repository moved or has too much to do, as the Worker says of this one.
+    if (isTransient(cause)) return rateLimited("The repository is not available at the moment", 1_000);
     return unexpected();
   }
 
@@ -449,6 +451,12 @@ export class BedstoneDO implements DurableObject {
     const { claims } = caller;
     requireScope(claims, route === "/telemetry" ? "telemetry" : "read");
     if (route === "/telemetry") requireUnconfined(claims);
+    // What the host can do is no secret of a repository, and a client asks before it creates one. Nothing is used yet.
+    if (route === "/resources" && !this.repository && !this.erased) {
+      new Query(url, []);
+      const usage = { storageBytes: 0, openStages: 0, pendingOutboxEvents: 0, capacityBand: "normal" };
+      return valueResponse({ ...describeHost(this.env, await this.supportedKeyTypes(), this.limits), usage });
+    }
     this.requirePresent();
     const nowMs = Date.now();
     this.charge("reads", 1, this.limits.repoMaxRequestsPerWindow, "Reading this repository");
@@ -750,7 +758,7 @@ export class BedstoneDO implements DurableObject {
 
   private updateBand(): void {
     const repository = this.repository!;
-    const band = capacityBand(repository.band, this.sql.databaseSize, this.limits.operatingStorageBudgetBytes);
+    const band = capacityBand(repository.band, this.sql.databaseSize, this.limits);
     if (band === repository.band) return;
     this.sql.exec("UPDATE repository SET capacity_band = ?", band);
     this.repository = { ...repository, band };

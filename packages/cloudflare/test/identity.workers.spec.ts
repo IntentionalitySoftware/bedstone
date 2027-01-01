@@ -1,7 +1,8 @@
-import { createExecutionContext, env, evictDurableObject, listDurableObjectIds } from "cloudflare:test";
+import { createExecutionContext, env, evictDurableObject, listDurableObjectIds, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import worker from "../src/worker.js";
-import { answerOf, Client, newLog, ORIGIN, token, type Answer, type Loose } from "./host.js";
+import { INTERNAL_HEADERS } from "../src/types.js";
+import { ALL, answerOf, Client, newLog, ORIGIN, token, type Answer, type Loose } from "./host.js";
 
 const byId = (log: Loose, claims: object = {}): Client => new Client(log.repoId, { repoId: log.repoId, ...claims });
 const ask = async (path: string, claims: object, settings: object = {}): Promise<Answer> => {
@@ -95,6 +96,74 @@ describe("a repository with an alias", () => {
     await new Client("kept").follow(log);
     await evictDurableObject(byId(log).stub);
     expect((await byId(log).get("/state")).code).toBe("ok");
+  });
+});
+
+describe("the headers that only the host itself may set", () => {
+  const sent = async (path: string, claims: object, headers: Record<string, string>): Promise<Answer> =>
+    answerOf(await SELF.fetch(ORIGIN + path, { headers: { authorization: `Bearer ${await token(claims)}`, ...headers } }));
+  const aliasOf = (name: string): Promise<unknown[]> =>
+    runInDurableObject(env.BEDSTONE_DO.get(env.BEDSTONE_DO.idFromName(name)), (_, state) =>
+      state.storage.sql.exec("SELECT name FROM sqlite_master WHERE name = 'alias'").toArray(),
+    );
+  const objects = async (): Promise<number> => (await listDurableObjectIds(env.BEDSTONE_DO)).length;
+
+  it("are removed on every route, so a client can neither claim a name nor ask what an object holds", async () => {
+    const log = await newLog({ metadata: { name: "internal" } });
+    await new Client("internal-held").follow(log);
+    const other = `bedstone:${"0".repeat(64)}`;
+    const values: Record<string, string> = {
+      "x-bedstone-claim": "internal-victim",
+      "x-bedstone-holds": other,
+      "x-bedstone-summary": "1",
+      "x-bedstone-address": "internal-victim",
+      "x-bedstone-edge-lookup": "1",
+    };
+    expect(Object.keys(values).sort()).toEqual([...INTERNAL_HEADERS].sort());
+
+    for (const [repo, scopes] of [["internal-absent", ["read"]], ["internal-held", ["read"]], ["internal-absent", ALL]] as const) {
+      const claims = { repoKey: repo, scopes };
+      const paths = ["/repos", "/resources", `/repos/${repo}/state`, `/repos/${repo}/resources`, `/repos/${repo}/blobs/${"0".repeat(64)}`];
+      const plain = await Promise.all(paths.map((path) => sent(path, claims, {})));
+      const before = await objects();
+      for (const [name, value] of Object.entries(values)) {
+        for (const [index, path] of paths.entries()) {
+          const answer = await sent(path, claims, { [name]: value });
+          expect([name, path, answer.status, answer.code, answer.value]).toEqual([name, path, plain[index]!.status, plain[index]!.code, plain[index]!.value]);
+        }
+      }
+      // Many names claimed, and still no object but those that the tokens name.
+      for (let count = 0; count < 5; count++) await sent("/repos", claims, { "x-bedstone-claim": `internal-victim-${count}` });
+      expect(await objects()).toBe(before);
+      expect(await aliasOf(repo)).toEqual([]);
+    }
+    expect((await sent("/repos", { repoKey: "internal-held", scopes: ["read"] }, { "x-bedstone-holds": log.repoId })).value).toEqual({
+      repos: [expect.objectContaining({ repoId: log.repoId, alias: "internal-held" })],
+    });
+    expect((await listDurableObjectIds(env.BEDSTONE_DO)).some((id) => id.equals(env.BEDSTONE_DO.idFromName("internal-victim")))).toBe(false);
+  });
+
+  it("answers RateLimited when the object of the other name has moved or has too much to do", async () => {
+    const log = await newLog({ metadata: { name: "moved" } });
+    await new Client("moved-alias").follow(log);
+    const byRepoId = byId(log);
+    expect((await byRepoId.get("/state")).code).toBe("ok");
+    for (const reason of ["retryable", "overloaded"]) {
+      await runInDurableObject(byRepoId.stub, (instance: Loose) => {
+        instance.peer = () => ({
+          fetch: async () => {
+            throw Object.assign(new Error("The Durable Object is not available"), { [reason]: true });
+          },
+        });
+      });
+      const refused = await byRepoId.get("/state");
+      expect([reason, refused.status, refused.code, refused.error?.retryAfterMs]).toEqual([reason, 429, "RateLimited", 1_000]);
+    }
+    await runInDurableObject(byRepoId.stub, (instance: Loose) => {
+      delete instance.peer;
+    });
+    expect((await byRepoId.get("/state")).code).toBe("ok");
+    expect((await new Client("moved-alias").get("/state")).code).toBe("ok");
   });
 });
 
