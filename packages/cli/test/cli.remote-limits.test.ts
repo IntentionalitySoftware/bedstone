@@ -1,8 +1,10 @@
 import { spawn } from "node:child_process";
+import { readFile } from "node:fs/promises";
 import { createServer, type RequestListener, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { DEFAULT_TIMEOUT_MS } from "../src/remote.js";
 import { TestHost } from "./support/host.js";
 import { Workspace } from "./support/workspace.js";
 
@@ -56,6 +58,15 @@ describe("a host that does not behave", () => {
     const startedAt = performance.now();
     expect(await work.json(["health", "--remote", slow, "--timeout-ms", "400"])).toEqual({ status: "ok" });
     expect(performance.now() - startedAt).toBeGreaterThan(400);
+  });
+
+  it("is waited for 45 seconds unless told otherwise, as the help, the README, the site, and the specification say", async () => {
+    expect(DEFAULT_TIMEOUT_MS).toBe(45_000);
+    expect(await work.text(["--help"])).toContain(`(default: ${DEFAULT_TIMEOUT_MS})`);
+    const read = (path: string): Promise<string> => readFile(new URL(`../../../${path}`, import.meta.url), "utf8");
+    expect(await read("packages/cli/README.md")).toContain("sends nothing for 45 seconds");
+    expect(await read("site/src/pages/cli.astro")).toContain("Default: 45000.");
+    expect(await read("specs/v0.3.md")).toContain("`--timeout-ms`, default 45,000");
   });
 
   it("cannot fill the memory, whether or not it says how much it sends", async () => {
