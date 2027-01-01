@@ -1,118 +1,109 @@
 # `@bedstone/core`
 
-Zero-dependency TypeScript core for [Bedstone](https://bedstone.dev) cryptographic artifact repositories.
+The TypeScript implementation of the [Bedstone](https://bedstone.dev) protocol, version 0.3: verify, explain, and sync a signed artifact repository without trusting the host that serves it.
 
-> **Core invariant:** Validity lives in the signed artifact DAG, not the host. Any consumer can verify a repository from its signed `inception` artifact without trusting the hosting platform.
-
-## Guarantees
-
-- **Zero runtime dependencies** — pure strict ESM TypeScript using standard WebCrypto (`crypto.subtle`).
-- **Cross-runtime parity** — runs identically on Node 24+, Bun, Cloudflare Workers, and modern browsers.
-- **Explicit typed errors** — returns discriminated `Result<T, BedstoneError>` values (no Effect, no exception-driven control flow).
-
-## Install
+- **No runtime dependencies.** Strict ESM TypeScript on standard WebCrypto.
+- **The same results everywhere.** Node 24 and Bun run one conformance suite and must print identical bytes.
+- **Typed results.** An expected failure is `{ ok: false, error }` with a `code`, and never an exception.
+- **No hidden clock.** Any function that depends on time takes it as an argument.
 
 ```bash
 npm install @bedstone/core
-# or
-pnpm add @bedstone/core
 ```
 
-## Quickstart
+## Create and verify a repository
 
 ```ts
 import {
-  FORMAT_VERSION,
-  computeTreeDigest,
-  createMemoryBlobStore,
-  decodeBundle,
+  createSigner,
+  digestJson,
   encodeBundle,
-  generateEd25519KeyPair,
+  generateKeyPair,
   sha256Hex,
-  signArtifactEd25519,
+  signManifest,
   utf8Encode,
+  verifyBundle,
   verifyRepository,
-  type InceptionManifestUnsigned,
+  type InceptionArtifact,
+  type Result,
+  type Unsigned,
 } from "@bedstone/core";
 
-const founder = await generateEd25519KeyPair();
-const blobs = createMemoryBlobStore();
+function must<T>(result: Result<T>): T {
+  if (!result.ok) throw new Error(`${result.error.code}: ${result.error.message}`);
+  return result.value;
+}
 
-const readmeBytes = utf8Encode("# Hello Bedstone\n");
-const readmeSha = await sha256Hex(readmeBytes);
-await blobs.put(readmeSha, readmeBytes);
+const founder = must(await generateKeyPair("ml-dsa-65"));
+const readme = utf8Encode("# Hello\n");
+const sha256 = await sha256Hex(readme);
+const tree = { "README.md": { sha256, size: readme.length, mode: "100644" } };
 
-const initialTree = {
-  "README.md": { sha256: readmeSha, size: readmeBytes.byteLength, mode: "100644" },
-};
-const treeDigest = await computeTreeDigest(initialTree);
-if (!treeDigest.ok) throw new Error(treeDigest.error.message);
-
-const unsignedInception: InceptionManifestUnsigned = {
-  format: FORMAT_VERSION,
+const unsigned: Unsigned<InceptionArtifact> = {
+  version: "0.3",
   kind: "inception",
-  signed_at: Date.now(),
-  rp_id: "example.com",
-  allowed_origins: ["https://example.com"],
+  signedAt: Date.now(),
+  signers: [{ keyId: "founder" }],
+  rpId: "example.com",
+  allowedOrigins: ["https://example.com"],
   policy: {
-    signers: {
-      founder: {
-        id: "founder",
-        algorithm: "ed25519",
-        public_key: founder.publicKeyBase64Url,
-        roles: ["promoter", "steward", "contributor", "stage", "approver"],
-      },
-    },
-    promotionQuorum: { k: 1, roles: ["promoter"] },
+    keys: { founder: { id: "founder", type: "ml-dsa-65", publicKey: founder.publicKey, roles: ["promoter", "steward"] } },
+    promotionQuorum: { k: 1 },
   },
-  initial_tree: initialTree,
-  tree_digest: treeDigest.value,
+  tree,
+  treeDigest: must(await digestJson(tree)),
 };
+const { artifact } = must(await signManifest(unsigned, [createSigner(founder)]));
 
-const sig = await signArtifactEd25519(
-  founder.privateKey,
-  "founder",
-  unsignedInception,
-);
-if (!sig.ok) throw new Error(sig.error.message);
-
-const inception = { ...unsignedInception, signatures: [sig.value] };
-
-const verified = await verifyRepository({
-  artifacts: [inception],
-  ports: { blobs },
-});
-if (!verified.ok) throw new Error(verified.error.message);
-
-const bundle = await encodeBundle({
-  artifacts: [inception],
-  blobs,
-});
-if (!bundle.ok) throw new Error(bundle.error.message);
-
-const decoded = await decodeBundle(bundle.value);
-console.log(verified.value.bedstoneId, decoded.ok);
+const state = must(await verifyRepository([{ artifact }]));
+const bundle = must(await encodeBundle(state, {
+  logId: crypto.randomUUID().replaceAll("-", ""),
+  blobs: new Map([[sha256, readme]]),
+}));
+const { result } = must(await verifyBundle(bundle, { expectedId: state.repoId, verifyBlobs: true }));
+console.log(result.repoId, result.fingerprint.stateFingerprint);
 ```
 
-### Declarative Tool Catalog (`tools.json`)
+`signers` is part of what is signed. Decide who signs before anyone does: a changed list is a different artifact.
 
-Import the JSON Schema tool catalog directly for CLI, MCP, or agent integrations:
+## What is in it
+
+| Area | Exports |
+| --- | --- |
+| Verify history, offline | `verifyRepository`, `verifyBundle`, `verifyCheckpoint` |
+| Accept a new artifact | `verifyCandidate` with `nowMs`, then `appendArtifact` |
+| Sync | `encodeBundle`, `encodeBundleLines`, `decodeBundle`, `applyDelta` |
+| Fingerprints and checkpoints | `computeStateFingerprint`, `stateFingerprintAt`, `stateAt`, `buildCheckpoint` |
+| Read | `timeline`, `annotations`, `diff`, `blame`, `logEntries`, `evaluateStageGates`, `explainArtifact` |
+| Integrate | `buildIntegrateInput`, `disjointPaths`, `buildIntegratedStage`, and the `Integrator` type |
+| Sign | `generateKeyPair`, `createSigner`, `signManifest`, `webauthnChallenge`, `ecdsaDerToP1363`, `ecdsaP1363ToDer` |
+| Runtime support | `detectKeyTypeSupport` |
+
+A `BlobSource` is anything with `get(sha256)`, such as a `Map`. `verifyRepository`, `verifyCandidate`, and `applyDelta` check blobs when you pass one.
+
+`appendArtifact` updates the state it is given. `applyDelta` returns a new replica and leaves the old one as it was.
+
+## Key types
+
+`ml-dsa-65`, `ecdsa-p384`, `ecdsa-p256`, `ed25519`, and `webauthn-es256`. Each of the last four can be paired with an `ml-dsa-65` companion as one hybrid key.
+
+Node 24 and Bun support all five. Cloudflare Workers need the `webcrypto_modern_algorithms` compatibility flag for `ml-dsa-65`. Call `detectKeyTypeSupport()` at startup to find out. A runtime that lacks an algorithm returns `UnsupportedAlgorithm`, which says nothing about whether the signature is valid.
+
+## Errors
+
+`errorClass(code)` separates a rejected artifact (`protocol_rejection`) from missing evidence (`evidence_missing`), a runtime that lacks an algorithm (`environment`), a host's own refusal (`host_refusal`), and sync trouble (`sync_integrity`). `errorHttpStatus(code)` gives the status a host answers with.
+
+## Tool catalog
+
+`@bedstone/core/tools.json` holds JSON Schemas for the operations, the signed artifacts, and every result:
 
 ```ts
-import toolCatalog from "@bedstone/core/tools.json" with { type: "json" };
-
-console.log(toolCatalog.title, toolCatalog.tools.length);
+import catalog from "@bedstone/core/tools.json" with { type: "json" };
 ```
-
-## Package Entrypoints
-
-| Entrypoint | Contents |
-| --- | --- |
-| `@bedstone/core` | RFC 8785 JCS, WebCrypto (`SHA-256`, `Ed25519`, WebAuthn `ES256`), V0–V7 verification engine, 1-hop delegation certificates, scoped approval gates, GC-safe TUF-style checkpoints, pure reducer, deterministic tree diff, and streaming NDJSON bundle codec. |
-| `@bedstone/core/tools.json` | Declarative JSON Schema catalog of Bedstone operations and signed manifest schemas. |
 
 ## Links
 
-- Documentation: [https://bedstone.dev](https://bedstone.dev)
-- Repository: [IntentionalitySoftware/bedstone](https://github.com/IntentionalitySoftware/bedstone)
+- [Protocol specification](https://github.com/IntentionalitySoftware/bedstone/blob/main/specs/v0.3.md)
+- [Conformance suite](https://github.com/IntentionalitySoftware/bedstone/tree/main/conformance/v0.3)
+- [Documentation](https://bedstone.dev)
 - License: MIT

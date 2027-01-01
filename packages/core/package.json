@@ -1,7 +1,7 @@
 {
   "name": "@bedstone/core",
-  "version": "0.2.0",
-  "description": "Zero-dependency cryptographic artifact DAG verification, RFC 8785 JCS, WebCrypto, delegated issuers, approval gates, TUF checkpoints, reducer, diff, and streaming NDJSON bundle codec for Bedstone.",
+  "version": "0.3.0",
+  "description": "Zero-dependency TypeScript implementation of the Bedstone protocol: verify, explain, and sync signed artifact repositories with post-quantum and classical keys.",
   "license": "MIT",
   "homepage": "https://bedstone.dev",
   "repository": {
@@ -52,6 +52,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:conformance": "node --no-warnings scripts/run-conformance.mjs",
+    "test:parity": "node scripts/cross-runtime-parity.mjs"
   }
 }

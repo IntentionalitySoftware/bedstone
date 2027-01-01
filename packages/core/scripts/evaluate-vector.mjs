@@ -1,0 +1,150 @@
+/** Evaluates conformance vectors (specs/v0.3.md §22.2). Returns the value to compare with `expected`. */
+
+/** The detail members that §20 names. Every other member of an error is diagnostic. */
+const NORMATIVE_DETAIL = {
+  QuorumNotMet: ["reason", "required", "achieved", "stageDigest", "evaluatedPolicy", "unmetGates", "nextActions"],
+  ReferenceUnresolved: ["digest"],
+  BlobUnavailable: ["sha256"],
+};
+
+function failure(error) {
+  const detail = (NORMATIVE_DETAIL[error.code] ?? []).filter((name) => error[name] !== undefined);
+  return { ok: false, errorCode: error.code, ...Object.fromEntries(detail.map((name) => [name, error[name]])) };
+}
+
+const outcome = (result, view = (value) => value) => (result.ok ? { ok: true, ...view(result.value) } : failure(result.error));
+
+/**
+ * `load` returns the bytes of a fixture by its path in the suite. A fixture is decoded and verified
+ * once, however many vectors use it.
+ */
+export function createEvaluator(core, load) {
+  const opened = new Map();
+
+  /** The decoded bundle and its verified state. Its checkpoint records are not looked at. */
+  function open(fixture) {
+    if (!opened.has(fixture)) {
+      opened.set(
+        fixture,
+        (async () => {
+          const bundle = await core.decodeBundle(await load(fixture));
+          if (!bundle.ok) throw new Error(`${fixture} does not decode: ${bundle.error.message}`);
+          const state = await core.verifyRepository(
+            bundle.value.artifacts.map(({ seq, digest, artifact }) => ({ seq, digest, artifact })),
+          );
+          if (!state.ok) throw new Error(`${fixture} does not verify: ${state.error.message}`);
+          return { bundle: bundle.value, state: state.value };
+        })(),
+      );
+    }
+    return opened.get(fixture);
+  }
+
+  async function submit({ fixture, input }) {
+    const { bundle, state } = await open(fixture);
+    const { candidate, nowMs, verifyBlobs } = input;
+    return core.verifyCandidate(state, candidate, {
+      ...(nowMs !== undefined ? { nowMs } : {}),
+      ...(verifyBlobs ? { blobs: bundle.blobs } : {}),
+    });
+  }
+
+  /** The log without these stages, the stages that integrate them, and the approvals of either (§13.3). */
+  async function collect(state, digests) {
+    const discarded = new Set(digests);
+    for (const [digest, { lineage }] of state.stages) {
+      if (digests.some((collected) => lineage.has(collected))) discarded.add(digest);
+    }
+    const kept = state.log.filter(
+      ({ digest, artifact }) => !discarded.has(digest) && !(artifact.kind === "approval" && discarded.has(artifact.targetDigest)),
+    );
+    const verified = await core.verifyRepository(kept.map(({ seq, digest, artifact }) => ({ seq, digest, artifact })));
+    if (!verified.ok) throw new Error(`The collected log does not verify: ${verified.error.message}`);
+    return verified.value;
+  }
+
+  const categories = {
+    async crypto({ input }) {
+      const { keyType, publicKey, signature, digest, message, ...rest } = input;
+      if (keyType === "webauthn-es256") {
+        const verified = await core.verifyAssertion({ publicKey, signature, digest, ...rest });
+        return outcome(verified, () => ({ valid: true }));
+      }
+      const bytes = digest === undefined ? core.base64UrlToBytes(message) : { ok: true, value: core.signingInput(digest) };
+      if (!bytes.ok) return failure(bytes.error);
+      const valid = await core.verifySignature({ keyType, publicKey, signature, message: bytes.value });
+      return outcome(valid, (value) => ({ valid: value }));
+    },
+
+    async verify({ fixture, input }) {
+      return outcome(await core.verifyBundle(await load(fixture), input), ({ result }) => result);
+    },
+
+    async accept(vector) {
+      return outcome(await submit(vector), ({ digest }) => ({ digest }));
+    },
+
+    async promote_error(vector) {
+      return outcome(await submit(vector), ({ digest }) => ({ digest }));
+    },
+
+    async gates({ fixture, input }) {
+      const { state } = await open(fixture);
+      return outcome(core.evaluateStageGates(state, input.stageDigest, input.asOfMs));
+    },
+
+    async checkpoint({ fixture, input: { atSeq, ...options } }) {
+      const { bundle, state } = await open(fixture);
+      const described = await core.stateAt(state, atSeq);
+      return outcome(await core.verifyCheckpoint(described, bundle.checkpoints.at(-1).checkpoint, options));
+    },
+
+    async durable({ fixture, input: { atSeq, collect: collected } }) {
+      const { state: whole } = await open(fixture);
+      const log = collected ? await collect(whole, collected) : whole;
+      const state = atSeq === undefined ? log : await core.stateAt(log, atSeq);
+      const fingerprint = core.computeStateFingerprint(state);
+      return { ok: true, durableCount: fingerprint.durableCount, durableOrder: [...state.durableOrder], fingerprint };
+    },
+
+    async fingerprint({ fixture, input: { atSeq } }) {
+      const { state } = await open(fixture);
+      return atSeq === undefined
+        ? { ok: true, ...core.computeStateFingerprint(state) }
+        : outcome(core.stateFingerprintAt(state, atSeq));
+    },
+
+    async sync({ fixture, input: { baseFixture, cursor, pinnedCheckpoint, ...options } }) {
+      const { state } = await open(baseFixture);
+      const replica = { state, cursor, ...(pinnedCheckpoint ? { pinnedCheckpoint } : {}) };
+      return outcome(await core.applyDelta(replica, await load(fixture), options), ({ result }) => result);
+    },
+
+    async timeline({ fixture, input }) {
+      const { state } = await open(fixture);
+      return outcome(core.timeline(state, input));
+    },
+
+    async diff({ fixture, input: { from, to, bounds } }) {
+      const { state } = await open(fixture);
+      return outcome(core.diff(state, from, to, bounds));
+    },
+
+    async blame({ fixture, input: { subject, pathOrRange, bounds } }) {
+      const { state } = await open(fixture);
+      return outcome(core.blame(state, subject, pathOrRange, bounds));
+    },
+
+    async explain({ fixture, input }) {
+      const { bundle, state } = await open(fixture);
+      const blobs = bundle.header.blobs === "all" ? bundle.blobs : undefined;
+      return outcome(await core.explainArtifact({ ...input, state, source: "bundle", ...(blobs ? { blobs } : {}) }));
+    },
+  };
+
+  return (vector) => {
+    const evaluate = categories[vector.category];
+    if (!evaluate) throw new Error(`Unknown category ${vector.category}`);
+    return evaluate(vector);
+  };
+}

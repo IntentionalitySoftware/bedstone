@@ -1,0 +1,2 @@
+{"blobs":"all","fromSeq":0,"headStateFingerprint":"sha256:0000000000000000000000000000000000000000000000000000000000000000","logId":"1e7533651b9af61470af3dcbcf52b429","mode":"full","repoId":"bedstone:2b0ebab4fdedd59bc770b1649dd0ea524129a89544b585e2e58762d14b93538c","toSeq":0,"type":"bundle","version":"0.3"}
+{"artifactCount":0,"blobCount":0,"checkpointCount":0,"toSeq":0,"type":"end"}

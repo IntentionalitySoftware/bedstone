@@ -1,682 +1,399 @@
 import {
+  decodeArtifactValue,
+  decodeCanonical,
+  decodeCheckpointValue,
+  namedBlobs,
+  type DecodedArtifact,
+  type DecodedCheckpoint,
+} from "./artifacts.js";
+import { integer, isObject, object, oneOf, text, type Check } from "./checks.js";
+import {
   base64UrlToBytes,
   bytesToBase64Url,
   canonicalizeJcs,
-  compareUtf16CodeUnits,
-  digestManifest,
+  compareCodeUnits,
+  digestSigned,
   sha256Hex,
-  utf8Decode,
-} from "./jcs.js";
-import {
-  createMemoryBlobStore,
-  createWebCryptoPort,
-  type BlobStorePort,
-  type CryptoPort,
-} from "./ports.js";
-import { err, ok, type BedstoneError, type Result } from "./result.js";
-import { computeCheckpointDigest } from "./checkpoint.js";
-import {
-  FORMAT_VERSION,
-  formatBedstoneId,
-  parseBedstoneId,
-  type SignedArtifact,
-  type SignedCheckpoint,
-} from "./types.js";
-import {
-  isValidSha256Hex,
-  parseStrictCanonicalJson,
-  validateSignedArtifact,
-  validateSignedCheckpoint,
-} from "./validators.js";
+} from "./encoding.js";
+import { err, invalid, ok, type PlainError, type Result } from "./errors.js";
+import { digest, fingerprint, logId, repoId } from "./grammar.js";
+import { stateFingerprintAt, type RepositoryState, type VerifiedEntry } from "./state.js";
+import { PROTOCOL_VERSION, type BlobSource, type Checkpoint } from "./types.js";
 
-export interface BundleHeaderRecord {
-  readonly type: "bedstone_bundle";
-  readonly format: typeof FORMAT_VERSION;
-  readonly bedstone_id: string;
+export interface BundleHeader {
+  readonly type: "bundle";
+  readonly version: typeof PROTOCOL_VERSION;
+  readonly repoId: string;
+  readonly logId: string;
+  readonly mode: "full" | "delta";
+  readonly fromSeq: number;
+  readonly toSeq: number;
+  readonly blobs: "all" | "none";
+  readonly baseStateFingerprint?: string;
+  readonly headStateFingerprint: string;
 }
 
-export interface BundleArtifactRecord {
-  readonly type: "artifact";
-  readonly digest: string;
-  readonly manifest: SignedArtifact;
+export interface BundledArtifact extends DecodedArtifact {
+  readonly seq: number;
 }
 
-export interface BundleBlobRecord {
-  readonly type: "blob";
-  readonly sha256: string;
-  readonly size: number;
-  readonly bytes_b64u: string;
+export interface BundledCheckpoint extends DecodedCheckpoint {
+  readonly atSeq: number;
 }
 
-export interface BundleCheckpointRecord {
-  readonly type: "checkpoint";
-  readonly digest: string;
-  readonly checkpoint: SignedCheckpoint;
-}
-
-export interface BundleEncodeInput {
-  readonly artifacts: readonly SignedArtifact[];
-  /** Optional blobs by sha256 map/record or BlobStorePort. Referenced tree blobs are automatically resolved when BlobStorePort is supplied. */
-  readonly blobs?:
-    | ReadonlyMap<string, Uint8Array>
-    | Readonly<Record<string, Uint8Array>>
-    | BlobStorePort;
-  /** Optional trailing signed checkpoint record appended after blobs. */
-  readonly checkpoint?: SignedCheckpoint;
-  readonly crypto?: CryptoPort;
-}
-
-function isBlobStorePort(
-  val:
-    | ReadonlyMap<string, Uint8Array>
-    | Readonly<Record<string, Uint8Array>>
-    | BlobStorePort
-    | undefined,
-): val is BlobStorePort {
-  return (
-    val !== undefined &&
-    !(val instanceof Map) &&
-    typeof (val as BlobStorePort).get === "function" &&
-    typeof (val as BlobStorePort).has === "function"
-  );
-}
-
-function collectReferencedBlobHashes(
-  artifacts: readonly SignedArtifact[],
-): Set<string> {
-  const hashes = new Set<string>();
-  const addTree = (tree: Readonly<Record<string, { sha256: string }>> | undefined) => {
-    if (!tree) return;
-    for (const entry of Object.values(tree)) {
-      hashes.add(entry.sha256);
-    }
-  };
-  for (const a of artifacts) {
-    if (a.kind === "inception") addTree(a.initial_tree);
-    else if (a.kind === "commit" || a.kind === "stage") addTree(a.tree);
-    else if (a.kind === "promote") addTree(a.tree);
-  }
-  return hashes;
-}
-
-/**
- * Deterministic streaming NDJSON + blob store encoder.
- * Yields newline-terminated RFC 8785 JCS lines: header, artifacts in order, then blobs sorted by sha256.
- */
-export async function* encodeBundleStream(
-  input: BundleEncodeInput,
-): AsyncGenerator<Result<string, BedstoneError>> {
-  const cryptoPort = input.crypto ?? createWebCryptoPort();
-
-  if (!Array.isArray(input.artifacts) || input.artifacts.length === 0) {
-    yield err({
-      code: "InvalidManifest",
-      message: "Cannot encode bundle without artifacts",
-    });
-    return;
-  }
-
-  const firstValidated = validateSignedArtifact(input.artifacts[0]);
-  if (!firstValidated.ok) {
-    yield firstValidated;
-    return;
-  }
-  if (firstValidated.value.kind !== "inception") {
-    yield err({
-      code: "InvalidManifest",
-      message: "First artifact in bundle must be inception",
-    });
-    return;
-  }
-  const inceptionDigestRes = await digestManifest(
-    firstValidated.value as unknown as Record<string, unknown>,
-    cryptoPort,
-  );
-  if (!inceptionDigestRes.ok) {
-    yield inceptionDigestRes;
-    return;
-  }
-  const bedstoneId = formatBedstoneId(inceptionDigestRes.value);
-
-  const header: BundleHeaderRecord = {
-    type: "bedstone_bundle",
-    format: FORMAT_VERSION,
-    bedstone_id: bedstoneId,
-  };
-  const headerJcs = canonicalizeJcs(header);
-  if (!headerJcs.ok) {
-    yield headerJcs;
-    return;
-  }
-  yield ok(headerJcs.value + "\n");
-
-  const validatedArtifacts: SignedArtifact[] = [];
-  const seenArtifactDigests = new Set<string>();
-  for (let i = 0; i < input.artifacts.length; i++) {
-    const valRes = validateSignedArtifact(input.artifacts[i]);
-    if (!valRes.ok) {
-      yield valRes;
-      return;
-    }
-    const artifact = valRes.value;
-    validatedArtifacts.push(artifact);
-    const digestRes =
-      i === 0
-        ? inceptionDigestRes
-        : await digestManifest(
-            artifact as unknown as Record<string, unknown>,
-            cryptoPort,
-          );
-    if (!digestRes.ok) {
-      yield digestRes;
-      return;
-    }
-    if (seenArtifactDigests.has(digestRes.value)) {
-      yield err({
-        code: "BindingMismatch",
-        message: `Duplicate artifact digest "${digestRes.value}" cannot be encoded into bundle`,
-        artifactDigest: digestRes.value,
-        field: "digest",
-      });
-      return;
-    }
-    seenArtifactDigests.add(digestRes.value);
-    const record: BundleArtifactRecord = {
-      type: "artifact",
-      digest: digestRes.value,
-      manifest: artifact,
-    };
-    const lineRes = canonicalizeJcs(record);
-    if (!lineRes.ok) {
-      yield lineRes;
-      return;
-    }
-    yield ok(lineRes.value + "\n");
-  }
-
-  const encodeBlobLine = async (
-    hash: string,
-    bytes: Uint8Array,
-  ): Promise<Result<string, BedstoneError>> => {
-    const actualSha = await sha256Hex(bytes, cryptoPort);
-    if (actualSha !== hash) {
-      return err({
-        code: "DigestMismatch",
-        message: `Blob digest mismatch while encoding bundle for ${hash}`,
-        expected: hash,
-        actual: actualSha,
-        target: `blob:${hash}`,
-      });
-    }
-    const record: BundleBlobRecord = {
-      type: "blob",
-      sha256: hash,
-      size: bytes.byteLength,
-      bytes_b64u: bytesToBase64Url(bytes),
-    };
-    const lineRes = canonicalizeJcs(record);
-    if (!lineRes.ok) {
-      return lineRes;
-    }
-    return ok(lineRes.value + "\n");
-  };
-
-  // Stream blobs in deterministic sha256 order; when backed by BlobStorePort, fetch one blob at a time (O(1) RAM).
-  if (isBlobStorePort(input.blobs)) {
-    const sortedBlobHashes = Array.from(
-      collectReferencedBlobHashes(validatedArtifacts),
-    ).sort(compareUtf16CodeUnits);
-    for (const hash of sortedBlobHashes) {
-      const bytes = await input.blobs.get(hash);
-      if (bytes === null) {
-        continue;
-      }
-      const lineRes = await encodeBlobLine(hash, bytes);
-      if (!lineRes.ok) {
-        yield lineRes;
-        return;
-      }
-      yield lineRes;
-    }
-  } else {
-    const blobMap = new Map<string, Uint8Array>();
-    if (input.blobs instanceof Map) {
-      for (const [k, v] of input.blobs.entries()) {
-        blobMap.set(k, v);
-      }
-    } else if (input.blobs !== undefined) {
-      for (const [k, v] of Object.entries(input.blobs)) {
-        blobMap.set(k, v);
-      }
-    }
-
-    const sortedBlobHashes = Array.from(blobMap.keys()).sort(compareUtf16CodeUnits);
-    for (const hash of sortedBlobHashes) {
-      const bytes = blobMap.get(hash)!;
-      const lineRes = await encodeBlobLine(hash, bytes);
-      if (!lineRes.ok) {
-        yield lineRes;
-        return;
-      }
-      yield lineRes;
-    }
-  }
-
-  if (input.checkpoint !== undefined) {
-    const cpVal = validateSignedCheckpoint(input.checkpoint, "$.checkpoint");
-    if (!cpVal.ok) {
-      yield cpVal;
-      return;
-    }
-    if (cpVal.value.bedstone_id !== bedstoneId) {
-      yield err({
-        code: "BindingMismatch",
-        message: `Checkpoint bedstone_id "${cpVal.value.bedstone_id}" does not match bundle bedstone_id "${bedstoneId}"`,
-        field: "checkpoint.bedstone_id",
-        expected: bedstoneId,
-        actual: cpVal.value.bedstone_id,
-      });
-      return;
-    }
-    const cpDigestRes = await computeCheckpointDigest(cpVal.value, cryptoPort);
-    if (!cpDigestRes.ok) {
-      yield cpDigestRes;
-      return;
-    }
-    const cpRecord: BundleCheckpointRecord = {
-      type: "checkpoint",
-      digest: cpDigestRes.value,
-      checkpoint: cpVal.value,
-    };
-    const cpLineRes = canonicalizeJcs(cpRecord);
-    if (!cpLineRes.ok) {
-      yield cpLineRes;
-      return;
-    }
-    yield ok(cpLineRes.value + "\n");
-  }
-}
-
-/**
- * Deterministic NDJSON bundle encoder returning the full UTF-8 NDJSON string.
- */
-export async function encodeBundle(
-  input: BundleEncodeInput,
-): Promise<Result<string, BedstoneError>> {
-  let out = "";
-  for await (const chunk of encodeBundleStream(input)) {
-    if (!chunk.ok) {
-      return chunk;
-    }
-    out += chunk.value;
-  }
-  return ok(out);
-}
-
-export type BundleSource =
-  | string
-  | Uint8Array
-  | AsyncIterable<string | Uint8Array>;
-
-export interface DecodeBundleOptions {
-  /** Optional external BlobStorePort to stream verified blobs into. */
-  readonly blobs?: BlobStorePort;
-  readonly crypto?: CryptoPort;
-}
-
-export interface DecodedArtifactRecord {
-  readonly digest: string;
-  readonly artifact: SignedArtifact;
-  readonly rawJson: string;
-}
-
+/** A bundle whose records, digests, counts, and blobs passed §16.3. Its artifacts are not verified yet. */
 export interface DecodedBundle {
-  readonly bedstoneId: string;
-  readonly artifacts: readonly SignedArtifact[];
-  readonly records: readonly DecodedArtifactRecord[];
+  readonly header: BundleHeader;
+  readonly artifacts: readonly BundledArtifact[];
   readonly blobs: ReadonlyMap<string, Uint8Array>;
-  readonly blobStore: BlobStorePort;
-  readonly checkpoint?: SignedCheckpoint;
-  readonly checkpointDigest?: string;
+  readonly checkpoints: readonly BundledCheckpoint[];
 }
 
-async function* iterateLines(
-  source: BundleSource,
-): AsyncGenerator<Result<string, BedstoneError>> {
-  if (typeof source === "string") {
-    const lines = source.split("\n");
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i]!;
-      if (i === lines.length - 1 && line.length === 0) {
-        continue;
-      }
-      yield ok(line);
+const anyText: Check = text("a string", () => true);
+const anyObject: Check = (value, path) => (isObject(value) ? undefined : { path, message: "Expected an object" });
+const seq: Check = integer(1);
+
+const headerMembers = {
+  type: oneOf(["bundle"]),
+  version: oneOf([PROTOCOL_VERSION]),
+  repoId,
+  logId,
+  toSeq: integer(),
+  blobs: oneOf(["all", "none"]),
+  headStateFingerprint: fingerprint,
+};
+const fullHeader: Check = object({ ...headerMembers, mode: oneOf(["full"]), fromSeq: integer(0, 0) });
+const deltaHeader: Check = object({
+  ...headerMembers,
+  mode: oneOf(["delta"]),
+  fromSeq: seq,
+  baseStateFingerprint: fingerprint,
+});
+
+const RECORDS = {
+  artifact: object({ type: anyText, seq, digest, manifest: anyObject }),
+  blob: object({ type: anyText, sha256: digest, size: integer(), bytes: anyText }),
+  checkpoint: object({ type: anyText, atSeq: seq, digest, checkpoint: anyObject }),
+  end: object({
+    type: anyText,
+    artifactCount: integer(),
+    blobCount: integer(),
+    checkpointCount: integer(),
+    toSeq: integer(),
+  }),
+} as const;
+type RecordType = keyof typeof RECORDS;
+const RECORD_ORDER: readonly RecordType[] = ["artifact", "blob", "checkpoint", "end"];
+
+function rejectRecord(message: string): { readonly ok: false; readonly error: PlainError } {
+  return err(invalid(message));
+}
+
+function checkRecordShape(check: Check, value: unknown): PlainError | undefined {
+  const found = check(value, "$");
+  return found && invalid(found.message, found.path);
+}
+
+/** Decodes a bundle one line at a time, so that the first failure in stream order is the result (§16.3). */
+class BundleDecoder {
+  private header: BundleHeader | undefined;
+  private readonly artifacts: BundledArtifact[] = [];
+  private readonly blobs = new Map<string, Uint8Array>();
+  private readonly checkpoints: BundledCheckpoint[] = [];
+  private lastBlob = "";
+  private stage = 0;
+  private end: { artifactCount: number; blobCount: number; checkpointCount: number; toSeq: number } | undefined;
+
+  async line(input: string | Uint8Array): Promise<Result<void>> {
+    if (input.length === 0) return err({ code: "DigestMismatch", message: "A bundle has no empty lines" });
+    const decoded = decodeCanonical(input);
+    if (!decoded.ok) return decoded;
+    const { value, bytes } = decoded.value;
+    if (!isObject(value)) return rejectRecord("A bundle record is a JSON object");
+    if (!this.header) return this.readHeader(value);
+    const type = value["type"] as RecordType;
+    const place = RECORD_ORDER.indexOf(type);
+    if (place === -1) return rejectRecord("Unknown record type");
+    if (place < this.stage || this.end) return rejectRecord(`A ${type} record is out of place`);
+    this.stage = place;
+    const shape = checkRecordShape(RECORDS[type], value);
+    if (shape) return err(shape);
+    // The record passed its shape, so each member has the type the reader expects.
+    const record = value as never;
+    switch (type) {
+      case "artifact":
+        return this.readArtifact(record, bytes, this.header);
+      case "blob":
+        return this.readBlob(record);
+      case "checkpoint":
+        return this.readCheckpoint(record, bytes, this.header);
+      case "end":
+        this.end = record;
+        return this.checkLastCheckpoint(this.header);
     }
-    return;
   }
 
-  if (source instanceof Uint8Array) {
-    const decoded = utf8Decode(source);
-    if (!decoded.ok) {
-      yield decoded;
-      return;
-    }
-    yield* iterateLines(decoded.value);
-    return;
+  private readHeader(value: Readonly<Record<string, unknown>>): Result<void> {
+    const shape = checkRecordShape(value["mode"] === "delta" ? deltaHeader : fullHeader, value);
+    if (shape) return err(shape);
+    const header = value as unknown as BundleHeader;
+    if (header.fromSeq > header.toSeq) return rejectRecord("fromSeq is after toSeq");
+    this.header = header;
+    return ok(undefined);
   }
 
-  let buffer = "";
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  for await (const chunk of source) {
-    if (typeof chunk === "string") {
-      buffer += chunk;
-    } else {
-      try {
-        buffer += decoder.decode(chunk, { stream: true });
-      } catch {
-        yield err({
-          code: "InvalidManifest",
-          message: "Invalid UTF-8 bytes in bundle stream",
-        });
-        return;
+  private async readArtifact(
+    record: { readonly seq: number; readonly digest: string; readonly manifest: object },
+    lineBytes: number,
+    header: BundleHeader,
+  ): Promise<Result<void>> {
+    if (record.seq > header.toSeq || record.seq <= (this.artifacts.at(-1)?.seq ?? 0)) {
+      return rejectRecord("An artifact seq is out of order or after toSeq");
+    }
+    const decoded = await decodeArtifactValue(record.manifest, manifestBytes(record, "manifest", lineBytes), record.digest);
+    if (!decoded.ok) return decoded;
+    const { kind } = decoded.value.artifact;
+    if (header.mode === "delta" && record.seq <= header.fromSeq && kind !== "stage" && kind !== "approval") {
+      return rejectRecord(`A ${kind} cannot be a prerequisite`);
+    }
+    this.artifacts.push({ ...decoded.value, seq: record.seq });
+    return ok(undefined);
+  }
+
+  private async readBlob(record: { readonly sha256: string; readonly size: number; readonly bytes: string }): Promise<Result<void>> {
+    if (record.sha256 <= this.lastBlob) return rejectRecord("Blob records are not in order");
+    this.lastBlob = record.sha256;
+    const bytes = base64UrlToBytes(record.bytes);
+    if (!bytes.ok) return bytes;
+    if (bytes.value.length !== record.size || (await sha256Hex(bytes.value)) !== record.sha256) {
+      return err({ code: "DigestMismatch", message: `The bytes of blob ${record.sha256} do not match it` });
+    }
+    this.blobs.set(record.sha256, bytes.value);
+    return ok(undefined);
+  }
+
+  private async readCheckpoint(
+    record: { readonly atSeq: number; readonly digest: string; readonly checkpoint: object },
+    lineBytes: number,
+    header: BundleHeader,
+  ): Promise<Result<void>> {
+    if (record.atSeq > header.toSeq) return rejectRecord("A checkpoint describes a position after toSeq");
+    const decoded = await decodeCheckpointValue(
+      record.checkpoint,
+      manifestBytes(record, "checkpoint", lineBytes),
+      record.digest,
+    );
+    const previous = this.checkpoints.at(-1)?.checkpoint.checkpointVersion;
+    const version = (record.checkpoint as Partial<Checkpoint>).checkpointVersion;
+    if (previous !== undefined && version !== previous + 1) return rejectRecord("Checkpoint versions are not consecutive");
+    if (!decoded.ok) return decoded;
+    this.checkpoints.push({ ...decoded.value, atSeq: record.atSeq });
+    return ok(undefined);
+  }
+
+  private checkLastCheckpoint(header: BundleHeader): Result<void> {
+    const last = this.checkpoints.at(-1);
+    return last && last.atSeq < header.fromSeq
+      ? rejectRecord("The checkpoint describes a position before fromSeq")
+      : ok(undefined);
+  }
+
+  /** Steps 6 and 7 of §16.3. */
+  finish(): Result<DecodedBundle> {
+    const { header, end, artifacts, blobs, checkpoints } = this;
+    const complete =
+      header &&
+      end &&
+      end.artifactCount === artifacts.length &&
+      end.blobCount === blobs.size &&
+      end.checkpointCount === checkpoints.length &&
+      end.toSeq === header.toSeq;
+    if (!complete) return truncated("The bundle has no end record that matches its records");
+    const named = new Set(artifacts.flatMap(({ artifact }) => namedBlobs(artifact).map(({ sha256 }) => sha256)));
+    for (const sha256 of blobs.keys()) {
+      if (header.blobs === "none" || !named.has(sha256)) return rejectRecord(`No artifact in the bundle names blob ${sha256}`);
+    }
+    for (const sha256 of header.blobs === "all" ? named : []) {
+      if (!blobs.has(sha256)) {
+        return err({ code: "BlobUnavailable", message: `The bundle lacks blob ${sha256}`, sha256 });
       }
     }
-    let nl = buffer.indexOf("\n");
-    while (nl !== -1) {
-      yield ok(buffer.slice(0, nl));
-      buffer = buffer.slice(nl + 1);
-      nl = buffer.indexOf("\n");
-    }
-  }
-  try {
-    buffer += decoder.decode();
-  } catch {
-    yield err({
-      code: "InvalidManifest",
-      message: "Incomplete UTF-8 sequence at end of bundle stream",
-    });
-    return;
-  }
-  if (buffer.length > 0) {
-    yield ok(buffer);
+    return ok({ header, artifacts, blobs, checkpoints });
   }
 }
+
+function truncated(message: string): { readonly ok: false; readonly error: PlainError } {
+  return err({ code: "BundleTruncated", message });
+}
+
+/** The canonical size of the object a record wraps: the line without the canonical form around it. */
+function manifestBytes(record: object, member: string, lineBytes: number): number {
+  const wrapper = canonicalizeJcs({ ...record, [member]: null });
+  return wrapper.ok ? lineBytes - (wrapper.value.length - "null".length) : lineBytes;
+}
+
+const LINE_FEED = 0x0a;
 
 /**
- * Decodes and cryptographically checks a streaming NDJSON Bedstone bundle:
- * - Enforces strict RFC 8785 JCS on every NDJSON line (tampered key order/whitespace -> DigestMismatch).
- * - Verifies every artifact digest against canonical JCS of its unsigned manifest (-> DigestMismatch).
- * - Verifies every blob's size and SHA-256 digest (-> DigestMismatch).
+ * Decodes a bundle (§16.3). Chunks may split the stream anywhere, including inside a character: the
+ * result is the same for a whole bundle and for the same bytes in pieces.
  */
 export async function decodeBundle(
-  source: BundleSource,
-  options?: DecodeBundleOptions,
-): Promise<Result<DecodedBundle, BedstoneError>> {
-  const cryptoPort = options?.crypto ?? createWebCryptoPort();
-  const memoryBlobs = createMemoryBlobStore();
-  const targetBlobStore = options?.blobs ?? memoryBlobs;
-
-  let header: BundleHeaderRecord | null = null;
-  const artifacts: SignedArtifact[] = [];
-  const records: DecodedArtifactRecord[] = [];
-  const seenArtifactDigests = new Set<string>();
-  const blobMap = new Map<string, Uint8Array>();
-  let checkpoint: SignedCheckpoint | undefined;
-  let checkpointDigest: string | undefined;
-
-  let lineNo = 0;
-  for await (const lineRes of iterateLines(source)) {
-    if (!lineRes.ok) {
-      return lineRes;
+  source: string | Uint8Array | AsyncIterable<Uint8Array>,
+): Promise<Result<DecodedBundle>> {
+  const decoder = new BundleDecoder();
+  if (typeof source === "string") {
+    let start = 0;
+    for (let at = source.indexOf("\n"); at !== -1; at = source.indexOf("\n", start)) {
+      const read = await decoder.line(source.slice(start, at));
+      if (!read.ok) return read;
+      start = at + 1;
     }
-    lineNo++;
-    const line = lineRes.value;
-    if (line.length === 0) {
-      return err({
-        code: "DigestMismatch",
-        message: `Unexpected blank line at bundle line ${lineNo}`,
-        target: `bundle:line:${lineNo}`,
-      });
-    }
-
-    // Strict canonical JCS check on every NDJSON line
-    const parsedRes = parseStrictCanonicalJson(line);
-    if (!parsedRes.ok) {
-      return parsedRes;
-    }
-    const obj = parsedRes.value;
-    if (obj === null || typeof obj !== "object" || Array.isArray(obj)) {
-      return err({
-        code: "InvalidManifest",
-        message: `Bundle line ${lineNo} must be a JSON object`,
-      });
-    }
-    const rec = obj as Record<string, unknown>;
-
-    if (lineNo === 1) {
-      if (
-        rec["type"] !== "bedstone_bundle" ||
-        rec["format"] !== FORMAT_VERSION ||
-        typeof rec["bedstone_id"] !== "string" ||
-        parseBedstoneId(rec["bedstone_id"]) === null ||
-        Object.keys(rec).length !== 3
-      ) {
-        return err({
-          code: "InvalidManifest",
-          message: "Invalid bedstone_bundle header on line 1",
-        });
-      }
-      header = {
-        type: "bedstone_bundle",
-        format: FORMAT_VERSION,
-        bedstone_id: rec["bedstone_id"],
-      };
-      continue;
-    }
-
-    if (checkpoint !== undefined) {
-      return err({
-        code: "InvalidManifest",
-        message:
-          rec["type"] === "checkpoint"
-            ? `Duplicate checkpoint record at bundle line ${lineNo}`
-            : `Unexpected "${String(rec["type"])}" record after trailing checkpoint at bundle line ${lineNo}`,
-      });
-    }
-
-    if (rec["type"] === "artifact") {
-      if (Object.keys(rec).length !== 3) {
-        return err({
-          code: "InvalidManifest",
-          message: `Unexpected keys on artifact record at line ${lineNo}`,
-        });
-      }
-      if (!isValidSha256Hex(rec["digest"])) {
-        return err({
-          code: "InvalidManifest",
-          message: `Invalid artifact digest at line ${lineNo}`,
-        });
-      }
-      const valRes = validateSignedArtifact(rec["manifest"]);
-      if (!valRes.ok) {
-        return valRes;
-      }
-      const computedDigestRes = await digestManifest(
-        valRes.value as unknown as Record<string, unknown>,
-        cryptoPort,
-      );
-      if (!computedDigestRes.ok) {
-        return computedDigestRes;
-      }
-      if (computedDigestRes.value !== rec["digest"]) {
-        return err({
-          code: "DigestMismatch",
-          message: `Artifact digest mismatch at line ${lineNo}`,
-          expected: rec["digest"],
-          actual: computedDigestRes.value,
-          target: `artifact:${lineNo}`,
-        });
-      }
-      if (artifacts.length === 0) {
-        if (valRes.value.kind !== "inception") {
-          return err({
-            code: "InvalidManifest",
-            message: "First artifact in bundle must be inception",
-          });
-        }
-        const expectedId = formatBedstoneId(computedDigestRes.value);
-        if (expectedId !== header!.bedstone_id) {
-          return err({
-            code: "DigestMismatch",
-            message: "Bundle header bedstone_id does not match inception digest",
-            expected: header!.bedstone_id,
-            actual: expectedId,
-            target: "inception",
-          });
-        }
-      }
-      if (seenArtifactDigests.has(computedDigestRes.value)) {
-        return err({
-          code: "BindingMismatch",
-          message: `Duplicate artifact digest "${computedDigestRes.value}" at bundle line ${lineNo}`,
-          artifactDigest: computedDigestRes.value,
-          field: "digest",
-        });
-      }
-      seenArtifactDigests.add(computedDigestRes.value);
-      const rawManifestJcs = canonicalizeJcs(valRes.value);
-      if (!rawManifestJcs.ok) {
-        return rawManifestJcs;
-      }
-      artifacts.push(valRes.value);
-      records.push({
-        digest: computedDigestRes.value,
-        artifact: valRes.value,
-        rawJson: rawManifestJcs.value,
-      });
-      continue;
-    }
-
-    if (rec["type"] === "blob") {
-      if (Object.keys(rec).length !== 4) {
-        return err({
-          code: "InvalidManifest",
-          message: `Unexpected keys on blob record at line ${lineNo}`,
-        });
-      }
-      if (
-        !isValidSha256Hex(rec["sha256"]) ||
-        typeof rec["size"] !== "number" ||
-        !Number.isSafeInteger(rec["size"]) ||
-        rec["size"] < 0 ||
-        typeof rec["bytes_b64u"] !== "string"
-      ) {
-        return err({
-          code: "InvalidManifest",
-          message: `Invalid blob record fields at line ${lineNo}`,
-        });
-      }
-      const bytesRes = base64UrlToBytes(rec["bytes_b64u"]);
-      if (!bytesRes.ok) {
-        return bytesRes;
-      }
-      if (bytesRes.value.byteLength !== rec["size"]) {
-        return err({
-          code: "DigestMismatch",
-          message: `Blob size mismatch at line ${lineNo}`,
-          expected: String(rec["size"]),
-          actual: String(bytesRes.value.byteLength),
-          target: `blob:${rec["sha256"]}`,
-        });
-      }
-      const actualSha = await sha256Hex(bytesRes.value, cryptoPort);
-      if (actualSha !== rec["sha256"]) {
-        return err({
-          code: "DigestMismatch",
-          message: `Blob SHA-256 digest mismatch at line ${lineNo}`,
-          expected: rec["sha256"],
-          actual: actualSha,
-          target: `blob:${rec["sha256"]}`,
-        });
-      }
-      blobMap.set(rec["sha256"], bytesRes.value);
-      await targetBlobStore.put(rec["sha256"], bytesRes.value);
-      continue;
-    }
-
-    if (rec["type"] === "checkpoint") {
-      if (artifacts.length === 0) {
-        return err({
-          code: "InvalidManifest",
-          message: `Checkpoint record at line ${lineNo} cannot appear before artifacts`,
-        });
-      }
-      if (Object.keys(rec).length !== 3) {
-        return err({
-          code: "InvalidManifest",
-          message: `Unexpected keys on checkpoint record at line ${lineNo}`,
-        });
-      }
-      if (!isValidSha256Hex(rec["digest"])) {
-        return err({
-          code: "InvalidManifest",
-          message: `Invalid checkpoint digest at line ${lineNo}`,
-        });
-      }
-      const cpVal = validateSignedCheckpoint(rec["checkpoint"], "$");
-      if (!cpVal.ok) {
-        return cpVal;
-      }
-      const computedCpDigestRes = await computeCheckpointDigest(
-        cpVal.value,
-        cryptoPort,
-      );
-      if (!computedCpDigestRes.ok) {
-        return computedCpDigestRes;
-      }
-      if (computedCpDigestRes.value !== rec["digest"]) {
-        return err({
-          code: "DigestMismatch",
-          message: `Checkpoint digest mismatch at line ${lineNo}`,
-          expected: rec["digest"],
-          actual: computedCpDigestRes.value,
-          target: `checkpoint:${lineNo}`,
-        });
-      }
-      if (cpVal.value.bedstone_id !== header!.bedstone_id) {
-        return err({
-          code: "BindingMismatch",
-          message: `Checkpoint bedstone_id "${cpVal.value.bedstone_id}" does not match bundle header "${header!.bedstone_id}"`,
-          artifactDigest: computedCpDigestRes.value,
-          field: "checkpoint.bedstone_id",
-          expected: header!.bedstone_id,
-          actual: cpVal.value.bedstone_id,
-        });
-      }
-      checkpoint = cpVal.value;
-      checkpointDigest = computedCpDigestRes.value;
-      continue;
-    }
-
-    return err({
-      code: "InvalidManifest",
-      message: `Unknown bundle record type "${String(rec["type"])}" at line ${lineNo}`,
-    });
+    return start === source.length && start > 0 ? decoder.finish() : truncated("The bundle does not end with a line feed");
   }
-
-  if (header === null || artifacts.length === 0) {
-    return err({
-      code: "InvalidManifest",
-      message: "Bundle must contain a header and at least an inception artifact",
-    });
+  let pending: Uint8Array[] = [];
+  let sawLine = false;
+  for await (const chunk of source instanceof Uint8Array ? [source] : source) {
+    let start = 0;
+    for (let at = chunk.indexOf(LINE_FEED); at !== -1; at = chunk.indexOf(LINE_FEED, start)) {
+      const read = await decoder.line(join([...pending, chunk.subarray(start, at)]));
+      if (!read.ok) return read;
+      pending = [];
+      sawLine = true;
+      start = at + 1;
+    }
+    if (start < chunk.length) pending.push(chunk.slice(start));
   }
+  return sawLine && pending.length === 0 ? decoder.finish() : truncated("The bundle does not end with a line feed");
+}
 
-  return ok({
-    bedstoneId: header.bedstone_id,
-    artifacts,
-    records,
-    blobs: blobMap,
-    blobStore: targetBlobStore,
-    ...(checkpoint !== undefined ? { checkpoint, checkpointDigest } : {}),
+function join(parts: readonly Uint8Array[]): Uint8Array {
+  if (parts.length === 1) return parts[0]!;
+  const out = new Uint8Array(parts.reduce((total, { length }) => total + length, 0));
+  let at = 0;
+  for (const part of parts) {
+    out.set(part, at);
+    at += part.length;
+  }
+  return out;
+}
+
+/** A checkpoint together with the position it describes, which is host metadata (§15.1). */
+export interface PlacedCheckpoint {
+  readonly atSeq: number;
+  readonly checkpoint: Checkpoint;
+}
+
+export interface EncodeBundleOptions {
+  readonly logId: string;
+  /** The exporter's `lastSeq`. Defaults to the `seq` of the last artifact it holds. */
+  readonly toSeq?: number;
+  /** Cuts a delta from this cursor. Omit it, or pass 0, for a full bundle (§16.6). */
+  readonly sinceSeq?: number;
+  /** The requester's fingerprint at `sinceSeq`. A delta requires it. */
+  readonly baseStateFingerprint?: string;
+  /** Where blobs are read from, or "none" to leave them out. */
+  readonly blobs: BlobSource | "none";
+  /** In `checkpointVersion` order, the offered checkpoint last. */
+  readonly checkpoints?: readonly PlacedCheckpoint[];
+}
+
+/** The artifacts of a delta: everything after the cursor, and its prerequisites (§16.2). */
+function selectDelta(state: RepositoryState, sinceSeq: number): readonly VerifiedEntry[] {
+  const range = state.log.filter((entry) => entry.seq > sinceSeq);
+  const needed = new Set<string>();
+  const needStage = (digestValue: string): void => {
+    const stage = state.stages.get(digestValue);
+    if (stage) for (const member of [digestValue, ...stage.lineage]) needed.add(member);
+  };
+  for (const { artifact } of range) {
+    if ("sourceStages" in artifact) artifact.sourceStages?.forEach(needStage);
+    if (artifact.kind === "approval") needStage(artifact.targetDigest);
+    if (artifact.kind === "record") artifact.targetDigests.forEach(needStage);
+  }
+  const seqWhenDurable = (digestValue: string): number => {
+    const position = state.durableAt.get(digestValue);
+    return position === undefined ? Number.POSITIVE_INFINITY : state.log[position]!.seq;
+  };
+  return state.log.filter((entry) => {
+    if (entry.seq > sinceSeq) return true;
+    const durableFrom = seqWhenDurable(entry.digest);
+    return durableFrom > sinceSeq && (Number.isFinite(durableFrom) || needed.has(entry.digest));
   });
+}
+
+/** Encodes a full or delta bundle as a sequence of lines, each ending in a line feed (§16.2). */
+export async function* encodeBundleLines(
+  state: RepositoryState,
+  options: EncodeBundleOptions,
+): AsyncGenerator<Result<string>, void, undefined> {
+  const { blobs, checkpoints = [], sinceSeq = 0 } = options;
+  const toSeq = options.toSeq ?? state.log.at(-1)!.seq;
+  const isDelta = sinceSeq !== 0;
+  const head = stateFingerprintAt(state, toSeq);
+  if (!head.ok) return yield head;
+  if (isDelta) {
+    if (options.baseStateFingerprint === undefined) return yield rejectRecord("A delta request needs baseStateFingerprint");
+    if (sinceSeq > toSeq) return yield err({ code: "CursorStale", message: "The cursor is after the end of the log" });
+    const base = stateFingerprintAt(state, sinceSeq);
+    if (!base.ok) return yield base;
+    if (base.value.stateFingerprint !== options.baseStateFingerprint) {
+      return yield err({ code: "CursorStale", message: "The state at the cursor is not the requester's" });
+    }
+  }
+  const line = (record: object): Result<string> => {
+    const canonical = canonicalizeJcs(record);
+    return canonical.ok ? ok(`${canonical.value}\n`) : canonical;
+  };
+  const header: BundleHeader = {
+    type: "bundle",
+    version: PROTOCOL_VERSION,
+    repoId: state.repoId,
+    logId: options.logId,
+    mode: isDelta ? "delta" : "full",
+    fromSeq: sinceSeq,
+    toSeq,
+    blobs: blobs === "none" ? "none" : "all",
+    ...(isDelta ? { baseStateFingerprint: options.baseStateFingerprint! } : {}),
+    headStateFingerprint: head.value.stateFingerprint,
+  };
+  const badHeader = checkRecordShape(isDelta ? deltaHeader : fullHeader, header);
+  if (badHeader) return yield err(badHeader);
+  yield line(header);
+
+  const entries = isDelta ? selectDelta(state, sinceSeq) : state.log;
+  for (const { seq: at, digest: digestValue, artifact } of entries) {
+    yield line({ type: "artifact", seq: at, digest: digestValue, manifest: artifact });
+  }
+
+  const named = blobs === "none" ? [] : entries.flatMap(({ artifact }) => namedBlobs(artifact).map(({ sha256 }) => sha256));
+  const distinct = [...new Set(named)].sort(compareCodeUnits);
+  for (const sha256 of distinct) {
+    const bytes = await (blobs as BlobSource).get(sha256);
+    if (!bytes) return yield err({ code: "BlobUnavailable", message: `Blob ${sha256} is not available`, sha256 });
+    yield line({ type: "blob", sha256, size: bytes.length, bytes: bytesToBase64Url(bytes) });
+  }
+
+  for (const { atSeq, checkpoint } of checkpoints) {
+    const digestValue = await digestSigned(checkpoint);
+    if (!digestValue.ok) return yield digestValue;
+    yield line({ type: "checkpoint", atSeq, digest: digestValue.value, checkpoint });
+  }
+  yield line({
+    type: "end",
+    artifactCount: entries.length,
+    blobCount: distinct.length,
+    checkpointCount: checkpoints.length,
+    toSeq,
+  });
+}
+
+/** Encodes a full or delta bundle as one string (§16.2). */
+export async function encodeBundle(state: RepositoryState, options: EncodeBundleOptions): Promise<Result<string>> {
+  const lines: string[] = [];
+  for await (const line of encodeBundleLines(state, options)) {
+    if (!line.ok) return line;
+    lines.push(line.value);
+  }
+  return ok(lines.join(""));
 }

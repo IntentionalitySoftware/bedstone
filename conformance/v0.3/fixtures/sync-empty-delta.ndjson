@@ -1,0 +1,2 @@
+{"baseStateFingerprint":"sha256:85d388138aee2696dd29d4808ab97ba4532f4695ec0164b89f6d61d279e91fd0","blobs":"all","fromSeq":3,"headStateFingerprint":"sha256:85d388138aee2696dd29d4808ab97ba4532f4695ec0164b89f6d61d279e91fd0","logId":"4fc4513825f0fc1d42ff4525a26ef2a9","mode":"delta","repoId":"bedstone:614aa9cf0a73dd6deae7e099de70a7bdd17c97898f3adc2a5b1b014e680a16c9","toSeq":3,"type":"bundle","version":"0.3"}
+{"artifactCount":0,"blobCount":0,"checkpointCount":0,"toSeq":3,"type":"end"}

@@ -1,83 +1,92 @@
-const LONE_SURROGATE_RE = /\p{Surrogate}/u;
-const NUMBER_RE = /^-?(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/;
+const STRING = /"[^"\\\u0000-\u001f]*(?:\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})[^"\\\u0000-\u001f]*)*"/y;
+const SCALAR = /true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
+const WHITESPACE = /[ \t\r\n]*/y;
+const DECIMAL = /^-?(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/;
+const LONE_SURROGATE = /\p{Surrogate}/u;
 
 export interface JsonInspection {
   /** Nesting depth of the deepest value, counting the root as 0. */
   readonly depth: number;
-  /**
-   * True when `JSON.parse` keeps everything the text says: no object repeats a key, no string
-   * holds an unpaired UTF-16 surrogate, and every number is within ±(2^53 - 1) and survives
-   * conversion to a double exactly.
-   */
+  /** True when parsing keeps everything the text says (§19.4 rule 9). */
   readonly lossless: boolean;
 }
 
-/** Reduces a JSON number literal to a form that is equal exactly when the unsigned decimal values are. */
-function unsignedDecimal(literal: string): string {
-  const [, whole = "", fraction = "", exponent = "0"] = NUMBER_RE.exec(literal) ?? [];
+/** Reduces a number token to a form that is equal exactly when the unsigned decimal values are. */
+function unsignedDecimal(token: string): string {
+  const [, whole = "", fraction = "", exponent = "0"] = DECIMAL.exec(token) ?? [];
   const digits = whole + fraction;
   let start = 0;
   while (digits[start] === "0") start++;
   let end = digits.length;
   while (end > start && digits[end - 1] === "0") end--;
   if (start === end) return "0";
-  return `${digits.slice(start, end)}e${Number(exponent) - fraction.length + digits.length - end}`;
+  return `${digits.slice(start, end)}e${BigInt(exponent.replace("+", "")) - BigInt(fraction.length - digits.length + end)}`;
 }
 
-function isLosslessNumber(literal: string): boolean {
-  const value = Number(literal);
-  return (
-    Math.abs(value) <= Number.MAX_SAFE_INTEGER &&
-    unsignedDecimal(literal) === unsignedDecimal(String(value))
-  );
+function isLosslessNumber(token: string): boolean {
+  const value = Number(token);
+  return Math.abs(value) <= Number.MAX_SAFE_INTEGER && unsignedDecimal(token) === unsignedDecimal(String(value));
 }
 
-/** Inspects `text`, which must already be known to be valid JSON. */
-export function inspectJson(text: string): JsonInspection {
-  // One entry per open container: the keys seen so far in an object, or null for an array.
-  const open: Array<Set<string> | null> = [];
-  let expectKey = false;
+/**
+ * Checks `text` against the RFC 8259 grammar and measures it, or returns undefined when it is not
+ * JSON. It keeps its own stack, so the nesting of an untrusted file cannot exhaust the call stack.
+ */
+export function inspectJson(text: string): JsonInspection | undefined {
+  /** One item per open container: the names seen in an object, or null for an array. */
+  const open: (Set<string> | null)[] = [];
+  let expected: "value" | "value or ]" | "name" | "name or }" | "separator" = "value";
+  let position = 0;
   let depth = 0;
   let lossless = true;
-
-  let i = 0;
-  while (i < text.length) {
-    const ch = text[i]!;
-    if (ch === "{" || ch === "[") {
-      depth = Math.max(depth, open.length);
-      open.push(ch === "{" ? new Set() : null);
-      expectKey = ch === "{";
-      i++;
-    } else if (ch === "}" || ch === "]") {
+  const take = (pattern: RegExp): string | undefined => {
+    pattern.lastIndex = position;
+    const token = pattern.exec(text)?.[0];
+    if (token !== undefined) position += token.length;
+    return token;
+  };
+  const takeString = (): string | undefined => {
+    const token = take(STRING);
+    if (token === undefined) return undefined;
+    const value = JSON.parse(token) as string;
+    if (LONE_SURROGATE.test(value)) lossless = false;
+    return value;
+  };
+  for (;;) {
+    take(WHITESPACE);
+    const ch = text[position];
+    if (expected === "separator") {
+      if (open.length === 0) return position === text.length ? { depth, lossless } : undefined;
+      const names = open.at(-1)!;
+      position++;
+      if (ch === ",") expected = names ? "name" : "value";
+      else if (ch === (names ? "}" : "]")) open.pop();
+      else return undefined;
+    } else if ((expected === "value or ]" && ch === "]") || (expected === "name or }" && ch === "}")) {
+      position++;
       open.pop();
-      expectKey = false;
-      i++;
-    } else if (ch === ",") {
-      expectKey = open[open.length - 1] !== null;
-      i++;
-    } else if (ch === '"') {
-      let end = i + 1;
-      while (text[end] !== '"') end += text[end] === "\\" ? 2 : 1;
-      const value = JSON.parse(text.slice(i, end + 1)) as string;
-      if (LONE_SURROGATE_RE.test(value)) lossless = false;
-      if (expectKey) {
-        const keys = open[open.length - 1]!;
-        if (keys.has(value)) lossless = false;
-        keys.add(value);
-        expectKey = false;
-      } else {
-        depth = Math.max(depth, open.length);
-      }
-      i = end + 1;
-    } else if (/[-0-9a-z]/.test(ch)) {
-      let end = i + 1;
-      while (end < text.length && /[-+.0-9a-zA-Z]/.test(text[end]!)) end++;
-      depth = Math.max(depth, open.length);
-      if (!/[a-z]/.test(ch) && !isLosslessNumber(text.slice(i, end))) lossless = false;
-      i = end;
+      expected = "separator";
+    } else if (expected === "name" || expected === "name or }") {
+      const name = takeString();
+      const names = open.at(-1)!;
+      take(WHITESPACE);
+      if (name === undefined || text[position] !== ":") return undefined;
+      position++;
+      if (names.has(name)) lossless = false;
+      names.add(name);
+      expected = "value";
     } else {
-      i++;
+      depth = Math.max(depth, open.length);
+      if (ch === "{" || ch === "[") {
+        position++;
+        open.push(ch === "{" ? new Set() : null);
+        expected = ch === "{" ? "name or }" : "value or ]";
+        continue;
+      }
+      const token = ch === '"' ? takeString() : take(SCALAR);
+      if (token === undefined) return undefined;
+      if (ch !== '"' && !/^[a-z]/.test(token) && !isLosslessNumber(token)) lossless = false;
+      expected = "separator";
     }
   }
-  return { depth, lossless };
 }
