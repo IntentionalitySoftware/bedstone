@@ -1,0 +1,321 @@
+---
+import GuideLayout from "../../layouts/GuideLayout.astro";
+import CodeBlock from "../../components/CodeBlock.astro";
+import NpmNotice from "../../components/NpmNotice.astro";
+
+const toc = [
+  { id: "install", label: "Install" },
+  { id: "actor", label: "Define the actor" },
+  { id: "create", label: "Create a repository" },
+  { id: "actions", label: "Actions & HTTP routes" },
+  { id: "events", label: "Realtime events" },
+  { id: "serve", label: "Serve it at your own URL" },
+  { id: "cli", label: "Use the CLI" },
+  { id: "storage", label: "Large files & outbox" },
+  { id: "options", label: "Options" },
+  { id: "operations", label: "Running it" },
+];
+
+const installCode = `npm install @bedstone/rivet @bedstone/core rivetkit`;
+
+const registryCode = `// registry.mjs
+import { createBedstoneActor } from "@bedstone/rivet";
+import { setup } from "rivetkit";
+
+export const registry = setup({
+  use: {
+    bedstone: createBedstoneActor({
+      tokens: { hmacSecret: process.env.BEDSTONE_TOKEN_HMAC_SECRET }, // at least 32 bytes
+      broadcastEvents: true,
+    }),
+  },
+});
+
+registry.start();`;
+
+const createCode = `import { namedBlobs } from "@bedstone/core";
+import { createToken, repoKeyForActor } from "@bedstone/rivet";
+import { createClient } from "rivetkit/client";
+
+const client = createClient();
+const key = ["my-repo"];
+
+// On your backend. Clients only ever see the token.
+const issued = await createToken(
+  { repoKey: repoKeyForActor(key), subject: "backend", scopes: ["read", "promote"], ttlMs: 60_000 },
+  { hmacSecret: process.env.BEDSTONE_TOKEN_HMAC_SECRET },
+);
+if (!issued.ok) throw new Error(issued.error.message);
+const token = issued.value;
+
+// inception is a signed artifact, and files maps each SHA-256 to its bytes
+const repo = client.bedstone.getOrCreate(key, { params: { token } });
+for (const { sha256 } of namedBlobs(inception)) {
+  const uploaded = await repo.putBlob(files.get(sha256));
+  if (!uploaded.ok) throw new Error(uploaded.error.message);
+}
+const created = await repo.submitArtifact(inception);
+if (!created.ok) throw new Error(created.error.message);
+console.log(created.value); // { digest, seq, logId, stateFingerprint }`;
+
+const actionsCode = `const files = await repo.listFiles({ subject: { ref: "main" }, prefix: "config", inline: 65_536 });
+const stages = await repo.getStages({ targetRef: "main", status: "awaiting_approval" });
+const why = await repo.explainArtifact({ subject: { digest } });
+
+// The same values over HTTP
+const response = await repo.fetch("/files?ref=main&prefix=config&inline=65536", {
+  headers: { authorization: "Bearer " + token },
+});`;
+
+const eventsCode = `const connection = client.bedstone.getOrCreate(["my-repo"], { params: { token } }).connect();
+
+connection.on("bedstone:event", ({ seq, kind, digest, changedRefs }) => {
+  console.log(seq, kind, digest, changedRefs);
+});`;
+
+const serveCode = `// For any server that uses standard Request and Response objects
+async function serveRepository(request) {
+  const url = new URL(request.url);
+  const match = /^\\/repos\\/([^/]+)(\\/.*)$/.exec(url.pathname);
+  if (match === null) return new Response("Not found", { status: 404 });
+  const repo = client.bedstone.get([decodeURIComponent(match[1])]);
+  return repo.fetch(new Request(new URL(match[2] + url.search, url), request));
+}`;
+
+const cliCode = String.raw`export BEDSTONE_TOKEN=...
+bedstone explain ref:main --remote https://example.com/repos/my-repo`;
+
+const gatewayCode = `const gateway = new URL(await client.bedstone.get(["my-repo"]).getGatewayUrl());
+gateway.pathname += "/request";
+console.log(gateway.href); // pass this to --remote, in quotes`;
+
+const storageCode = `import { createBedstoneActor } from "@bedstone/rivet";
+import { FsBlobStore } from "@bedstone/rivet/fs-blob-store";
+
+createBedstoneActor({
+  tokens: { hmacSecret: process.env.BEDSTONE_TOKEN_HMAC_SECRET },
+  blobStore: new FsBlobStore("/var/lib/bedstone/blobs"),
+  outboxEmitter: {
+    async emit(event) {
+      await notifyOtherSystems(event); // throws if it failed, and is then called again
+    },
+  },
+});`;
+
+const actionRows = [
+  ["submitArtifact(artifact)", "POST /inception, POST /artifacts"],
+  ["putBlob(bytes), getBlob", "PUT /blobs, GET /blobs/:sha256"],
+  ["getArtifact", "GET /artifacts/:digest"],
+  ["listFiles, getFile, getLogEntries", "GET /files, GET /files/*path, GET /log"],
+  ["getState, getFingerprint, getRefs", "GET /state, GET /fingerprint, GET /refs"],
+  ["getStages, getStageGates", "GET /stages, GET /stages/:digest/gates"],
+  ["getTimeline, blame, explainArtifact", "GET /timeline, GET /blame, GET /explain"],
+  ["diff, changes", "GET /diff, GET /diff?content=true"],
+  ["search", "GET /search"],
+  ["exportBundle, getCheckpoint, getCheckpoints", "GET /bundle, GET /checkpoint, GET /checkpoints"],
+  ["getHealth, getResources, getTelemetry", "GET /health, GET /resources, GET /telemetry"],
+  ["gcStages, verifyAndRebuild, createToken, erase", "POST /gc-stages, POST /verify-and-rebuild, POST /tokens, POST /erase"],
+] as const;
+
+const codeList = (text: string) => text.split(", ");
+---
+
+<GuideLayout
+  title="Self-Hosting on Rivet — Bedstone"
+  heading="Self-hosting on Rivet"
+  description="Run @bedstone/rivet on Rivet Actors: one actor and one SQLite database for each repository, typed actions, the full HTTP API, and realtime events over WebSocket."
+  currentPath="/deploy/rivet/"
+  toc={toc}
+>
+  <section class="guide-section" id="install">
+    <h2>Install</h2>
+    <CodeBlock label="Terminal" code={installCode} />
+    <NpmNotice packages={["rivet", "core"]} />
+    <p style="margin-top: 20px;">
+      You need Node.js 24.7 or later and <code>rivetkit</code> 3.1.3 or later in the 3.x line.
+      <code>rivetkit</code> and the Rivet engine must speak the same protocol, so pick the version by
+      your engine:
+    </p>
+    <div class="guide-table-wrap">
+      <table class="guide-table">
+        <thead>
+          <tr>
+            <th>Rivet engine</th>
+            <th>Protocol</th>
+            <th>Install</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>3.1.2 or 3.1.3</td>
+            <td>11</td>
+            <td><code>npm install --save-exact rivetkit@3.1.3</code></td>
+          </tr>
+          <tr>
+            <td>3.1.4 or later</td>
+            <td>14</td>
+            <td><code>rivetkit</code> 3.1.4 or later</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p style="margin-top: 20px;">
+      With the wrong pair the engine answers HTTP 500 and no actor starts. An engine reports its
+      protocol as <code>envoyProtocolVersion</code> at <code>/metadata</code>. Rivet Cloud ran 3.1.2
+      when we last tested it, in December 2026.
+    </p>
+  </section>
+
+  <section class="guide-section" id="actor">
+    <h2>Define the actor</h2>
+    <p>
+      Each actor holds one repository. The token secret is the only required option.
+    </p>
+    <CodeBlock label="registry.mjs" code={registryCode} />
+  </section>
+
+  <section class="guide-section" id="create">
+    <h2>Create a repository</h2>
+    <p>
+      Upload the files of a signed <code>inception</code> artifact, then submit the artifact.
+      <a href="/core/#create">The core library</a> shows how to sign one.
+    </p>
+    <CodeBlock label="create.mjs" code={createCode} />
+    <p style="margin-top: 20px;">
+      Expected failures come back as <code>&#123; ok: false, error &#125;</code> and are never
+      thrown. Tokens have the same <a href="/architecture/#access-tokens">scopes and limits</a> as on
+      Cloudflare. Pass a list of secrets to rotate them: the first signs, and all of them verify.
+    </p>
+  </section>
+
+  <section class="guide-section" id="actions">
+    <h2>Actions and HTTP routes</h2>
+    <p>
+      <code>repo.fetch(path)</code> serves the full <a href="/architecture/#http-api">HTTP API</a>.
+      Each route also has a typed action that returns the same value:
+    </p>
+    <div class="guide-table-wrap">
+      <table class="guide-table">
+        <thead>
+          <tr>
+            <th>Action</th>
+            <th>HTTP route</th>
+          </tr>
+        </thead>
+        <tbody>
+          {actionRows.map(([actions, routes]) => (
+            <tr>
+              <td style="white-space: normal;">
+                {codeList(actions).map((name, i) => (<>{i > 0 && ", "}<code>{name}</code></>))}
+              </td>
+              <td>{codeList(routes).map((route, i) => (<>{i > 0 && ", "}<code>{route}</code></>))}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+    <CodeBlock label="Read through actions or HTTP" code={actionsCode} />
+    <p style="margin-top: 20px;">
+      Send large files over HTTP. RivetKit limits the size of action messages, and by default refuses
+      an argument of 1 MiB.
+    </p>
+  </section>
+
+  <section class="guide-section" id="events">
+    <h2>Realtime events</h2>
+    <p>
+      With <code>broadcastEvents: true</code>, connected clients receive an event over WebSocket
+      after each accepted artifact:
+    </p>
+    <CodeBlock label="Subscribe" code={eventsCode} />
+    <p style="margin-top: 20px;">
+      An event is <code>&#123; repoKey, logId, seq, kind, digest, changedRefs, stateFingerprint &#125;</code>
+      and carries no content. A client that was disconnected asks the timeline for what follows its
+      last <code>seq</code>. To connect, a token needs the <code>read</code> scope and no limits on
+      refs or paths.
+    </p>
+  </section>
+
+  <section class="guide-section" id="serve">
+    <h2>Serve it at your own URL</h2>
+    <CodeBlock label="Forward requests to actors" code={serveCode} />
+    <p style="margin-top: 20px;">
+      The handler uses <code>get</code> and not <code>getOrCreate</code>, so strangers cannot create
+      actors by guessing names. Your backend creates an actor with <code>getOrCreate(key)</code> and
+      a call to <code>getHealth()</code> before anyone runs <code>bedstone init --remote</code>.
+    </p>
+  </section>
+
+  <section class="guide-section" id="cli">
+    <h2>Use the CLI</h2>
+    <p>The CLI works with the URL you serve, as with any host:</p>
+    <CodeBlock label="Terminal" code={cliCode} />
+    <p style="margin-top: 20px;">
+      For local work and administration, it also accepts a Rivet gateway URL:
+    </p>
+    <CodeBlock label="Print a gateway URL" code={gatewayCode} />
+    <div class="guide-callout">
+      <strong>A gateway URL can contain your Rivet token</strong>
+      <p>
+        It can end up in shell history and logs. Keep it to yourself, and give everyone else your
+        own URL.
+      </p>
+    </div>
+  </section>
+
+  <section class="guide-section" id="storage">
+    <h2>Large files and the outbox</h2>
+    <p>
+      By default every file is stored in the actor's SQLite database. With a
+      <code>blobStore</code>, files over 256 KiB go there instead. An <code>outboxEmitter</code>
+      receives the same events as connected clients, at least once, also after a restart.
+    </p>
+    <CodeBlock label="Add a file store and an emitter" code={storageCode} />
+    <ul>
+      <li><code>FsBlobStore</code> needs a directory that every machine running the actor can see.</li>
+      <li>For S3 or another service, implement <code>BedstoneBlobStore</code>: <code>get</code>, <code>put</code>, <code>head</code>, and <code>delete</code>.</li>
+      <li>Keep the store configured once it holds files. The host cannot read them without it.</li>
+      <li>Ignore an event whose <code>(logId, seq)</code> you have already processed. Events may arrive twice or out of order.</li>
+    </ul>
+  </section>
+
+  <section class="guide-section" id="options">
+    <h2>Options</h2>
+    <div class="guide-table-wrap">
+      <table class="guide-table">
+        <thead>
+          <tr>
+            <th>Option</th>
+            <th>Default</th>
+            <th>Purpose</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>tokens</code></td><td>Required</td><td>Keys that access tokens are checked with: <code>hmacSecret</code>, <code>ed25519PublicKeys</code>, or both</td></tr>
+          <tr><td><code>resourceLimits</code></td><td><a href="/architecture/#resource-budgets">Shared defaults</a></td><td>Budgets for sizes, rates, open stages, and storage</td></tr>
+          <tr><td><code>blobStore</code></td><td>None</td><td>Storage for large files</td></tr>
+          <tr><td><code>checkpointSigners</code></td><td>None</td><td>Signers by key ID. The host signs when they meet the policy's checkpoint quorum.</td></tr>
+          <tr><td><code>broadcastEvents</code></td><td><code>false</code></td><td>Send <code>bedstone:event</code> to connected clients</td></tr>
+          <tr><td><code>outboxEmitter</code></td><td>None</td><td>Receives an event for every accepted artifact</td></tr>
+          <tr><td><code>now</code></td><td><code>Date.now</code></td><td>The clock</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="guide-section" id="operations">
+    <h2>Running it</h2>
+    <ul>
+      <li><strong>Memory:</strong> an actor keeps the verified state of its repository in memory, so its memory grows with the number of artifacts.</li>
+      <li><strong>Overload:</strong> retry <code>RateLimited</code> (429) after <code>retryAfterMs</code>. Rivet's own gateway can answer 503 before a request reaches the actor. Retry that with backoff.</li>
+      <li><strong>Repair:</strong> <code>verifyAndRebuild()</code> verifies the log and rebuilds the derived tables and the search index from it.</li>
+      <li><strong>Erasure:</strong> <code>erase()</code> removes a repository for good. Backups of the engine's storage are outside its reach.</li>
+    </ul>
+  </section>
+
+  <div class="guide-next">
+    <a href="/architecture/">Next: Storage &amp; HTTP API →</a>
+    <a href="/deploy/">Self-host on Cloudflare instead →</a>
+    <a href="/core/">Core library →</a>
+  </div>
+</GuideLayout>

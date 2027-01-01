@@ -1,0 +1,27 @@
+---
+/** Shown wherever a page installs a package. Delete this component and its uses once 0.3.0 is on npm. */
+import { GITHUB_URL } from "../lib/nav";
+import CodeBlock from "./CodeBlock.astro";
+
+interface Props {
+  packages: readonly string[];
+}
+
+const { packages } = Astro.props;
+const names = packages.length === 1 ? packages[0] : `{${packages.join(",")}}`;
+const code = `# In a checkout of the Bedstone repository, after pnpm install && pnpm build
+pnpm -r exec pnpm pack --pack-destination "$PWD/tarballs"
+
+# In your project
+npm install ../bedstone/tarballs/bedstone-${names}-0.3.0.tgz`;
+---
+
+<div class="guide-callout guide-callout-accent">
+  <strong>The packages are not on npm yet</strong>
+  <p>
+    Until they are published, pack them from <a href={GITHUB_URL} target="_blank" rel="noreferrer">the repository</a>
+    and install the tarballs instead. The <a href="/quickstart/#install">quickstart</a> shows how to
+    build it.
+  </p>
+</div>
+<CodeBlock label="Install from source" code={code} />

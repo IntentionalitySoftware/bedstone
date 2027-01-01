@@ -3,166 +3,223 @@ import GuideLayout from "../layouts/GuideLayout.astro";
 import CodeBlock from "../components/CodeBlock.astro";
 
 const toc = [
-  { id: "global-options", label: "Global options & remote mode" },
+  { id: "conventions", label: "Conventions" },
+  { id: "global-options", label: "Global options" },
   { id: "init-keygen", label: "init & keygen" },
-  { id: "policy", label: "policy management" },
-  { id: "delegate", label: "delegate issue" },
+  { id: "policy", label: "policy" },
+  { id: "delegate", label: "delegate & revoke" },
   { id: "stage-approve-promote", label: "stage, approve & promote" },
-  { id: "collaboration", label: "tickets, notes & alerts" },
-  { id: "explain", label: "explain (single-call summary)" },
-  { id: "inspection", label: "inspect, log, diff & files" },
-  { id: "export-verify", label: "export & offline verify" },
+  { id: "integrate", label: "integrate" },
+  { id: "record", label: "record" },
+  { id: "sign-submit", label: "sign & submit" },
+  { id: "reading", label: "Reading & explain" },
+  { id: "export-verify", label: "export, sync & verify" },
+  { id: "hosts", label: "Working with a host" },
+  { id: "programmatic", label: "Use from Node" },
 ];
 
-const initKeygenCode = `# Initialize a new local repository and founding Ed25519 key (.bedstone/keys/founder.json, mode 0600)
-bedstone init --rp-id bedstone.dev --allowed-origin https://bedstone.dev --key-id founder
+const globalOptions = [
+  ["--json", "Print the result as canonical JSON, and errors as { ok: false, error }."],
+  ["--dir <path>", "The directory that holds .bedstone. Default: the working directory."],
+  ["--bundle <file>", "Read from a bundle instead of the store. Use - for standard input."],
+  ["--remote <url>", "Use a host: the base URL of one repository, such as https://host/repos/my-repo."],
+  ["--token <token>", "Access token for --remote. Prefer the BEDSTONE_TOKEN variable, which stays out of shell history."],
+  ["--verify-remote", "Compute reads from a verified copy of the remote log instead of taking the host's answer."],
+  ["--expected-id <id>", "Fail unless the repository has this ID. Implies --verify-remote."],
+] as const;
 
-# Generate an additional standalone local Ed25519 keypair
-bedstone keygen --key-id release-approver --out .bedstone/keys/release-approver.json`;
+const readCommands = [
+  ["explain", "What an artifact is, what it changed, where it stands, and what can happen next"],
+  ["show", "One artifact with its signatures. Also called artifact."],
+  ["timeline", "Artifacts in log order, filtered by ref, kind, topic, series, author, or target"],
+  ["files", "The files of a tree, with contents if you ask for them"],
+  ["stages", "Stages that have not landed, with their status"],
+  ["gates", "The approval gates of an open stage, and who met them"],
+  ["diff", "Which files differ between two artifacts"],
+  ["changes", "What changed inside each file: JSON differences or text patches"],
+  ["blame", "Which stage introduced each file or log entry, who signed it, and who landed it"],
+  ["search", "Full-text search over files and records"],
+  ["log", "Entries of a log ref"],
+  ["refs", "Every ref with its mode and head"],
+  ["inspect", "Summary of refs, series, open stages, and the fingerprint"],
+  ["fingerprint", "The state fingerprint, now or at an earlier position"],
+] as const;
 
-const policyCode = `# Inspect active policy and ref heads
+const initKeygenCode = String.raw`# A repository with an ML-DSA-65 founding key, and files to start from
+mkdir -p seed && echo '# Platform config' > seed/README.md
+bedstone init --rp-id example.com --allowed-origin https://example.com --initial-dir seed
+
+# More keys: the default, a hybrid of P-384 and ML-DSA-65, and a classical one
+bedstone keygen release-bot
+bedstone keygen hsm-backup --hybrid-with ecdsa-p384
+bedstone keygen legacy --type ed25519`;
+
+const policyCode = String.raw`# Read the active policy
 bedstone policy show --json
 
-# Admit a signer with roles, approval scopes, and optional 1-hop delegation issuer authority
-bedstone policy admit --key-id ci-issuer --roles contributor \
-  --delegate-kinds stage,note --delegate-max-ttl-ms 3600000 --generate
+# Register keys: a new one, or the public half of one that exists
+bedstone policy admit sec-lead --roles approver --approval-scopes security --generate
+bedstone policy admit release-bot --roles promoter --public-key .bedstone/keys/release-bot.json
 
-# Admit a scoped approver
-bedstone policy admit --key-id sec-lead --roles approver --approval-scopes security --generate
+# Require an approval for changes under policies/
+bedstone policy gate security --refs main --path-prefixes policies --distinct-from-author true
 
-# Configure a scoped approval gate on main (requiring distinct author & WebAuthn)
-bedstone policy gates --add security --k 1 --roles approver --refs main \
-  --require-webauthn --distinct-from-author
+# Let only hybrid or post-quantum keys sign promotions and policies
+bedstone policy set \
+  --allowed-key-types ml-dsa-65,ecdsa-p384+ml-dsa-65,webauthn-es256+ml-dsa-65,ed25519 \
+  --allowed-key-types-by-kind promote=ml-dsa-65,ecdsa-p384+ml-dsa-65 \
+  --allowed-key-types-by-kind policy=ml-dsa-65,ecdsa-p384+ml-dsa-65
 
-# Configure promotion quorum and emergency revocation rules
-bedstone policy quorum --k 2 --emergency-revocation-k 1 --emergency-revocation-roles steward
+# Declare a log ref, restrict a record topic, and take no direct commits on main
+bedstone policy set --ref-mode builds=log --topic-roles deploy=promoter --commit-roles main=
 
-# Configure monotonic checkpoint signers
-bedstone policy checkpoint --signers witness-1 --k 1
+# Edit the whole policy as a file
+bedstone policy show --json | jq .policy > policy.json
+bedstone policy apply policy.json --reason "Reviewed as a file"`;
 
-# Revoke a compromised key (defaults to --ref policy)
-bedstone policy revoke --key-id old-ci --reason "Key rotated"`;
+const delegateCode = String.raw`# Let another key stage and record under services/api for 30 minutes
+bedstone policy admit ci-issuer --roles steward --generate
+DELEGATION=$(bedstone delegate issue --key ci-issuer \
+  --delegate-id build-91 --generate --out build-91.json \
+  --kinds stage,record --refs main --path-prefixes services/api --topics eval \
+  --ttl-ms 1800000 --max-stage-ttl-ms 3600000 \
+  --claim job=release-91 --json | jq -r .digest)
 
-const delegateCode = `# Issue a 1-hop attenuated delegation certificate for a short-lived worker
-bedstone delegate issue \
-  --issuer ci-issuer \
-  --delegate-id worker-build-91 \
-  --kinds stage,note \
-  --ttl-ms 1800000 \
-  --paths services/api/ \
-  --refs main \
-  --base-commits <main_head_sha256> \
-  --max-stage-ttl-ms 3600000 \
-  --claim job=release-91 \
-  --out ./worker-91-cert.json`;
+# See what is in force, and withdraw it early
+bedstone delegate list
+bedstone delegate revoke "$DELEGATION" --key ci-issuer
 
-const stagePromoteCode = `# Propose changes from a workspace directory (works with regular or delegated keys)
-bedstone stage --from ./workspace --key worker-91 --cert ./worker-91-cert.json \
-  --target-ref main --summary "Update API schema"
+# Revoke a key for good, together with every delegation it issued
+bedstone revoke --key-ids ci-issuer --reason "Runner compromised"`;
 
-# Check scoped approval gate readiness for a staged proposal
-bedstone stage status <stage_digest> --ref main --json
+const stagePromoteCode = String.raw`# Propose files, a whole directory, or a removal
+mkdir -p workspace/docs && echo '# Runbook' > workspace/docs/runbook.md
+echo '{ "retries": 3 }' > retries.json
+bedstone stage --file config/retries.json=retries.json --ttl-ms 86400000 --summary "Add retries"
+STAGE=$(bedstone stage --from workspace --summary "Replace the tree" --json | jq -r .digest)
 
-# Record a signed scoped approval (or prepare an unsigned payload for hardware/WebAuthn signing)
-bedstone approve <stage_digest> --decision approved --scope security --key sec-lead
-bedstone approve <stage_digest> --decision approved --scope security --prepare-unsigned --json
-bedstone approve <stage_digest> --decision approved --scope security --signature-file ./webauthn-sig.json
+# Decide on a stage. A rejection blocks until the same key approves.
+bedstone gates "$STAGE"
+bedstone approve "$STAGE" --scope security --key sec-lead --comment "Reviewed"
 
-# Promote onto main, automatically gathering valid approvals for all configured gates
-bedstone promote <stage_digest> --ref main --auto-approvals --key founder`;
+# Land it
+bedstone promote "$STAGE" --message "Add the runbook"`;
 
-const collabCode = `# Fossil-style review tickets (tickets update chains prev_ticket_delta automatically)
-bedstone tickets add --id T-101 --title "Audit R2 spillover" --status open --key founder
-bedstone tickets update --id T-101 --status resolved --comment "Verified" --key founder
-bedstone tickets list --status open --json
+const integrateCode = String.raw`# What would merge cleanly?
+bedstone integrate "$A" "$B" "$C" --dry-run
 
-# Timestamped tech notes and durable alerts
-bedstone notes add --title "Release checklist" --body "All gates green" --key founder
-bedstone alerts add --severity high --code key-rotation --message "Rotate CI key" \
-  --target <digest> --key founder
-bedstone alerts add --severity info --code key-rotation --message "Rotated" \
-  --target <digest> --resolves <alert_digest> --key founder`;
+# Build one stage on the current head from those three
+bedstone integrate "$A" "$B" "$C" --summary "Combined update" --key integrator`;
 
-const explainCode = `# Explain an open stage, promoted ref, commit, or signed decision in one deterministic call
-bedstone explain <stage_digest> --json
-bedstone explain main --bundle release-bundle.ndjson --expected-id bedstone:<64-hex> --json
+const recordCode = String.raw`# A note on a commit, a promotion, or any other permanent artifact
+HEAD=$(bedstone refs --json | jq -r '.refs[] | select(.ref == "main").head')
+bedstone record --topic note --target "$HEAD" --payload '{"body":"Rolled out to all regions"}'
 
-# Fix evaluation timestamp and bound diff output for agent workflows
-bedstone explain <stage_digest> --bundle repo.ndjson --as-of 1798646613974 --max-changes 50 --json
+# A series with one current value. The CLI links each record to the one before.
+bedstone record --topic tag --series release/stable --target "$HEAD" --payload '{"name":"2.4"}'
 
-# Metadata-only explanation (skip file diffs when only provenance & gate status matter)
-bedstone explain <decision_digest> --bundle rejected-gc.ndjson --metadata-only --json`;
+# A file as evidence, and your own schema name for the payload
+echo '<html>passed</html>' > report.html
+bedstone record --topic receipt --schema example.test-report.v1 \
+  --payload '{"suite":"integration","passed":412}' --attach report.html`;
 
-const inspectVerifyCode = `# Inspect repository identity, committed refs/heads, active policy, and projection counts
-bedstone inspect --json
+const signCode = String.raw`# 1. The author names every signer and writes a draft
+bedstone promote "$STAGE" --key founder --signer release-bot --prepare draft.json
 
-# Browse DAG history, compute deterministic diffs, and list prefix-filtered files
-bedstone log --ref main --limit 20 --reverse
-bedstone diff main <stage_digest>
-bedstone files --ref main --prefix config/ --inline --json
+# 2. The other signer checks and signs it, on their own machine
+bedstone sign draft.json --key release-bot --out release-bot.sig.json
 
-# Export a deterministic canonical NDJSON bundle (private keys are never exported)
-bedstone export --out release-bundle.ndjson
+# 3. The author adds both signatures and appends the artifact
+bedstone submit draft.json --key founder --signature-file release-bot.sig.json`;
 
-# Strictly offline, zero-network verification (works on any local or exported bundle)
-bedstone verify release-bundle.ndjson --expected-id bedstone:<64-hex> --json
+const explainCode = String.raw`# One call for a stage, a promotion, a ref, a policy, or any other artifact
+bedstone explain "$STAGE"
+bedstone explain ref:main --json
 
-# For repositories with signed checkpoints (host-signed or external witness), pin locally
-bedstone verify checkpointed-bundle.ndjson \
-  --expected-id bedstone:<64-hex> \
-  --pin-file ~/.bedstone/pins/my-repo.json \
-  --require-checkpoint --json`;
+# Who introduced this file, and what changed between two artifacts
+bedstone blame --ref main docs/runbook.md
+bedstone changes "$STAGE" ref:main
+
+# The ten newest entries, and everything said about one artifact
+bedstone timeline --order desc --limit 10
+bedstone timeline --kind record --target-digest "$HEAD"`;
+
+const exportCode = String.raw`# Write everything, or only what follows a position
+bedstone export --out repo.ndjson
+bedstone export --since-seq 12 --out delta.ndjson
+
+# Verify offline: a bundle, a store directory, or standard input
+bedstone verify repo.ndjson
+bedstone verify - < repo.ndjson
+
+# Compare with a fingerprint that you got from a trusted source
+FINGERPRINT=$(bedstone fingerprint --json | jq -r .fingerprint.stateFingerprint)
+bedstone verify repo.ndjson --expect-fingerprint "$FINGERPRINT"`;
+
+const hostCode = String.raw`export BEDSTONE_TOKEN=...
+export REPO_URL=https://bedstone.example.workers.dev/repos/my-repo
+
+bedstone init --remote "$REPO_URL" --initial-dir workspace
+bedstone stage --from workspace --remote "$REPO_URL"
+bedstone stages --remote "$REPO_URL"
+
+# A read-only local copy. Each run fetches and verifies what is new.
+bedstone sync --remote "$REPO_URL" --dir ./replica
+
+# About the host itself
+bedstone health --remote "$REPO_URL"
+bedstone resources --remote "$REPO_URL"`;
+
+const programmaticCode = `import { runCli } from "@bedstone/cli";
+
+const { exitCode, json } = await runCli(["verify", "repo.ndjson", "--json"]);
+if (exitCode !== 0) throw new Error(json.error.code);
+console.log(json.repoId, json.fingerprint.stateFingerprint);`;
 ---
 
 <GuideLayout
   title="CLI Reference — Bedstone"
   heading="CLI reference"
-  description="Offline-first and --remote workflows for @bedstone/cli: key generation, policy management, 1-hop delegation, staging, scoped approvals, promotion, collaboration artifacts, and zero-network bundle verification."
+  description="The bedstone command creates repositories and keys, stages and lands changes, explains history, syncs with a host, and verifies bundles without network access."
   currentPath="/cli/"
   toc={toc}
 >
-  <section class="guide-section" id="global-options">
-    <h2>Global options &amp; remote mode</h2>
+  <section class="guide-section" id="conventions">
+    <h2>Conventions</h2>
     <p>
-      <code>@bedstone/cli</code> ships as the <code>bedstone</code> binary with zero external
-      dependencies beyond <code>@bedstone/core</code>. Every command supports machine-readable
-      <code>--json</code> output (returning structured <code>BedstoneError</code> JSON and non-zero
-      exit code on failure) and stores local Ed25519 private keys in <code>.bedstone/keys/</code>
-      (mode <code>0600</code>, never included in exported bundles).
+      <code>@bedstone/cli</code> 0.3.0 has no dependencies besides <code>@bedstone/core</code>. Run
+      <code>bedstone --help</code> for all commands and <code>bedstone &lt;command&gt; --help</code>
+      for the options of one.
     </p>
+    <ul>
+      <li><strong>Digests can be short.</strong> Any unique prefix of four or more characters works. <code>ref:main</code> stands for the head of <code>main</code>.</li>
+      <li><strong>Keys go by name or file.</strong> <code>--key agent</code> reads <code>.bedstone/keys/agent.json</code>, and <code>--key ./agent.json</code> reads that file. Without <code>--key</code>, <code>founder</code> signs.</li>
+      <li><strong>Results are comparable.</strong> With <code>--json</code>, a store, a bundle, and a host that hold the same log print the same bytes. Only <code>explain</code> names where it read from.</li>
+      <li><strong>Failures exit non-zero</strong> and print a typed <a href="/schemas/#error-codes">error code</a>.</li>
+    </ul>
+    <p style="margin-top: 20px;">
+      The examples below build on each other. They start in an empty directory and use
+      <code>jq</code> to read JSON.
+    </p>
+  </section>
+
+  <section class="guide-section" id="global-options">
+    <h2>Global options</h2>
     <div class="guide-table-wrap">
       <table class="guide-table">
         <thead>
           <tr>
-            <th>Global flag</th>
+            <th>Option</th>
             <th>Description</th>
           </tr>
         </thead>
         <tbody>
-          <tr>
-            <td><code>--json</code></td>
-            <td>Emit structured JSON on stdout for both success payloads and typed errors.</td>
-          </tr>
-          <tr>
-            <td><code>--dir &lt;path&gt;</code></td>
-            <td>Local repository directory (defaults to current working directory).</td>
-          </tr>
-          <tr>
-            <td><code>--bundle &lt;path|-&gt;</code></td>
-            <td>Read from an exported NDJSON bundle file or stdin (<code>-</code>) for read-only commands.</td>
-          </tr>
-          <tr>
-            <td><code>--remote &lt;url&gt;</code></td>
-            <td>Target a live <code>BedstoneDO</code> endpoint (<code>https://.../repos/:repoKey</code>); remote writes still run local live-mode V0–V6 pre-checks first.</td>
-          </tr>
-          <tr>
-            <td><code>--token &lt;bearer&gt;</code></td>
-            <td><code>bst1</code> capability bearer token for <code>--remote</code> (or set <code>BEDSTONE_TOKEN</code>).</td>
-          </tr>
-          <tr>
-            <td><code>--expected-id &lt;id&gt;</code></td>
-            <td>Pin expected <code>bedstone:&lt;sha256&gt;</code> identity; fails closed on mismatch.</td>
-          </tr>
+          {globalOptions.map(([option, description]) => (
+            <tr>
+              <td><code>{option}</code></td>
+              <td>{description}</td>
+            </tr>
+          ))}
         </tbody>
       </table>
     </div>
@@ -171,112 +228,161 @@ bedstone verify checkpointed-bundle.ndjson \
   <section class="guide-section" id="init-keygen">
     <h2><code>init</code> &amp; <code>keygen</code></h2>
     <p>
-      Initialize a local repository and create local Ed25519 signing keys. <code>bedstone init</code>
-      is strictly local (it rejects <code>--remote</code>); to bootstrap a remote Worker, initialize
-      locally and submit the signed <code>inception</code> artifact to <code>POST /inception</code>
-      (see the <a href="/deploy/#live-walkthrough">Deploy guide</a>).
+      New keys are ML-DSA-65 unless <code>--type</code> names <code>ecdsa-p384</code>,
+      <code>ecdsa-p256</code>, or <code>ed25519</code>. <code>--hybrid-with</code> pairs a classical
+      key with an ML-DSA-65 key, and every signature then needs both. Each command prints how long
+      current NIST guidance accepts your choice.
     </p>
-    <CodeBlock label="Initialize repository and generate keys" code={initKeygenCode} />
+    <CodeBlock label="Create a repository and keys" code={initKeygenCode} />
+    <p style="margin-top: 20px;">
+      Key files have mode <code>0600</code>. No command sends or exports a private key. A passkey
+      cannot be created here, because it lives in an authenticator:
+      <a href="/core/#passkeys">register its public key</a> instead.
+    </p>
   </section>
 
   <section class="guide-section" id="policy">
-    <h2><code>policy</code> — authority outside the tree</h2>
+    <h2><code>policy</code></h2>
     <p>
-      All mutating <code>policy</code> subcommands (<code>admit</code>, <code>revoke</code>,
-      <code>quorum</code>, <code>gates</code>, <code>checkpoint</code>) default to
-      <code>--ref policy</code> so authority updates never clobber <code>main</code>. Use
-      <code>policy show</code> to inspect active signers, roles, gates, and checkpoint policy.
+      The policy says which keys exist, what they may sign, and how many signatures are needed. Each
+      change is a signed <code>policy</code> artifact that replaces the whole policy, and the policy
+      it replaces decides whether it is allowed.
     </p>
-    <CodeBlock label="Policy subcommands" code={policyCode} />
+    <CodeBlock label="Read and change the policy" code={policyCode} />
+    <p style="margin-top: 20px;">
+      <code>policy remove</code> drops a key without revoking it, so the key can be registered again.
+      <code>policy check-source</code> compares the policy with the one it says it was copied from.
+    </p>
   </section>
 
   <section class="guide-section" id="delegate">
-    <h2><code>delegate issue</code> — 1-hop certificates</h2>
+    <h2><code>delegate</code> &amp; <code>revoke</code></h2>
     <p>
-      Authorized issuers mint attenuated, time-bounded <code>delegation_cert</code> JSON files
-      locally without mutating repository policy.
+      A delegation lets another key sign stages or records, within bounds and for a limited time. A
+      revocation is permanent and applies to everything after it in the log.
     </p>
-    <CodeBlock label="Mint an attenuated delegation certificate" code={delegateCode} />
+    <CodeBlock label="Delegate and revoke" code={delegateCode} />
   </section>
 
   <section class="guide-section" id="stage-approve-promote">
     <h2><code>stage</code>, <code>approve</code> &amp; <code>promote</code></h2>
     <p>
-      The standard change lifecycle separates untrusted/delegated proposals from committed refs.
-      Both <code>approve</code> and <code>promote</code> support <code>--prepare-unsigned</code>
-      plus <code>--signature-file</code> so external hardware keys or WebAuthn authenticators can
-      sign the exact locally verified <code>artifact_digest</code>.
+      <code>stage --file</code> adds or replaces files and keeps the rest of the tree.
+      <code>stage --from</code> proposes exactly the contents of a directory, so files that are not
+      in it are removed. The CLI writes only the changed paths when that is smaller than the whole
+      tree.
     </p>
-    <CodeBlock label="Stage, inspect gates, approve, and promote" code={stagePromoteCode} />
-    <div class="guide-callout">
-      <strong>Direct commits vs. stage-then-promote</strong>
-      <p>
-        The CLI centers on the auditable <code>stage</code> → <code>approve</code> →
-        <code>promote</code> workflow. Direct <code>commit</code> artifacts remain part of the
-        core protocol (via <code>@bedstone/core</code> and <code>POST /artifacts</code>) when
-        permitted by <code>commitRolesByRef</code>, and are automatically blocked on any ref with
-        active <code>approvalGates</code> or <code>commitRolesByRef: &#123; main: [] &#125;</code>.
-      </p>
+    <CodeBlock label="Stage, decide, and land" code={stagePromoteCode} />
+    <p style="margin-top: 20px;">
+      <code>promote</code> finds and cites the approvals that count, unless you name them with
+      <code>--approval</code>. <code>reject</code> takes the same options as <code>approve</code>.
+      <code>commit</code> puts content on a ref without a stage, where the policy allows it.
+    </p>
+  </section>
+
+  <section class="guide-section" id="integrate">
+    <h2><code>integrate</code></h2>
+    <p>
+      Merges stages onto the current head as one new stage. The built-in integrator combines stages
+      that changed different files. <code>--with ./merge.mjs</code> uses
+      <a href="/examples/#integrate">your own</a>.
+    </p>
+    <CodeBlock label="Merge stages" code={integrateCode} />
+  </section>
+
+  <section class="guide-section" id="record">
+    <h2><code>record</code></h2>
+    <p>
+      A record is a signed statement with a topic and a JSON payload: a note, an alert, a tag, a
+      test result. Bedstone never interprets the payload. Records are permanent, except those marked
+      <code>--ephemeral</code>, which share the fate of the stages they are about.
+    </p>
+    <CodeBlock label="Notes, tags, and receipts" code={recordCode} />
+  </section>
+
+  <section class="guide-section" id="sign-submit">
+    <h2><code>sign</code> &amp; <code>submit</code></h2>
+    <p>
+      The list of signers is part of what is signed, so everyone who signs must be named first.
+      Repeat <code>--key</code> for keys on your machine. For the others, write a draft with
+      <code>--prepare</code>:
+    </p>
+    <CodeBlock label="Collect signatures from several people" code={signCode} />
+    <p style="margin-top: 20px;">
+      The draft also holds <code>webauthnChallenge</code>, the challenge for a passkey to sign.
+      Nobody can change a draft after the first signature without invalidating it.
+    </p>
+  </section>
+
+  <section class="guide-section" id="reading">
+    <h2>Reading and <code>explain</code></h2>
+    <div class="guide-table-wrap">
+      <table class="guide-table">
+        <thead>
+          <tr>
+            <th>Command</th>
+            <th>Shows</th>
+          </tr>
+        </thead>
+        <tbody>
+          {readCommands.map(([name, description]) => (
+            <tr>
+              <td><code>{name}</code></td>
+              <td>{description}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
-  </section>
-
-  <section class="guide-section" id="collaboration">
-    <h2><code>tickets</code>, <code>notes</code> &amp; <code>alerts</code></h2>
-    <p>
-      Append immutable, signed review tickets, technical notes, and governance alerts directly to
-      the repository DAG—pinned to <code>policy_ref</code> and included in monotonic checkpoint
-      commitments.
-    </p>
-    <CodeBlock label="Tickets, notes, and alerts" code={collabCode} />
-  </section>
-
-  <section class="guide-section" id="explain">
-    <h2><code>explain</code> — deterministic single-call change summary</h2>
-    <p>
-      <code>bedstone explain &lt;digest-or-ref&gt;</code> (backed by pure
-      <code>explainArtifact()</code> in <code>@bedstone/core</code> and exposed as
-      <code>bedstone_explain</code> in <code>tools.json</code>) answers both
-      <em>"what does this open stage need?"</em> and <em>"what authorized this promotion?"</em> in
-      one deterministic call across local directories, offline bundles (<code>--bundle</code>), or
-      live remotes (<code>--remote</code>). It resolves mutable refs once, distinguishes the
-      stage's pinned <code>stagePolicy</code> from the active <code>evaluatedPolicy</code>, returns
-      bounded RFC 6901 JSON Pointer diffs or unified text patches, reports structured
-      <code>gates</code>, <code>nextActions</code>, and <code>evidenceGaps</code> (including
-      <code>target_unavailable</code> for signed rejections whose target stage was garbage-collected),
-      and renders the human terminal view strictly from the same <code>schemaVersion: 1</code> JSON
-      contract. Live promotion failures with <code>QuorumNotMet</code> also carry structured
-      <code>stageDigest</code>, <code>evaluatedPolicy</code>, <code>unmetGates</code>, and
-      <code>nextActions</code> directly on the error.
-    </p>
-    <CodeBlock label="Single-call deterministic explain" code={explainCode} />
-  </section>
-
-  <section class="guide-section" id="inspection">
-    <h2><code>inspect</code>, <code>log</code>, <code>diff</code> &amp; <code>files</code></h2>
-    <p>
-      <code>bedstone inspect</code> reports repository identity, all committed <code>refs</code>
-      heads (matching <code>GET /refs</code> in remote mode), active policy summary, and projection
-      counts. <code>files</code> mirrors <code>GET /files</code> with <code>--prefix</code>,
-      <code>--inline</code>, <code>--limit</code>, and <code>--cursor</code> pagination.
+    <CodeBlock label="Explain, blame, and browse" code={explainCode} />
+    <p style="margin-top: 20px;">
+      <code>explain</code> uses the current time for an open stage. Pass <code>--as-of-ms</code> to
+      get a result that anyone can reproduce later.
     </p>
   </section>
 
   <section class="guide-section" id="export-verify">
-    <h2><code>export</code> &amp; strictly offline <code>verify</code></h2>
+    <h2><code>export</code>, <code>sync</code> &amp; <code>verify</code></h2>
     <p>
-      <code>bedstone verify</code> is guaranteed zero-network: it verifies local directories,
-      exported NDJSON files, or <code>-</code> stdin pipes from <code>inception</code> through
-      V0–V7. Whenever <code>activePolicy.checkpointPolicy</code> is configured, <code>verify</code>
-      requires a valid checkpoint automatically (unless <code>--allow-missing-checkpoint</code> is
-      explicitly passed) and updates <code>--pin-file</code> atomically only after
-      <code>verifyStateExtendsPin</code> succeeds.
+      <code>verify</code> never uses the network. It fails on any invalid artifact, and reports how
+      far outside evidence shows that the log is complete.
     </p>
-    <CodeBlock label="Inspect, export, and offline verify with checkpoint pinning" code={inspectVerifyCode} />
+    <CodeBlock label="Export and verify" code={exportCode} />
+    <p style="margin-top: 20px;">
+      <code>--require-checkpoint --pin-file &lt;file&gt;</code> also checks the signed checkpoint and
+      refuses a history that does not continue from the last one you accepted. When the policy
+      defines checkpoints, <code>verify</code> refuses a bundle without one unless you pass
+      <code>--allow-missing-checkpoint</code>.
+    </p>
+  </section>
+
+  <section class="guide-section" id="hosts">
+    <h2>Working with a host</h2>
+    <p>
+      Before each write, the CLI verifies the log and checks the new artifact against it. Your
+      private key never leaves the machine.
+    </p>
+    <CodeBlock label="Use a remote repository" code={hostCode} />
+    <ul>
+      <li>Reads print the host's answer. Add <code>--verify-remote</code> or <code>--expected-id</code> to compute it from a log that the CLI has verified.</li>
+      <li><code>sync</code> keeps a copy that you read from. To write, use <code>--remote</code> and sync again.</li>
+      <li><code>telemetry</code>, <code>repos</code>, and <code>checkpoint</code> read from the host. <code>erase</code> removes a repository from it for good, and asks you to repeat the repository ID with <code>--confirm</code>.</li>
+      <li>Query parameters in the URL are sent with every request and hidden in error messages. That is how the CLI works through a <a href="/deploy/rivet/#cli">Rivet gateway</a>.</li>
+    </ul>
+  </section>
+
+  <section class="guide-section" id="programmatic">
+    <h2>Use from Node</h2>
+    <p>
+      <code>runCli</code> runs a command in the same process. To work with repositories directly, use
+      <a href="/core/"><code>@bedstone/core</code></a>.
+    </p>
+    <CodeBlock label="Run a command from code" code={programmaticCode} />
   </section>
 
   <div class="guide-next">
     <a href="/deploy/">Next: Self-hosting on Cloudflare →</a>
-    <a href="/schemas/">Browse tool schemas →</a>
-    <a href="/architecture/">Back to Storage &amp; HTTP API →</a>
+    <a href="/core/">Core library →</a>
+    <a href="/protocol/">Protocol &amp; verification →</a>
   </div>
 </GuideLayout>

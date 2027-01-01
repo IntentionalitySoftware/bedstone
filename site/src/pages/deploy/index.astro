@@ -1,0 +1,271 @@
+---
+import GuideLayout from "../../layouts/GuideLayout.astro";
+import CodeBlock from "../../components/CodeBlock.astro";
+import NpmNotice from "../../components/NpmNotice.astro";
+
+const toc = [
+  { id: "prerequisites", label: "Prerequisites" },
+  { id: "wrangler-config", label: "Worker & wrangler.toml" },
+  { id: "deploy-steps", label: "Secrets & deploy" },
+  { id: "tokens", label: "Issue access tokens" },
+  { id: "live-walkthrough", label: "Create a repository" },
+  { id: "checkpoints", label: "Signed checkpoints" },
+  { id: "bindings-secrets", label: "All settings" },
+  { id: "operations", label: "Running it" },
+];
+
+const installCode = String.raw`mkdir bedstone-host && cd bedstone-host
+npm init -y && npm pkg set type=module
+npm install @bedstone/cloudflare @bedstone/core
+npm install --save-dev wrangler`;
+
+const workerEntry = `export { BedstoneDO, default } from "@bedstone/cloudflare/worker";`;
+
+const wranglerToml = `name = "bedstone"
+main = "src/worker.ts"
+compatibility_date = "2025-05-01"
+compatibility_flags = ["webcrypto_modern_algorithms"]  # required
+
+[[durable_objects.bindings]]
+name = "BEDSTONE_DO"
+class_name = "BedstoneDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["BedstoneDO"]
+
+[[r2_buckets]]
+binding = "BEDSTONE_BLOBS"
+bucket_name = "bedstone-blobs"
+
+# Optional: a message for each accepted artifact
+# [[queues.producers]]
+# binding = "BEDSTONE_EVENTS"
+# queue = "bedstone-events"`;
+
+const provisionCommands = String.raw`# 1. Create the bucket for files over 256 KiB
+npx wrangler r2 bucket create bedstone-blobs
+
+# 2. Make the secret that access tokens are signed with, and keep a copy for issuing them
+export BEDSTONE_TOKEN_HMAC_SECRET="$(openssl rand -hex 32)"
+
+# 3. Deploy, then store the secret
+npx wrangler deploy
+printf '%s' "$BEDSTONE_TOKEN_HMAC_SECRET" | npx wrangler secret put BEDSTONE_TOKEN_HMAC_SECRET
+
+# 4. All five key types should be true
+curl -sS https://bedstone.<subdomain>.workers.dev/health`;
+
+const tokenScript = `// token.mjs: node token.mjs <repo> <scope>...
+import { issueTokenHs256 } from "@bedstone/cloudflare/tokens";
+
+const [repoKey, ...scopes] = process.argv.slice(2);
+const issuedAt = Date.now();
+const claims = { repoKey, subject: "operator", scopes, issuedAt, expiresAt: issuedAt + 3_600_000 };
+console.log(await issueTokenHs256(claims, process.env.BEDSTONE_TOKEN_HMAC_SECRET));`;
+
+const liveWalkthrough = String.raw`export REPO_URL="https://bedstone.<subdomain>.workers.dev/repos/demo"
+export BEDSTONE_TOKEN="$(node token.mjs demo read stage approve record promote)"
+
+# 1. Create the repository on the host. The founding key stays in .bedstone/keys/.
+mkdir -p workspace/config && echo '{ "maxConcurrency": 16 }' > workspace/config/limits.json
+bedstone init --remote "$REPO_URL" --initial-dir workspace --rp-id example.com
+
+# 2. Register an agent key, propose a change with it, and land it
+bedstone policy admit agent --roles stage --generate --remote "$REPO_URL"
+echo '{ "maxConcurrency": 32 }' > workspace/config/limits.json
+STAGE=$(bedstone stage --from workspace --key agent --summary "Raise the limit" \
+  --remote "$REPO_URL" --json | jq -r .digest)
+bedstone explain "$STAGE" --remote "$REPO_URL"
+bedstone promote "$STAGE" --remote "$REPO_URL"
+
+# 3. Export it and verify it without the host
+bedstone export --remote "$REPO_URL" --out demo.ndjson
+bedstone verify demo.ndjson`;
+
+const checkpointWalkthrough = String.raw`# 1. Create a key for the host and give it to the Worker as a secret
+bedstone keygen host --out host-key.json
+jq -c '[{ keyId: .id, type, privateKey }]' host-key.json \
+  | npx wrangler secret put BEDSTONE_CHECKPOINT_KEYS
+
+# 2. Register the public half, and let it sign checkpoints
+bedstone policy admit host --public-key host-key.json --roles observer --remote "$REPO_URL"
+bedstone policy set --checkpoint-keys host --remote "$REPO_URL"
+
+# 3. The host now signs a checkpoint after each change, at most once a second
+bedstone checkpoint --remote "$REPO_URL"
+
+# 4. Verify with it, and remember it for next time
+bedstone export --remote "$REPO_URL" --out demo.ndjson
+bedstone verify demo.ndjson --require-checkpoint --pin-file demo.pin.json`;
+
+const limitsCode = `[vars]
+BEDSTONE_RESOURCE_LIMITS = '{"maxOpenStagesPerRepo":500,"inlineBlobMaxBytes":131072}'
+BEDSTONE_EDGE_BLOB_CACHE = "true"`;
+---
+
+<GuideLayout
+  title="Self-Hosting on Cloudflare — Bedstone"
+  heading="Self-hosting on Cloudflare"
+  description="Run @bedstone/cloudflare in your own account: one SQLite Durable Object for each repository, large files in R2, scoped access tokens, and optional signed checkpoints."
+  currentPath="/deploy/"
+  toc={toc}
+>
+  <section class="guide-section" id="prerequisites">
+    <h2>Prerequisites</h2>
+    <ul>
+      <li>A Cloudflare account with Workers and R2 enabled.</li>
+      <li>Node.js 24.7 or later, and the <code>bedstone</code> command from the <a href="/quickstart/#install">quickstart</a>.</li>
+      <li>A current version of Wrangler. ML-DSA-65 needs <code>workerd</code> 1.20260929.1 or later, and an older one does not start with the required flag.</li>
+    </ul>
+    <p style="margin-top: 16px;">
+      To try Bedstone first, use the <a href="/quickstart/">local quickstart</a>. It needs no account.
+    </p>
+  </section>
+
+  <section class="guide-section" id="wrangler-config">
+    <h2>Worker and <code>wrangler.toml</code></h2>
+    <CodeBlock label="Create the project" code={installCode} />
+    <NpmNotice packages={["cloudflare", "core"]} />
+    <CodeBlock label="src/worker.ts" code={workerEntry} />
+    <CodeBlock label="wrangler.toml" code={wranglerToml} />
+    <div class="guide-callout">
+      <strong>The <code>webcrypto_modern_algorithms</code> flag is required</strong>
+      <p>
+        Workers verify ML-DSA-65, the default key type, only with this flag. Without it the host
+        still runs, reports <code>"ml-dsa-65": false</code> at <code>/health</code>, and refuses
+        artifacts that need the key type with <code>UnsupportedAlgorithm</code> (501).
+      </p>
+    </div>
+  </section>
+
+  <section class="guide-section" id="deploy-steps">
+    <h2>Secrets and deploy</h2>
+    <p>
+      The token secret needs at least 32 bytes. Until it is set, every route except
+      <code>/health</code> refuses requests.
+    </p>
+    <CodeBlock label="Provision and deploy" code={provisionCommands} />
+  </section>
+
+  <section class="guide-section" id="tokens">
+    <h2>Issue access tokens</h2>
+    <p>
+      Every route except <code>GET /health</code> needs a bearer token. The Worker checks it before
+      it opens a Durable Object, so strangers cannot create databases. A token is for one
+      repository and lists its scopes one by one:
+    </p>
+    <CodeBlock label="token.mjs" code={tokenScript} />
+    <p style="margin-top: 20px;">
+      Give each caller only what it needs, for example <code>read stage</code> for an agent. A token
+      can also be confined to refs and paths. <a href="/architecture/#access-tokens">Access tokens</a>
+      lists every scope.
+    </p>
+  </section>
+
+  <section class="guide-section" id="live-walkthrough">
+    <h2>Create a repository and use it</h2>
+    <p>
+      The CLI signs on your machine, uploads the files, and submits the artifacts. Run this in the
+      host project, where <code>token.mjs</code> is, with the secret still in your shell:
+    </p>
+    <CodeBlock label="From an empty host to a verified bundle" code={liveWalkthrough} />
+  </section>
+
+  <section class="guide-section" id="checkpoints">
+    <h2>Signed checkpoints</h2>
+    <p>
+      A checkpoint is a signed statement about the whole state of a repository. Consumers use it to
+      detect missing, reordered, or rolled back history. The host can sign them for you:
+    </p>
+    <CodeBlock label="Let the host sign checkpoints" code={checkpointWalkthrough} />
+    <div class="guide-callout">
+      <strong>A host that signs alone cannot prove itself honest</strong>
+      <p>
+        With only the host's key, a checkpoint protects against everyone except the host. Add a key
+        that someone else holds to <code>--checkpoint-keys</code> and raise
+        <code>--checkpoint-k</code> to cover that case too. The host then no longer signs on its
+        own. See <a href="/security/#checkpoint-boundary">what each setup guarantees</a>.
+      </p>
+    </div>
+  </section>
+
+  <section class="guide-section" id="bindings-secrets">
+    <h2>All settings</h2>
+    <div class="guide-table-wrap">
+      <table class="guide-table">
+        <thead>
+          <tr>
+            <th>Name</th>
+            <th>Kind</th>
+            <th>Purpose</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>BEDSTONE_DO</code></td>
+            <td>Binding, required</td>
+            <td>The Durable Object namespace of <code>BedstoneDO</code></td>
+          </tr>
+          <tr>
+            <td><code>BEDSTONE_BLOBS</code></td>
+            <td>Binding, required</td>
+            <td>R2 bucket for files over <code>inlineBlobMaxBytes</code></td>
+          </tr>
+          <tr>
+            <td><code>BEDSTONE_TOKEN_HMAC_SECRET</code></td>
+            <td>Secret</td>
+            <td>Signs and checks <code>hs256</code> tokens. With it, the host also serves <code>POST /tokens</code>.</td>
+          </tr>
+          <tr>
+            <td><code>BEDSTONE_TOKEN_ED25519_PUBLIC_KEY</code></td>
+            <td>Variable</td>
+            <td>Checks <code>ed25519</code> tokens, in base64url. The private key stays with whoever issues them.</td>
+          </tr>
+          <tr>
+            <td><code>BEDSTONE_CHECKPOINT_KEYS</code></td>
+            <td>Secret</td>
+            <td>JSON array of <code>&#123; keyId, type, privateKey, companionPrivateKey? &#125;</code>. The host signs when these keys meet the policy's checkpoint quorum.</td>
+          </tr>
+          <tr>
+            <td><code>BEDSTONE_RESOURCE_LIMITS</code></td>
+            <td>Variable</td>
+            <td>JSON object of <a href="/architecture/#resource-budgets">budgets</a>. A malformed value makes every route except <code>/health</code> answer 500.</td>
+          </tr>
+          <tr>
+            <td><code>BEDSTONE_EDGE_BLOB_CACHE</code></td>
+            <td>Variable</td>
+            <td><code>"true"</code> keeps files from R2 in the cache of the data center. Each request is still authorized first. Off by default.</td>
+          </tr>
+          <tr>
+            <td><code>BEDSTONE_EVENTS</code></td>
+            <td>Binding</td>
+            <td>Queue that receives one <a href="/architecture/#events">event</a> for each accepted artifact</td>
+          </tr>
+          <tr>
+            <td><code>BEDSTONE_RATE_LIMITER</code></td>
+            <td>Binding</td>
+            <td>Rate limiting binding, asked once for each authenticated request except <code>POST /artifacts</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <CodeBlock label="wrangler.toml: optional variables" code={limitsCode} />
+  </section>
+
+  <section class="guide-section" id="operations">
+    <h2>Running it</h2>
+    <ul>
+      <li><strong>Names:</strong> a repository lives at <code>/repos/&lt;name&gt;/</code>, where the name is its ID or an alias of lowercase letters, digits, and hyphens. It answers only to the name it was created with.</li>
+      <li><strong>Cleanup:</strong> expired stages that nothing permanent refers to are collected on a schedule. No fingerprint changes.</li>
+      <li><strong>Repair:</strong> <code>POST /verify-and-rebuild</code> verifies the log and rebuilds every derived table and the search index from it.</li>
+      <li><strong>Erasure:</strong> <code>POST /erase</code> removes a repository from this host for good. Cloudflare keeps point-in-time recovery data of a Durable Object for up to 30 days, and the host cannot clear it.</li>
+    </ul>
+  </section>
+
+  <div class="guide-next">
+    <a href="/architecture/">Next: Storage &amp; HTTP API →</a>
+    <a href="/deploy/rivet/">Self-host on Rivet instead →</a>
+    <a href="/security/">Security &amp; threat model →</a>
+  </div>
+</GuideLayout>

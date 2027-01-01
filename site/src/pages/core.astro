@@ -1,0 +1,365 @@
+---
+import GuideLayout from "../layouts/GuideLayout.astro";
+import CodeBlock from "../components/CodeBlock.astro";
+import NpmNotice from "../components/NpmNotice.astro";
+
+const toc = [
+  { id: "install", label: "Install" },
+  { id: "create", label: "Create & verify" },
+  { id: "accept", label: "Accept new artifacts" },
+  { id: "read", label: "Read & explain" },
+  { id: "sync", label: "Keep a replica in sync" },
+  { id: "integrate", label: "Integrate stages" },
+  { id: "runtimes", label: "Runtimes & key types" },
+  { id: "passkeys", label: "Passkeys & hardware keys" },
+  { id: "errors", label: "Errors are values" },
+  { id: "exports", label: "What is in the package" },
+];
+
+const installCode = `npm install @bedstone/core`;
+
+const createCode = `import {
+  createSigner, digestJson, encodeBundle, generateKeyPair, sha256Hex,
+  signManifest, utf8Encode, verifyBundle, verifyRepository,
+} from "@bedstone/core";
+
+function must(result) {
+  if (!result.ok) throw new Error(result.error.code + ": " + result.error.message);
+  return result.value;
+}
+
+const founder = must(await generateKeyPair("ml-dsa-65"));
+const readme = utf8Encode("# Hello\\n");
+const sha256 = await sha256Hex(readme);
+const tree = { "README.md": { sha256, size: readme.length, mode: "100644" } };
+
+// The first artifact. Its digest is the ID of the repository.
+const inception = must(await signManifest({
+  version: "0.3",
+  kind: "inception",
+  signedAt: Date.now(),
+  signers: [{ keyId: "founder" }],
+  rpId: "example.com",
+  allowedOrigins: ["https://example.com"],
+  policy: {
+    keys: {
+      founder: {
+        id: "founder",
+        type: "ml-dsa-65",
+        publicKey: founder.publicKey,
+        roles: ["promoter", "steward"],
+      },
+    },
+    promotionQuorum: { k: 1 },
+  },
+  tree,
+  treeDigest: must(await digestJson(tree)),
+}, [createSigner(founder)]));
+
+const state = must(await verifyRepository([{ artifact: inception.artifact }]));
+
+// Write a bundle, and verify it as someone who knows only the repository ID would
+const logId = crypto.randomUUID().replaceAll("-", "");
+const blobs = new Map([[sha256, readme]]);
+const bundle = must(await encodeBundle(state, { logId, blobs }));
+const { result } = must(await verifyBundle(bundle, { expectedId: state.repoId, verifyBlobs: true }));
+console.log(result.repoId, result.fingerprint.stateFingerprint);`;
+
+const acceptCode = `import { appendArtifact, treeDeltaBetween, verifyCandidate } from "@bedstone/core";
+
+const guide = utf8Encode("# Guide\\n");
+const guideFile = { sha256: await sha256Hex(guide), size: guide.length, mode: "100644" };
+const proposed = { ...tree, "docs/guide.md": guideFile };
+blobs.set(guideFile.sha256, guide);
+
+const stage = must(await signManifest({
+  version: "0.3",
+  kind: "stage",
+  repoId: state.repoId,
+  policyRef: state.activePolicyDigest,
+  signedAt: Date.now(),
+  signers: [{ keyId: "founder" }],
+  targetRef: "main",
+  refMode: "tree",
+  baseCommit: state.getRef("main").head,
+  treeDelta: treeDeltaBetween(tree, proposed), // only what changed
+  treeDigest: must(await digestJson(proposed)), // covers the whole tree
+  summary: "Add a guide",
+}, [createSigner(founder)]));
+
+// Check it against the log and the clock, then add it
+const accepted = must(await verifyCandidate(state, stage.artifact, { nowMs: Date.now(), blobs }));
+const next = await appendArtifact(state, accepted, 2);`;
+
+const readCode = `import { blame, evaluateStageGates, explainArtifact, timeline } from "@bedstone/core";
+
+const asOfMs = Date.now();
+const explained = must(await explainArtifact({
+  state: next, subject: { digest: stage.digest }, asOfMs, source: "local", blobs,
+}));
+console.log(explained.status); // ready_to_promote
+console.log(explained.changes, explained.nextActions);
+
+const gates = must(evaluateStageGates(next, stage.digest, asOfMs));
+const newest = must(timeline(next, { order: "desc", limit: 20 }));
+const origin = must(blame(next, { ref: "main" }, "README.md"));`;
+
+const syncCode = `import { applyDelta, stateFingerprintAt } from "@bedstone/core";
+
+// The replica holds what the full bundle brought: position 1
+const first = must(await verifyBundle(bundle, { expectedId: state.repoId }));
+const replica = { state: first.state, cursor: { logId: first.result.logId, seq: first.result.toSeq } };
+
+// The exporter cuts what follows that position
+const base = must(await stateFingerprintAt(next, 1));
+const delta = must(await encodeBundle(next, {
+  logId, sinceSeq: 1, baseStateFingerprint: base.stateFingerprint, blobs,
+}));
+
+// The replica verifies it. Nothing changes unless every step passes.
+const applied = must(await applyDelta(replica, delta));
+console.log(applied.result.appliedCount, applied.replica.cursor);`;
+
+const integrateCode = `import { buildIntegrateInput, buildIntegratedStage, disjointPaths } from "@bedstone/core";
+
+const input = must(buildIntegrateInput(next, "main", [stage.digest], blobs));
+const merged = must(await disjointPaths.integrate(input));
+console.log(merged.sourceStages, merged.conflicts);
+
+// An unsigned stage on the current head. Add signers and sign it like any other.
+const draft = must(await buildIntegratedStage(next, "main", merged, {
+  signedAt: Date.now(),
+  summary: "Integrate the guide",
+}));`;
+
+const providerCode = `import { detectKeyTypeSupport, setCryptoProvider } from "@bedstone/core";
+
+const support = await detectKeyTypeSupport();
+if (!support["ml-dsa-65"]) {
+  setCryptoProvider({
+    verify(keyType, publicKey, signature, message) {
+      if (keyType !== "ml-dsa-65") return undefined; // not handled here
+      return myMlDsa65.verify(publicKey, signature, message); // your library
+    },
+  });
+}`;
+
+const passkeyCode = `import { bytesToBase64Url, webauthnChallenge } from "@bedstone/core";
+
+// In the browser. digest is the digest of the draft, computed on this page.
+const { bytes } = must(webauthnChallenge(digest));
+const assertion = await navigator.credentials.get({
+  publicKey: {
+    challenge: bytes,
+    rpId: "example.com",
+    userVerification: "required",
+    allowCredentials: [{ type: "public-key", id: credentialId }],
+  },
+});
+
+const encode = (buffer) => bytesToBase64Url(new Uint8Array(buffer));
+const signature = {
+  type: "webauthn-es256",
+  sig: encode(assertion.response.signature), // DER, as the authenticator made it
+  authenticatorData: encode(assertion.response.authenticatorData),
+  clientDataJson: encode(assertion.response.clientDataJSON),
+};
+
+// Save this for: bedstone submit draft.json --signature-file passkey.sig.json
+const file = JSON.stringify({ keyId: "release-officer", digest, signature });`;
+
+const errorsCode = `import { errorClass, errorHttpStatus } from "@bedstone/core";
+
+const outcome = await verifyBundle(bundle, { requireCheckpoint: true });
+if (!outcome.ok) {
+  const { code } = outcome.error;
+  console.log(code, errorClass(code), errorHttpStatus(code));
+  // CheckpointRequired evidence_missing 424
+}`;
+
+const areas = [
+  ["Verify history, offline", "verifyRepository, verifyBundle, verifyCheckpoint"],
+  ["Accept a new artifact", "verifyCandidate, appendArtifact"],
+  ["Bundles and sync", "encodeBundle, encodeBundleLines, decodeBundle, applyDelta"],
+  ["Fingerprints and checkpoints", "computeStateFingerprint, stateFingerprintAt, stateAt, buildCheckpoint"],
+  ["Read", "explainArtifact, timeline, annotations, resolveTree, diff, changes, blame, logEntries, evaluateStageGates, policyMatchesSource"],
+  ["Trees and integration", "treeDeltaBetween, buildIntegrateInput, disjointPaths, buildIntegratedStage"],
+  ["Sign", "generateKeyPair, createSigner, signManifest, webauthnChallenge, ecdsaDerToP1363, ecdsaP1363ToDer"],
+  ["Runtime support", "detectKeyTypeSupport, setCryptoProvider"],
+] as const;
+---
+
+<GuideLayout
+  title="Core Library — Bedstone"
+  heading="Core library"
+  description="@bedstone/core is the protocol in TypeScript: sign, verify, explain, and sync repositories without a host and without runtime dependencies."
+  currentPath="/core/"
+  toc={toc}
+>
+  <section class="guide-section" id="install">
+    <h2>Install</h2>
+    <p>
+      The package is strict ESM TypeScript on standard WebCrypto. It has no dependencies, no clock,
+      and no I/O: you pass in the time and the file contents, and get a value back. The CLI and both
+      hosts are built on it.
+    </p>
+    <CodeBlock label="Terminal" code={installCode} />
+    <NpmNotice packages={["core"]} />
+  </section>
+
+  <section class="guide-section" id="create">
+    <h2>Create and verify a repository</h2>
+    <p>
+      The samples on this page are JavaScript modules and continue from one another.
+      <code>must</code> is a small helper that throws on a failed result.
+    </p>
+    <CodeBlock label="create.mjs" code={createCode} />
+    <p style="margin-top: 20px;">
+      <code>signers</code> is part of what gets signed. Decide who signs before anyone does, because
+      a changed list is a different artifact.
+    </p>
+  </section>
+
+  <section class="guide-section" id="accept">
+    <h2>Accept new artifacts</h2>
+    <p>
+      <code>verifyRepository</code> replays history and never reads a clock. A host that decides
+      whether to accept one new artifact calls <code>verifyCandidate</code> with its current time.
+      Everything it accepts also verifies offline.
+    </p>
+    <CodeBlock label="Propose a file and accept the stage" code={acceptCode} />
+    <p style="margin-top: 20px;">
+      <code>appendArtifact</code> updates the state you give it. It trusts that the artifact was
+      checked, so always pass it the result of <code>verifyCandidate</code>. Its last argument is
+      the artifact's position in the log.
+    </p>
+  </section>
+
+  <section class="guide-section" id="read">
+    <h2>Read and explain</h2>
+    <p>
+      Reads are pure functions of a verified state. <code>explainArtifact</code> gathers the most in
+      one call: status, changes, gates, and the possible next steps. It takes the time as an input,
+      so anyone can reproduce the answer.
+    </p>
+    <CodeBlock label="Ask about the stage" code={readCode} />
+  </section>
+
+  <section class="guide-section" id="sync">
+    <h2>Keep a replica in sync</h2>
+    <p>
+      A replica's cursor is the pair <code>(logId, seq)</code>: which numbering of the log, and how
+      far. A delta bundle carries what follows, together with any earlier open stage that the new
+      artifacts depend on.
+    </p>
+    <CodeBlock label="Cut a delta and apply it" code={syncCode} />
+    <p style="margin-top: 20px;">
+      <code>CursorStale</code> means the delta does not continue from this replica. Fetch a full
+      bundle then. Both functions accept a stream of bytes, and pass
+      <code>requireCheckpoint: true</code> when the repository has signed checkpoints.
+    </p>
+  </section>
+
+  <section class="guide-section" id="integrate">
+    <h2>Integrate stages</h2>
+    <p>
+      An <code>Integrator</code> turns several stages into one tree. It runs in your code and never
+      holds a key, and the verifier never runs it. Core ships <code>disjointPaths</code>, which
+      combines stages that changed different files.
+    </p>
+    <CodeBlock label="Merge onto the current head" code={integrateCode} />
+  </section>
+
+  <section class="guide-section" id="runtimes">
+    <h2>Runtimes and key types</h2>
+    <p>
+      Core uses the WebCrypto of its runtime. Ask at startup what that supports:
+    </p>
+    <div class="guide-table-wrap">
+      <table class="guide-table">
+        <thead>
+          <tr>
+            <th>Runtime</th>
+            <th>ML-DSA-65</th>
+            <th>P-384, P-256, Ed25519, passkeys</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>Node.js 24.7+</td><td>Yes. Node prints an <code>ExperimentalWarning</code>.</td><td>Yes</td></tr>
+          <tr><td>Bun 1.4.4</td><td>Yes</td><td>Yes</td></tr>
+          <tr><td>Cloudflare Workers</td><td>With the <code>webcrypto_modern_algorithms</code> flag</td><td>Yes</td></tr>
+          <tr><td>Browsers</td><td>Where missing, through a verifier that you supply</td><td>Check with <code>detectKeyTypeSupport()</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <CodeBlock label="Supply ML-DSA-65 verification where it is missing" code={providerCode} />
+    <p style="margin-top: 20px;">
+      WebCrypto always comes first. Your provider is asked only for what WebCrypto cannot do, and it
+      decides whether those signatures are valid, so use one you trust. Without a provider, core
+      returns <code>UnsupportedAlgorithm</code>. It never reports such a signature as invalid.
+    </p>
+  </section>
+
+  <section class="guide-section" id="passkeys">
+    <h2>Passkeys and hardware keys</h2>
+    <p>
+      Register a passkey in the policy as type <code>webauthn-es256</code>, with its P-256 public key
+      as an uncompressed point in base64url. To sign, use the artifact's digest as the WebAuthn
+      challenge:
+    </p>
+    <CodeBlock label="Sign a draft with a passkey" code={passkeyCode} />
+    <p style="margin-top: 20px;">
+      The origin of the page must be in the repository's <code>allowedOrigins</code>. For P-256 and
+      P-384 keys in an HSM or a secure enclave, convert the DER signature with
+      <code>ecdsaDerToP1363</code> first. Passkeys are the one type that keeps DER.
+    </p>
+  </section>
+
+  <section class="guide-section" id="errors">
+    <h2>Errors are values</h2>
+    <p>
+      An expected failure is <code>&#123; ok: false, error &#125;</code> with a stable
+      <code>code</code>. Core throws only on a fault in the program or the runtime.
+    </p>
+    <CodeBlock label="Tell a rejection from missing evidence" code={errorsCode} />
+    <p style="margin-top: 20px;">
+      The classes matter. <code>protocol_rejection</code> means the artifact is invalid everywhere.
+      <code>evidence_missing</code> means the verifier could not decide yet. All codes are in the
+      <a href="/schemas/#error-codes">error reference</a>.
+    </p>
+  </section>
+
+  <section class="guide-section" id="exports">
+    <h2>What is in the package</h2>
+    <div class="guide-table-wrap">
+      <table class="guide-table">
+        <thead>
+          <tr>
+            <th>Area</th>
+            <th>Exports</th>
+          </tr>
+        </thead>
+        <tbody>
+          {areas.map(([area, names]) => (
+            <tr>
+              <td>{area}</td>
+              <td>
+                {names.split(", ").map((name, i) => (<>{i > 0 && ", "}<code>{name}</code></>))}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+    <p style="margin-top: 20px;">
+      <code>@bedstone/core/tools.json</code> holds <a href="/schemas/">JSON Schemas</a> for the
+      operations, the artifacts, and every result.
+    </p>
+  </section>
+
+  <div class="guide-next">
+    <a href="/protocol/">Next: Protocol &amp; verification →</a>
+    <a href="/schemas/">Schemas &amp; tool catalog →</a>
+    <a href="/conformance/">Conformance &amp; testing →</a>
+  </div>
+</GuideLayout>

@@ -1,0 +1,196 @@
+---
+import GuideLayout from "../layouts/GuideLayout.astro";
+import CodeBlock from "../components/CodeBlock.astro";
+import { VECTOR_CATEGORIES, VECTOR_COUNT } from "../data/conformance";
+import { GITHUB_URL, SPEC_URL } from "../lib/nav";
+
+const toc = [
+  { id: "promise", label: "The promise" },
+  { id: "suite", label: "The conformance suite" },
+  { id: "rust-verifier", label: "The Rust verifier" },
+  { id: "fuzzing", label: "Differential fuzzing" },
+  { id: "model-checking", label: "Model checking" },
+  { id: "limits", label: "What this does not show" },
+  { id: "implement", label: "Write your own verifier" },
+];
+
+const CATEGORY_MEANINGS: Readonly<Record<string, string>> = {
+  verify: "A full bundle verifies, or fails with one exact error code",
+  crypto: "Single signatures of all five key types, including malformed ones",
+  explain: "Complete explain results",
+  gates: "Approval gates of a stage at a given time",
+  sync: "A delta applies to a replica, or is refused",
+  checkpoint: "Checkpoints, pins, and the chain between them",
+  blame: "Who introduced a file or log entry",
+  durable: "What is permanent, in which order, before and after collection",
+  timeline: "Filters, order, and paging",
+  fingerprint: "State fingerprints, now and at earlier positions",
+  accept: "Live acceptance of one new artifact at a given time",
+  diff: "File differences",
+  promote_error: "Why a promotion is refused, with its details",
+  changes: "Differences inside files",
+  policy_source: "Whether a policy matches the one it was copied from",
+  export: "The exact text of a delta bundle",
+};
+
+const categories = VECTOR_CATEGORIES.map(([category, count]) => {
+  const meaning = CATEGORY_MEANINGS[category];
+  if (meaning === undefined) throw new Error(`Describe the vector category ${category} in src/pages/conformance.astro`);
+  return { category, count, meaning };
+});
+
+const vectorExample = `{
+  "id": "…",
+  "category": "verify",
+  "description": "…",
+  "fixture": "fixtures/….ndjson",
+  "input": {},
+  "expected": { "ok": false, "errorCode": "KeyRevoked" }
+}`;
+
+const runSuite = String.raw`# In a checkout of the repository, after pnpm install && pnpm build
+pnpm test:conformance                                   # TypeScript on Node
+bun packages/core/scripts/run-conformance.mjs           # TypeScript on Bun
+pnpm test:cloudflare                                    # the Worker host in workerd
+cargo test --locked --manifest-path reference/rust-verifier/Cargo.toml   # Rust`;
+
+const runRust = String.raw`cd reference/rust-verifier
+cargo build --release
+./target/release/bedstone-verifier eval verify --bundle ~/repo.ndjson --input '{}'`;
+
+const runFuzzer = String.raw`cargo build --locked --release --manifest-path reference/rust-verifier/Cargo.toml
+node --no-warnings packages/core/scripts/differential-fuzz.mjs --scenarios 5000`;
+---
+
+<GuideLayout
+  title="Conformance & Testing — Bedstone"
+  heading="Conformance & testing"
+  description="How we check that independent implementations reach the same conclusions: a public vector suite, a second verifier in Rust, differential fuzzing, and model checking."
+  currentPath="/conformance/"
+  toc={toc}
+>
+  <section class="guide-section" id="promise">
+    <h2>The promise</h2>
+    <p>
+      Two implementations that get the same log, files, trust anchors, and inputs must reach the same
+      conclusions: which artifacts are valid, which error a bad one gets, the state fingerprint, and
+      every structured result, byte for byte. Offline verification is worth little if the answer
+      depends on whose verifier you run.
+    </p>
+  </section>
+
+  <section class="guide-section" id="suite">
+    <h2>The conformance suite</h2>
+    <p>
+      <a href={GITHUB_URL + "/tree/main/conformance/v0.3"} target="_blank" rel="noreferrer"><code>conformance/v0.3/</code></a>
+      holds <strong>{VECTOR_COUNT} test vectors</strong> that any language can read. The
+      specification is the authority: when an implementation and a vector disagree, the text decides.
+    </p>
+    <CodeBlock label="A vector" code={vectorExample} />
+    <div class="guide-table-wrap">
+      <table class="guide-table">
+        <thead>
+          <tr>
+            <th>Category</th>
+            <th>Vectors</th>
+            <th>Checks</th>
+          </tr>
+        </thead>
+        <tbody>
+          {categories.map(({ category, count, meaning }) => (
+            <tr>
+              <td><code>{category}</code></td>
+              <td>{count}</td>
+              <td>{meaning}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+    <p style="margin-top: 20px;">
+      Every vector passes in four environments on each CI run: Node.js 24, Bun 1.4.4, Cloudflare's
+      <code>workerd</code>, and Rust. Node and Bun must also print identical bytes. No vector reads a
+      clock, because time is always an input.
+    </p>
+    <CodeBlock label="Run it" code={runSuite} />
+  </section>
+
+  <section class="guide-section" id="rust-verifier">
+    <h2>The Rust verifier</h2>
+    <p>
+      <a href={GITHUB_URL + "/tree/main/reference/rust-verifier"} target="_blank" rel="noreferrer"><code>reference/rust-verifier/</code></a>
+      was written from the specification alone and shares no code with <code>@bedstone/core</code>.
+      It forbids <code>unsafe</code> code and uses the <code>fips204</code> crate for ML-DSA-65. It
+      verifies, compares, and explains repositories and applies deltas. It does not hold keys, sign,
+      or serve anything.
+    </p>
+    <CodeBlock label="Verify a bundle with a second implementation" code={runRust} />
+  </section>
+
+  <section class="guide-section" id="fuzzing">
+    <h2>Differential fuzzing</h2>
+    <p>
+      Fixed vectors cover the cases that someone thought of. A fuzzer builds random repositories,
+      valid and damaged, and asks both implementations the same questions. A recorded run on
+      January 1, 2027 covered 2,600 repositories with 95,555 artifacts and 298,151 questions, and
+      found no disagreement and no crash.
+    </p>
+    <p>It also checks four properties of the protocol itself:</p>
+    <ul>
+      <li>Whatever a host accepts also verifies offline.</li>
+      <li>Collecting stages changes no result and no fingerprint.</li>
+      <li>The order in which decisions arrive does not change a gate.</li>
+      <li>A synced replica gives the same answers as its origin.</li>
+    </ul>
+    <CodeBlock label="Run the fuzzer" code={runFuzzer} />
+  </section>
+
+  <section class="guide-section" id="model-checking">
+    <h2>Model checking</h2>
+    <p>
+      Testing implementations cannot show that the rules themselves are right. We modeled approvals,
+      promotion, revocation, and collection in TLA+ and checked the models with
+      <code>everystate</code>, which explores every state within its bounds. The questions were:
+    </p>
+    <ul>
+      <li>Does a rejection hold until its key withdraws it?</li>
+      <li>Can nobody approve or land their own work where the policy forbids it?</li>
+      <li>Does revoking a key stop everything that depends on it?</li>
+      <li>Is collection invisible to every later conclusion?</li>
+      <li>Does everything that a host accepts also verify offline?</li>
+    </ul>
+    <p style="margin-top: 16px;">
+      The models found three gaps in a draft of 0.3, each with a short counterexample. One let a key
+      lose its own rejection when it was upgraded to a hybrid key. All three rules were corrected
+      before the release, and the models pass with the corrections. The
+      <a href={SPEC_URL + "#242-amendments-after-the-lock"} target="_blank" rel="noreferrer">specification lists them</a>.
+    </p>
+  </section>
+
+  <section class="guide-section" id="limits">
+    <h2>What this does not show</h2>
+    <ul>
+      <li><strong>Agreement is not proof.</strong> Both implementations could share a misreading of the specification.</li>
+      <li><strong>Model checking is bounded.</strong> The models cover a few keys, stages, and policy changes at a time, and describe the rules and not the code.</li>
+      <li><strong>The cryptography is not ours.</strong> Core relies on the WebCrypto of its runtime, and the Rust verifier on published crates.</li>
+      <li><strong>Hosts have more surface.</strong> Access control, storage, and rate limits are outside the protocol. They have their own tests, which run both hosts and compare their answers.</li>
+    </ul>
+  </section>
+
+  <section class="guide-section" id="implement">
+    <h2>Write your own verifier</h2>
+    <ol>
+      <li>Read the <a href={SPEC_URL} target="_blank" rel="noreferrer">specification</a>. Start with strict JSON, canonical form, and digests (§2).</li>
+      <li>Pass the <code>crypto</code> vectors. Check lengths and points yourself before you call a library.</li>
+      <li>Follow the check order of §7 exactly, because it decides the error code. Then pass <code>verify</code>.</li>
+      <li>Add the reads, and compare whole results in canonical form.</li>
+      <li>Run the fuzzer against the Rust verifier's <code>serve</code> protocol to find what the vectors miss.</li>
+    </ol>
+  </section>
+
+  <div class="guide-next">
+    <a href="/protocol/">Protocol &amp; verification →</a>
+    <a href="/security/">Security &amp; threat model →</a>
+    <a href="/compare/">Comparisons →</a>
+  </div>
+</GuideLayout>
