@@ -1,499 +1,269 @@
-import { appendFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { lstat, mkdir, open } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import {
+  bytesToHex,
   canonicalizeJcs,
-  decodeBundle,
-  err,
+  computeStateFingerprint,
+  isDigest,
+  namedBlobs,
   ok,
-  parseStrictCanonicalJson,
+  parseStrictJson,
   sha256Hex,
-  verifyArtifact,
+  utf8Decode,
   verifyRepository,
-  type BedstoneError,
-  type BlobStorePort,
-  type RepositoryArtifactRecord,
-  type Result,
-  type SignedArtifact,
-  type SignedCheckpoint,
-  type VerifyOptions,
-  type VerifiedRepoState,
+  type Artifact,
+  type BlobSource,
+  type CheckpointPin,
+  type LogItem,
+  type PlacedCheckpoint,
+  type RepositoryState,
+  type VerifiedEntry,
 } from "@bedstone/core";
-import type { CliIo } from "./io.js";
+import { parseJsonObject, readRegularFile, writeFileAtomic } from "./files.js";
+import { Failed, errnoOf, fail, reasonOf, type CliResult } from "./result.js";
 
-export const BEDSTONE_DIR_NAME = ".bedstone";
-export const ARTIFACTS_FILE_NAME = "artifacts.ndjson";
-export const BLOBS_DIR_NAME = "blobs";
-export const KEYS_DIR_NAME = "keys";
-export const CONFIG_FILE_NAME = "config.json";
+export const STORE_DIR = ".bedstone";
 
-export interface LocalRepoConfig {
-  readonly default_key_id?: string;
+export interface StorePaths {
+  readonly root: string;
+  /** The header of the store, then one artifact record for each line. */
+  readonly log: string;
+  readonly blobs: string;
+  readonly keys: string;
+  readonly config: string;
 }
 
-export interface LocalStorePaths {
-  readonly repoDir: string;
-  readonly bedstoneDir: string;
-  readonly artifactsPath: string;
-  readonly blobsDir: string;
-  readonly keysDir: string;
-  readonly configPath: string;
-}
-
-export function getStorePaths(dirPath: string): LocalStorePaths {
-  const abs = resolve(dirPath);
-  if (basename(abs) === BEDSTONE_DIR_NAME) {
-    return {
-      repoDir: resolve(abs, ".."),
-      bedstoneDir: abs,
-      artifactsPath: join(abs, ARTIFACTS_FILE_NAME),
-      blobsDir: join(abs, BLOBS_DIR_NAME),
-      keysDir: join(abs, KEYS_DIR_NAME),
-      configPath: join(abs, CONFIG_FILE_NAME),
-    };
-  }
-  const bedstoneDir = join(abs, BEDSTONE_DIR_NAME);
+/** `dir` is the directory that holds `.bedstone`, or `.bedstone` itself. */
+export function storePaths(dir: string): StorePaths {
+  const base = resolve(dir);
+  const root = basename(base) === STORE_DIR ? base : join(base, STORE_DIR);
   return {
-    repoDir: abs,
-    bedstoneDir,
-    artifactsPath: join(bedstoneDir, ARTIFACTS_FILE_NAME),
-    blobsDir: join(bedstoneDir, BLOBS_DIR_NAME),
-    keysDir: join(bedstoneDir, KEYS_DIR_NAME),
-    configPath: join(bedstoneDir, CONFIG_FILE_NAME),
+    root,
+    log: join(root, "log.ndjson"),
+    blobs: join(root, "blobs"),
+    keys: join(root, "keys"),
+    config: join(root, "config.json"),
   };
 }
 
-export async function resolveExistingStorePaths(
-  dirPath: string,
-): Promise<LocalStorePaths | null> {
-  const abs = resolve(dirPath);
-  // Direct .bedstone directory containing artifacts.ndjson
+/** The first line of a store. It shares a file with the log, so that a sync replaces both in one step. */
+interface StoreHeader {
+  readonly type: "store";
+  readonly version: "0.3";
+  readonly repoId: string;
+  readonly logId: string;
+  /** With `logId`, the sync cursor (§16.1). A store that numbers its own log can be ahead of it. */
+  readonly lastSeq: number;
+  /** Whether the numbering belongs to another host, so that only `sync` may add to the log. */
+  readonly mirror: boolean;
+  /** The fingerprint at the cursor of a mirror, which its next delta must start from. */
+  readonly stateFingerprint?: string;
+  readonly pinnedCheckpoint?: CheckpointPin;
+  readonly checkpoints: readonly PlacedCheckpoint[];
+}
+
+export interface OpenStore extends Pick<StoreHeader, "logId" | "lastSeq" | "mirror" | "pinnedCheckpoint" | "checkpoints"> {
+  readonly paths: StorePaths;
+  readonly state: RepositoryState;
+  readonly blobs: BlobSource;
+  /** The size of the log file when it was read. */
+  readonly logBytes: number;
+}
+
+/** Blobs in a directory, by digest. */
+class BlobDirectory implements BlobSource {
+  constructor(private readonly directory: string) {}
+
+  async get(sha256: string): Promise<Uint8Array | undefined> {
+    if (!isDigest(sha256)) return undefined;
+    const file = await readRegularFile(join(this.directory, sha256), "blob");
+    if (!file.ok) throw new Failed(file.error);
+    if (!file.value) return undefined;
+    if ((await sha256Hex(file.value.bytes)) !== sha256) {
+      throw new Failed({ code: "DigestMismatch", message: `The stored bytes of blob ${sha256} do not match it` });
+    }
+    return file.value.bytes;
+  }
+}
+
+async function ensureDirectory(path: string, mode?: number): Promise<CliResult<void>> {
   try {
-    const directInfo = await stat(join(abs, ARTIFACTS_FILE_NAME));
-    if (directInfo.isFile()) {
-      return {
-        repoDir: basename(abs) === BEDSTONE_DIR_NAME ? resolve(abs, "..") : abs,
-        bedstoneDir: abs,
-        artifactsPath: join(abs, ARTIFACTS_FILE_NAME),
-        blobsDir: join(abs, BLOBS_DIR_NAME),
-        keysDir: join(abs, KEYS_DIR_NAME),
-        configPath: join(abs, CONFIG_FILE_NAME),
-      };
-    }
-  } catch {
-    // not directly an artifacts dir
+    if ((await lstat(path)).isSymbolicLink()) return fail(`Refusing to use the store through the symlink "${path}"`);
+  } catch (cause) {
+    if (errnoOf(cause) !== "ENOENT") return fail(`Cannot inspect "${path}": ${reasonOf(cause)}`);
   }
-  const standard = getStorePaths(abs);
   try {
-    const info = await stat(standard.artifactsPath);
-    if (info.isFile()) {
-      return standard;
+    await mkdir(path, { recursive: true, ...(mode !== undefined ? { mode } : {}) });
+    return ok(undefined);
+  } catch (cause) {
+    return fail(`Cannot create the directory "${path}": ${reasonOf(cause)}`);
+  }
+}
+
+/** Creates the directories of a store where they are missing, and refuses symlinks in their place. */
+export async function ensureStoreDirectories(paths: StorePaths): Promise<CliResult<void>> {
+  for (const [path, mode] of [[paths.root], [paths.blobs], [paths.keys, 0o700]] as const) {
+    const made = await ensureDirectory(path, mode);
+    if (!made.ok) return made;
+  }
+  return ok(undefined);
+}
+
+export async function saveBlobs(paths: StorePaths, blobs: ReadonlyMap<string, Uint8Array>): Promise<CliResult<void>> {
+  for (const [sha256, bytes] of blobs) {
+    const path = join(paths.blobs, sha256);
+    const held = await readRegularFile(path, "blob");
+    if (!held.ok) return held;
+    if (held.value && (await sha256Hex(held.value.bytes)) === sha256) continue;
+    const written = await writeFileAtomic(path, bytes, { label: "blob" });
+    if (!written.ok) return written;
+  }
+  return ok(undefined);
+}
+
+function canonicalLine(record: object): string {
+  const canonical = canonicalizeJcs(record);
+  if (!canonical.ok) throw new Failed(canonical.error);
+  return `${canonical.value}\n`;
+}
+
+function artifactLine({ seq, digest, artifact }: Pick<VerifiedEntry, "seq" | "digest" | "artifact">): string {
+  return canonicalLine({ type: "artifact", seq, digest, manifest: artifact });
+}
+
+function readLog(text: string, path: string): CliResult<{ readonly header: StoreHeader; readonly items: readonly LogItem[] }> {
+  if (!text.endsWith("\n")) return fail(`The log "${path}" ends in an incomplete line`);
+  const records: Readonly<Record<string, unknown>>[] = [];
+  for (const [index, line] of text.slice(0, -1).split("\n").entries()) {
+    const parsed = parseStrictJson(line);
+    const canonical = parsed.ok ? canonicalizeJcs(parsed.value) : parsed;
+    if (!canonical.ok || canonical.value !== line) {
+      return { ok: false, error: { code: "DigestMismatch", message: `Line ${index + 1} of "${path}" is not in canonical form` } };
     }
-  } catch {
-    // not initialized
+    records.push(JSON.parse(line) as Readonly<Record<string, unknown>>);
   }
-  return null;
-}
-
-export function createFsBlobStore(blobsDir: string): BlobStorePort {
-  const SHA256_RE = /^[0-9a-f]{64}$/;
-  return {
-    async get(sha256: string): Promise<Uint8Array | null> {
-      if (!SHA256_RE.test(sha256)) {
-        return null;
-      }
-      const p = join(blobsDir, sha256);
-      try {
-        const buf = await readFile(p);
-        return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-      } catch {
-        return null;
-      }
-    },
-    async put(sha256: string, bytes: Uint8Array): Promise<void> {
-      if (!SHA256_RE.test(sha256)) {
-        throw new Error(`Invalid sha256 key: ${sha256}`);
-      }
-      const actual = await sha256Hex(bytes);
-      if (actual !== sha256) {
-        throw new Error(`Blob digest mismatch: expected ${sha256}, got ${actual}`);
-      }
-      await mkdir(blobsDir, { recursive: true });
-      const p = join(blobsDir, sha256);
-      try {
-        await stat(p);
-        return;
-      } catch {
-        await writeFile(p, bytes);
-      }
-    },
-    async has(sha256: string): Promise<boolean> {
-      if (!SHA256_RE.test(sha256)) {
-        return false;
-      }
-      try {
-        const info = await stat(join(blobsDir, sha256));
-        return info.isFile();
-      } catch {
-        return false;
-      }
-    },
-  };
-}
-
-export async function readLocalConfig(
-  paths: LocalStorePaths,
-): Promise<LocalRepoConfig> {
-  try {
-    const raw = await readFile(paths.configPath, "utf8");
-    const parsed = JSON.parse(raw) as unknown;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      const obj = parsed as Record<string, unknown>;
-      return {
-        ...(typeof obj["default_key_id"] === "string"
-          ? { default_key_id: obj["default_key_id"] }
-          : {}),
-      };
-    }
-  } catch {
-    // optional config
-  }
-  return {};
-}
-
-export async function writeLocalConfig(
-  paths: LocalStorePaths,
-  config: LocalRepoConfig,
-): Promise<void> {
-  await mkdir(paths.bedstoneDir, { recursive: true });
-  await writeFile(
-    paths.configPath,
-    JSON.stringify(config, null, 2) + "\n",
-    "utf8",
-  );
-}
-
-export async function readLocalArtifactRecords(
-  paths: LocalStorePaths,
-): Promise<Result<RepositoryArtifactRecord[], BedstoneError>> {
-  let raw: string;
-  try {
-    raw = await readFile(paths.artifactsPath, "utf8");
-  } catch {
-    return err({
-      code: "InvalidManifest",
-      message: `Bedstone repository not found at "${paths.bedstoneDir}" (run "bedstone init" first)`,
-    });
-  }
-  const normalized = raw.endsWith("\n") ? raw.slice(0, -1) : raw;
-  if (normalized.length === 0) {
-    return err({
-      code: "InvalidManifest",
-      message: `Repository artifact log "${paths.artifactsPath}" is empty`,
-    });
-  }
-  const lines = normalized.split("\n");
-  const records: RepositoryArtifactRecord[] = [];
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    if (line.length === 0) {
-      return err({
-        code: "DigestMismatch",
-        message: `Unexpected blank line in artifacts.ndjson at line ${i + 1}`,
-        target: `artifacts.ndjson:${i + 1}`,
-      });
-    }
-    const parsed = parseStrictCanonicalJson(line);
-    if (!parsed.ok) {
-      return parsed;
-    }
-    records.push({
-      rawJson: line,
-      artifact: parsed.value,
-    });
-  }
-  return ok(records);
-}
-
-export interface LoadedVerifiedRepo {
-  readonly source: "local" | "bundle" | "stdin" | "remote";
-  readonly state: VerifiedRepoState;
-  readonly blobStore: BlobStorePort;
-  readonly blobCount: number;
-  readonly storePaths: LocalStorePaths | null;
-  readonly checkpoint?: SignedCheckpoint;
-  readonly checkpointDigest?: string;
-}
-
-export function countReferencedBlobs(artifacts: readonly SignedArtifact[]): number {
-  const hashes = new Set<string>();
-  const addTree = (tree: Readonly<Record<string, { sha256: string }>> | undefined) => {
-    if (!tree) return;
-    for (const entry of Object.values(tree)) {
-      hashes.add(entry.sha256);
-    }
-  };
-  for (const a of artifacts) {
-    if (a.kind === "inception") addTree(a.initial_tree);
-    else if (a.kind === "commit" || a.kind === "stage") addTree(a.tree);
-    else if (a.kind === "promote") addTree(a.tree);
-  }
-  return hashes.size;
-}
-
-export async function loadAndVerifyLocalRepo(
-  dirPath: string,
-  options?: {
-    readonly expectedBedstoneId?: string;
-    readonly verifyOptions?: VerifyOptions;
-  },
-): Promise<Result<LoadedVerifiedRepo, BedstoneError>> {
-  const paths = await resolveExistingStorePaths(dirPath);
-  if (!paths) {
-    return err({
-      code: "InvalidManifest",
-      message: `Bedstone repository not found in "${resolve(dirPath)}" (run "bedstone init" first)`,
-    });
-  }
-  const recordsRes = await readLocalArtifactRecords(paths);
-  if (!recordsRes.ok) {
-    return recordsRes;
-  }
-  const blobStore = createFsBlobStore(paths.blobsDir);
-  const verifyRes = await verifyRepository(
-    {
-      expectedBedstoneId: options?.expectedBedstoneId,
-      artifacts: recordsRes.value,
-    },
-    {
-      ...options?.verifyOptions,
-      verifyBlobs: true,
-      ports: {
-        ...options?.verifyOptions?.ports,
-        blobs: blobStore,
-      },
-    },
-  );
-  if (!verifyRes.ok) {
-    return verifyRes;
-  }
-  const signedArtifacts = verifyRes.value.artifacts.map((a) => a.artifact);
+  const [header, ...artifacts] = records;
+  if (header?.["type"] !== "store" || header["version"] !== "0.3") return fail(`"${path}" is not the log of a Bedstone v0.3 store`);
   return ok({
-    source: "local",
-    state: verifyRes.value,
-    blobStore,
-    blobCount: countReferencedBlobs(signedArtifacts),
-    storePaths: paths,
+    header: header as unknown as StoreHeader,
+    items: artifacts.map(({ seq, digest, manifest }) => ({
+      seq: seq as number,
+      digest: digest as string,
+      artifact: manifest as object,
+    })),
   });
 }
 
-export async function loadAndVerifyBundle(
-  bundleTarget: string,
-  io: CliIo,
-  options?: {
-    readonly expectedBedstoneId?: string;
-    readonly verifyOptions?: VerifyOptions;
-  },
-): Promise<Result<LoadedVerifiedRepo, BedstoneError>> {
-  let bytes: Uint8Array;
-  let source: "bundle" | "stdin" = "bundle";
+/** Opens and verifies a store. Returns undefined when the directory has none. */
+export async function openStore(dir: string, expectedId?: string): Promise<CliResult<OpenStore | undefined>> {
+  const paths = storePaths(dir);
+  const file = await readRegularFile(paths.log, "log");
+  if (!file.ok) return file;
+  if (!file.value) return ok(undefined);
+  const text = utf8Decode(file.value.bytes);
+  if (!text.ok) return text;
+  const log = readLog(text.value, paths.log);
+  if (!log.ok) return log;
+  const { header, items } = log.value;
+  const verified = await verifyRepository(items, expectedId !== undefined ? { expectedId } : {});
+  if (!verified.ok) return verified;
+  const state = verified.value;
+  const last = state.log.at(-1)!.seq;
+  const { logId, mirror, pinnedCheckpoint, checkpoints, stateFingerprint } = header;
+  const intact =
+    header.repoId === state.repoId &&
+    (!mirror || (last <= header.lastSeq && computeStateFingerprint(state).stateFingerprint === stateFingerprint));
+  if (!intact) {
+    return { ok: false, error: { code: "CorruptProjection", message: `The log "${paths.log}" does not match its header. Run \`bedstone sync --full\`.` } };
+  }
+  return ok({
+    paths,
+    state,
+    logId,
+    mirror,
+    checkpoints,
+    lastSeq: Math.max(header.lastSeq, last),
+    blobs: new BlobDirectory(paths.blobs),
+    logBytes: file.value.bytes.length,
+    ...(pinnedCheckpoint ? { pinnedCheckpoint } : {}),
+  });
+}
 
-  if (bundleTarget === "-") {
-    source = "stdin";
-    bytes = await io.readStdin();
-  } else {
-    const abs = resolve(io.cwd, bundleTarget);
+export function newLogId(): string {
+  return bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16)));
+}
+
+/** Writes the whole store in one step: its header and every artifact. Blobs must be saved before. */
+export async function writeStore(
+  paths: StorePaths,
+  state: RepositoryState,
+  header: Omit<StoreHeader, "type" | "version" | "repoId" | "stateFingerprint">,
+): Promise<CliResult<void>> {
+  const first: StoreHeader = {
+    type: "store",
+    version: "0.3",
+    repoId: state.repoId,
+    ...header,
+    ...(header.mirror ? { stateFingerprint: computeStateFingerprint(state).stateFingerprint } : {}),
+  };
+  const content = [canonicalLine(first), ...state.log.map(artifactLine)].join("");
+  const written = await writeFileAtomic(paths.log, content, { label: "log" });
+  return written.ok ? ok(undefined) : written;
+}
+
+/** Adds one verified artifact to the end of the log, unless another process changed the file. */
+export async function appendToStore(store: OpenStore, entry: Pick<VerifiedEntry, "seq" | "digest" | "artifact">): Promise<CliResult<void>> {
+  const line = artifactLine(entry);
+  try {
+    const handle = await open(store.paths.log, "a");
     try {
-      const buf = await readFile(abs);
-      bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-    } catch {
-      return err({
-        code: "InvalidManifest",
-        message: `Bundle file not found: "${abs}"`,
-      });
+      const { size } = await handle.stat();
+      if (size !== store.logBytes) return fail("Another process changed the log. Run the command again.");
+      await handle.appendFile(line);
+      await handle.sync();
+    } finally {
+      await handle.close();
     }
-  }
-
-  // Decode and cryptographically verify every line, artifact digest, and blob SHA-256
-  const decodedRes = await decodeBundle(bytes);
-  if (!decodedRes.ok) {
-    return decodedRes;
-  }
-  const decoded = decodedRes.value;
-
-  const verifyRes = await verifyRepository(
-    {
-      expectedBedstoneId: options?.expectedBedstoneId ?? decoded.bedstoneId,
-      artifacts: decoded.records.map((r) => ({
-        rawJson: r.rawJson,
-        expectedDigest: r.digest,
-      })),
-    },
-    {
-      ...options?.verifyOptions,
-      verifyBlobs: true,
-      ports: {
-        ...options?.verifyOptions?.ports,
-        blobs: decoded.blobStore,
-      },
-    },
-  );
-  if (!verifyRes.ok) {
-    return verifyRes;
-  }
-
-  return ok({
-    source,
-    state: verifyRes.value,
-    blobStore: decoded.blobStore,
-    blobCount: decoded.blobs.size,
-    storePaths: null,
-    ...(decoded.checkpoint !== undefined
-      ? {
-          checkpoint: decoded.checkpoint,
-          checkpointDigest: decoded.checkpointDigest,
-        }
-      : {}),
-  });
-}
-
-export async function loadAndVerifyTarget(
-  target: string | undefined,
-  dir: string,
-  io: CliIo,
-  options?: {
-    readonly expectedBedstoneId?: string;
-    readonly verifyOptions?: VerifyOptions;
-  },
-): Promise<Result<LoadedVerifiedRepo, BedstoneError>> {
-  if (target === undefined) {
-    return loadAndVerifyLocalRepo(dir, options);
-  }
-  if (target === "-") {
-    return loadAndVerifyBundle("-", io, options);
-  }
-  const abs = resolve(io.cwd, target);
-  try {
-    const info = await stat(abs);
-    if (info.isDirectory()) {
-      return loadAndVerifyLocalRepo(abs, options);
-    }
-    return loadAndVerifyBundle(abs, io, options);
-  } catch {
-    return err({
-      code: "InvalidManifest",
-      message: `Target path not found: "${abs}"`,
-    });
+    return ok(undefined);
+  } catch (cause) {
+    return fail(`Cannot write the log "${store.paths.log}": ${reasonOf(cause)}`);
   }
 }
 
-export async function initializeLocalStore(
-  dirPath: string,
-  inception: SignedArtifact,
-  blobs: ReadonlyMap<string, Uint8Array>,
-  defaultKeyId: string,
-): Promise<Result<{ paths: LocalStorePaths; state: VerifiedRepoState }, BedstoneError>> {
-  const paths = getStorePaths(dirPath);
-  const existing = await resolveExistingStorePaths(dirPath);
-  if (existing !== null) {
-    return err({
-      code: "InvalidManifest",
-      message: `Bedstone repository already initialized at "${existing.bedstoneDir}"`,
-    });
-  }
-
-  const jcsRes = canonicalizeJcs(inception);
-  if (!jcsRes.ok) {
-    return jcsRes;
-  }
-
-  // Verify before writing anything to disk
-  const memBlobs = new Map(blobs);
-  const memStore: BlobStorePort = {
-    async get(sha) {
-      return memBlobs.get(sha) ?? null;
-    },
-    async put(sha, b) {
-      memBlobs.set(sha, b);
-    },
-    async has(sha) {
-      return memBlobs.has(sha);
-    },
-  };
-  const verifyRes = await verifyRepository(
-    { artifacts: [{ rawJson: jcsRes.value }] },
-    { verifyBlobs: true, ports: { blobs: memStore } },
+/** The blobs an artifact names, out of the ones at hand. */
+export function blobsOf(artifact: Artifact, blobs: ReadonlyMap<string, Uint8Array>): ReadonlyMap<string, Uint8Array> {
+  return new Map(
+    namedBlobs(artifact).flatMap(({ sha256 }) => {
+      const bytes = blobs.get(sha256);
+      return bytes ? [[sha256, bytes] as const] : [];
+    }),
   );
-  if (!verifyRes.ok) {
-    return verifyRes;
-  }
-
-  await mkdir(paths.bedstoneDir, { recursive: true });
-  await mkdir(paths.blobsDir, { recursive: true });
-  await mkdir(paths.keysDir, { recursive: true, mode: 0o700 });
-
-  const fsBlobs = createFsBlobStore(paths.blobsDir);
-  for (const [sha, bytes] of blobs.entries()) {
-    await fsBlobs.put(sha, bytes);
-  }
-
-  await writeFile(paths.artifactsPath, jcsRes.value + "\n", "utf8");
-  await writeLocalConfig(paths, { default_key_id: defaultKeyId });
-
-  return ok({ paths, state: verifyRes.value });
 }
 
-export async function appendVerifiedLocalArtifact(
-  paths: LocalStorePaths,
-  currentState: VerifiedRepoState,
-  artifact: SignedArtifact,
-  newBlobs?: ReadonlyMap<string, Uint8Array>,
-): Promise<Result<{ digest: string; state: VerifiedRepoState }, BedstoneError>> {
-  const jcsRes = canonicalizeJcs(artifact);
-  if (!jcsRes.ok) {
-    return jcsRes;
-  }
+export interface StoreConfig {
+  readonly defaultKeyId?: string;
+}
 
-  const fsBlobs = createFsBlobStore(paths.blobsDir);
-  const overlayBlobs: BlobStorePort = {
-    async get(sha) {
-      const hit = newBlobs?.get(sha);
-      if (hit !== undefined) return hit;
-      return fsBlobs.get(sha);
-    },
-    async put(sha, b) {
-      await fsBlobs.put(sha, b);
-    },
-    async has(sha) {
-      if (newBlobs?.has(sha)) return true;
-      return fsBlobs.has(sha);
-    },
-  };
+export async function readConfig(paths: StorePaths): Promise<CliResult<StoreConfig>> {
+  const file = await readRegularFile(paths.config, "configuration");
+  if (!file.ok) return file;
+  if (!file.value) return ok({});
+  const parsed = parseJsonObject(file.value.bytes, "configuration");
+  if (!parsed.ok) return parsed;
+  const { defaultKeyId } = parsed.value;
+  return ok(typeof defaultKeyId === "string" ? { defaultKeyId } : {});
+}
 
-  // Cryptographically verify artifact BEFORE mutating disk
-  const verifyRes = await verifyArtifact(
-    {
-      rawJson: jcsRes.value,
-      state: currentState,
-    },
-    {
-      verifyBlobs: true,
-      ports: { blobs: overlayBlobs },
-    },
-  );
-  if (!verifyRes.ok) {
-    return verifyRes;
-  }
+export async function writeConfig(paths: StorePaths, config: StoreConfig): Promise<CliResult<void>> {
+  const written = await writeFileAtomic(paths.config, `${JSON.stringify(config, null, 2)}\n`, { label: "configuration" });
+  return written.ok ? ok(undefined) : written;
+}
 
-  // Persist blobs first (idempotent by sha256), then append canonical artifact line
-  if (newBlobs) {
-    for (const [sha, bytes] of newBlobs.entries()) {
-      await fsBlobs.put(sha, bytes);
-    }
-  }
-  await appendFile(paths.artifactsPath, jcsRes.value + "\n", "utf8");
+/** Where key files live next to a store: also the directory of a remote repository's keys. */
+export function keysDirectory(dir: string): string {
+  return storePaths(dir).keys;
+}
 
-  return ok({
-    digest: verifyRes.value.entry.digest,
-    state: verifyRes.value.state,
-  });
+export function parentDirectory(paths: StorePaths): string {
+  return dirname(paths.root);
 }

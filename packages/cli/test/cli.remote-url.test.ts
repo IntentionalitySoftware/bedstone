@@ -1,11 +1,9 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { createServer, type IncomingMessage, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import type { IncomingMessage } from "node:http";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { runCli, type CliIo } from "../src/index.js";
-import { resolveRemoteEndpoint } from "../src/remote.js";
+import { encodePath, hostBaseUrl, resolveRemoteEndpoint } from "../src/remote.js";
+import { TestHost } from "./support/host.js";
+import { Gateway } from "./support/server.js";
+import { Workspace, type Appended } from "./support/workspace.js";
 
 const SECRET = "gw+tok/en=s3cret&more";
 const ENCODED = encodeURIComponent(SECRET);
@@ -20,7 +18,7 @@ function endpoint(base: string, path: string, query?: Record<string, string>) {
 function refusal(base: string): string {
   const res = resolveRemoteEndpoint(base, "/refs");
   if (res.ok) throw new Error(`expected a refusal, got ${res.value.url}`);
-  expect(res.error.code).toBe("InvalidManifest");
+  expect(res.error.code).toBe("CliError");
   return res.error.message;
 }
 
@@ -43,11 +41,11 @@ describe("resolveRemoteEndpoint", () => {
     ["/files", {}, "/files", ""],
     ["/files/docs/a%20b.md", { ref: "feat/x y" }, "/files/docs/a%20b.md", "&ref=feat%2Fx+y"],
     ["/artifacts", {}, "/artifacts", ""],
-    ["/blobs", { sha256: STAGE }, "/blobs", `&sha256=${STAGE}`],
+    ["/fingerprint", { atSeq: "3" }, "/fingerprint", "&atSeq=3"],
     ["/search", { q: "a&b=c", cursor: "10" }, "/search", "&q=a%26b%3Dc&cursor=10"],
     ["/bundle", {}, "/bundle", ""],
     ["/checkpoint", {}, "/checkpoint", ""],
-    [`/stages/${STAGE}/gates`, { ref: "main" }, `/stages/${STAGE}/gates`, "&ref=main"],
+    [`/stages/${STAGE}/gates`, { asOfMs: "7" }, `/stages/${STAGE}/gates`, "&asOfMs=7"],
   ] as [string, Record<string, string>, string, string][])(
     "keeps the base query for %s",
     (path, query, expectedPath, expectedQuery) => {
@@ -100,95 +98,74 @@ describe("resolveRemoteEndpoint", () => {
   });
 });
 
-describe("remote commands through a base URL with query parameters", () => {
-  let dir: string;
-  let repoDir: string;
-  let server: Server;
-  let origin: string;
-  let bundle: string;
-  let requests: { method: string; url: URL; authorization: string | undefined }[] = [];
-  let respond: ((req: IncomingMessage) => { status: number; body: unknown } | "hang up") | undefined;
+describe("hostBaseUrl and encodePath", () => {
+  it.each([
+    ["https://h.example/repos/demo", "https://h.example"],
+    ["https://h.example/api/repos/demo/?k=v", "https://h.example/api?k=v"],
+    ["https://h.example/only", "https://h.example/only"],
+  ])("finds the host behind %s", (url, expected) => {
+    expect(hostBaseUrl(url)).toBe(expected);
+  });
 
-  const io: Partial<CliIo> = { env: {}, writeStdout() {}, writeStderr() {} };
-  const run = (args: string[], base: string) =>
-    runCli([...args, "--remote", base, "--token", "bearer-tok"], { ...io, cwd: dir });
-  const summary = () => requests.map((r) => `${r.method} ${r.url.pathname}`);
+  it("encodes each segment of a path and keeps its slashes", () => {
+    expect(encodePath("docs/a b?#.md")).toBe("docs/a%20b%3F%23.md");
+  });
+});
+
+describe("remote commands through a base URL with query parameters", () => {
+  let work: Workspace;
+  let gateway: Gateway;
+  const run = (args: readonly string[], base: string) => work.run([...args, "--remote", base, "--token", "bearer-tok"], { fetch: globalThis.fetch });
 
   beforeAll(async () => {
-    dir = await mkdtemp(join(tmpdir(), "bedstone-remote-url-"));
-    repoDir = join(dir, "repo");
-    const file = join(dir, "bundle.ndjson");
-    for (const args of [
-      ["init", "--dir", repoDir, "--key-id", "founder", "--json"],
-      ["export", "--dir", repoDir, "--out", file, "--json"],
-    ]) {
-      expect((await runCli(args, { ...io, cwd: dir })).exitCode).toBe(0);
-    }
-    bundle = await readFile(file, "utf8");
-
-    server = createServer((req, res) => {
-      const url = new URL(req.url!, "http://127.0.0.1");
-      requests.push({ method: req.method!, url, authorization: req.headers.authorization });
-      req.resume().on("end", () => {
-        const custom = respond?.(req);
-        if (custom === "hang up") return void req.socket.destroy();
-        if (custom === undefined && url.pathname.endsWith("/bundle")) return void res.end(bundle);
-        const value = url.pathname.endsWith("/files")
-          ? { bedstoneId: "b", ref: "main", prefix: "", entries: [], count: 0, inline: false, inlineBytes: 0, truncated: false, nextCursor: null }
-          : { stageDigest: STAGE, targetRef: "main", ready: true, missingScopes: [], gates: [], rejected: false, ungatedRejectionDigests: [] };
-        res.statusCode = custom?.status ?? 200;
-        res.setHeader("content-type", "application/json");
-        res.end(JSON.stringify(custom?.body ?? { ok: true, value }));
-      });
-    });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    work = await Workspace.create();
+    const host = new TestHost({ now: () => work.now, token: "bearer-tok" });
+    gateway = await Gateway.start(host, /^\/gateway\/[^/]*\/?request/, ["token", "env", "pin"]);
+    expect((await run(["init"], `${gateway.origin}/gateway/request`)).exitCode).toBe(0);
+    await work.write("hello.txt", "hello\n");
   });
 
-  afterAll(async () => {
-    await new Promise((resolve) => server.close(resolve));
-    await rm(dir, { recursive: true, force: true });
-  });
+  afterAll(() => gateway.stop());
 
   beforeEach(() => {
-    requests = [];
-    respond = undefined;
+    gateway.requests.length = 0;
+    gateway.respond = undefined;
   });
 
   it.each([
     ["no query", "/gateway/request", {}],
     ["a query", `/gateway/request?token=${ENCODED}&env=dev`, { token: SECRET, env: "dev" }],
     ["a trailing slash and a query", `/gateway/request/?token=${ENCODED}&env=dev`, { token: SECRET, env: "dev" }],
-  ])("reads and writes with %s", async (_name, suffix, baseQuery) => {
-    const base = origin + suffix;
-    const work = join(dir, "hello.txt");
-    await writeFile(work, `hello ${suffix}\n`);
-    const key = join(repoDir, ".bedstone", "keys", "founder.json");
-    for (const args of [
-      ["files", "--ref", "main", "--prefix", "docs/", "--json"],
-      ["stage", "status", STAGE, "--ref", "main", "--json"],
-      ["export", "--out", join(dir, `out-${requests.length}-${_name.length}.ndjson`), "--json"],
-      ["stage", "--file", work, "--key", key, "--json"],
-    ]) {
-      const res = await run(args, base);
-      expect(res.exitCode, res.stdout).toBe(0);
-    }
+  ])("reads and writes with %s", async (name, suffix, baseQuery) => {
+    const base = gateway.origin + suffix;
+    const file = await work.write(`${name}.txt`, `hello ${name}\n`);
+    const json = async <T>(args: readonly string[]): Promise<T> => {
+      const result = await run([...args, "--json"], base);
+      expect(result.exitCode, result.stdout).toBe(0);
+      return result.json as T;
+    };
+    await json(["files", "--ref", "main", "--prefix", "docs/"]);
+    const stage = await json<Appended>(["stage", "--file", `new.txt=${file}`]);
+    await json(["gates", stage.digest, "--as-of-ms", "1798700900000"]);
+    await json(["export", "--out", "out.ndjson"]);
 
-    expect(summary()).toEqual([
+    expect(gateway.requests.map(({ method, url }) => `${method} ${url.pathname}`)).toEqual([
       "GET /gateway/request/files",
-      `GET /gateway/request/stages/${STAGE}/gates`,
-      "GET /gateway/request/bundle",
       "GET /gateway/request/bundle",
       "PUT /gateway/request/blobs",
       "POST /gateway/request/artifacts",
+      `GET /gateway/request/stages/${stage.digest}/gates`,
+      "GET /gateway/request/bundle",
     ]);
-    const queries = requests.map((r) => Object.fromEntries(r.url.searchParams));
-    expect(queries[0]).toMatchObject({ ...baseQuery, ref: "main", prefix: "docs/" });
-    expect(queries[1]).toEqual({ ...baseQuery, ref: "main" });
-    expect(queries[2]).toEqual(baseQuery);
-    expect(queries[4]).toEqual({ ...baseQuery, sha256: expect.stringMatching(/^[0-9a-f]{64}$/) });
-    expect(queries[5]).toEqual(baseQuery);
-    expect(new Set(requests.map((r) => r.authorization))).toEqual(new Set(["Bearer bearer-tok"]));
+    expect(gateway.requests.map(({ url }) => Object.fromEntries(url.searchParams))).toEqual([
+      { ...baseQuery, ref: "main", prefix: "docs", limit: "1000" },
+      { ...baseQuery, blobs: "none" },
+      baseQuery,
+      baseQuery,
+      { ...baseQuery, asOfMs: "1798700900000" },
+      baseQuery,
+    ]);
+    expect(new Set(gateway.requests.map(({ authorization }) => authorization))).toEqual(new Set(["Bearer bearer-tok"]));
   });
 
   it.each([
@@ -196,47 +173,60 @@ describe("remote commands through a base URL with query parameters", () => {
     ["a dropped connection", () => "hang up" as const],
     ["an unexpected success body", () => ({ status: 200, body: { hello: 1 } })],
     [
-      "an error that repeats the request URL and the decoded token",
-      (req: IncomingMessage) => ({
+      "an error that repeats the request URL, its headers, and the decoded token",
+      (request: IncomingMessage) => ({
         status: 403,
-        body: { ok: false, error: { code: "BindingMismatch", message: `Refused ${req.url}`, field: SECRET, expected: SECRET, actual: "dev" } },
+        body: {
+          ok: false,
+          error: { code: "Forbidden", message: `Refused ${request.url} ${request.headers.authorization}`, path: SECRET, expected: SECRET, actual: "dev" },
+        },
       }),
     ],
-  ])("keeps base URL secrets out of the output after %s", async (_name, reply) => {
-    respond = reply;
-    const base = `${origin}/gateway/actor@path-token/request?token=${ENCODED}&pin=9731`;
-    const key = join(repoDir, ".bedstone", "keys", "founder.json");
-    const commands = [
-      ["files"],
-      ["export", "--out", join(dir, "never.ndjson")],
-      ["stage", "--file", join(dir, "hello.txt"), "--key", key],
-    ];
-    for (const args of commands) {
+  ])("keeps base URL and bearer secrets out of the output after %s", async (_name, reply) => {
+    gateway.respond = reply;
+    const base = `${gateway.origin}/gateway/actor@path-token/request?token=${ENCODED}&pin=9731`;
+    for (const args of [["files"], ["export", "--out", "never.ndjson"], ["stage", "--file", "hello.txt"], ["sync", "--dir", "copy"]]) {
       for (const flags of [[], ["--json"]]) {
-        const res = await run([...args, ...flags], base);
-        const output = res.stdout + res.stderr;
-        expect(res.exitCode).toBe(1);
-        for (const secret of [SECRET, ENCODED, "s3cret", "9731", "path-token"]) {
-          expect(output).not.toContain(secret);
+        const { exitCode, stdout, stderr } = await run([...args, ...flags], base);
+        expect(exitCode).toBe(1);
+        for (const secret of [SECRET, ENCODED, "s3cret", "9731", "path-token", "bearer-tok"]) {
+          expect(stdout + stderr).not.toContain(secret);
         }
       }
     }
-    expect(requests.every((r) => r.url.searchParams.get("token") === SECRET)).toBe(true);
+    expect(gateway.requests.every(({ url }) => url.searchParams.get("token") === SECRET)).toBe(true);
   });
 
   it("keeps secrets out of write errors and still says which endpoint failed", async () => {
-    await writeFile(join(dir, "write.txt"), "write\n");
-    const key = join(repoDir, ".bedstone", "keys", "founder.json");
-    for (const failing of ["PUT", "POST"]) {
-      respond = (req) => (req.method === failing ? { status: 400, body: null } : undefined) as never;
-      const res = await run(
-        ["stage", "--file", join(dir, "write.txt"), "--key", key],
-        `${origin}/gateway/request?token=${ENCODED}`,
-      );
-      const path = failing === "PUT" ? "blobs" : "artifacts";
-      expect(res.stderr).toBe(
-        `Error [InvalidManifest]: Remote ${failing} ${origin}/gateway/request/${path} failed with HTTP 400\n`,
-      );
+    for (const [method, path] of [["PUT", "blobs"], ["POST", "artifacts"]] as const) {
+      await work.write("write.txt", `write ${method}\n`);
+      gateway.respond = (request) => (request.method === method ? { status: 400, body: null } : undefined);
+      const { stderr } = await run(["stage", "--file", "write.txt"], `${gateway.origin}/gateway/request?token=${ENCODED}`);
+      expect(stderr.split("\n")[0]).toBe(`Error [CliError]: Remote ${method} ${gateway.origin}/gateway/request/${path} failed with HTTP 400`);
+      expect(stderr.includes("outcome: unknown")).toBe(method === "POST");
     }
+  });
+
+  it("repeats an upload that failed for a moment, and never repeats an artifact", async () => {
+    await work.write("retry.txt", "retry\n");
+    let uploads = 0;
+    gateway.respond = ({ method }) => (method === "PUT" && ++uploads < 3 ? { status: 503, body: null } : undefined);
+    const base = `${gateway.origin}/gateway/request`;
+    expect((await run(["stage", "--file", "retry.txt"], base)).exitCode).toBe(0);
+    expect(uploads).toBe(3);
+
+    gateway.requests.length = 0;
+    gateway.respond = ({ method }) => (method === "POST" ? { status: 503, body: null } : undefined);
+    expect((await run(["record", "--topic", "note"], base)).exitCode).toBe(1);
+    expect(gateway.requests.filter(({ method }) => method === "POST")).toHaveLength(1);
+  });
+
+  it("sends nothing to an unusable URL, or with a token that would split a header", async () => {
+    for (const url of ["file:///etc/passwd", "http://example.com/repos/x", "https://u:p@h.example/repos/x", "https://h.example/x#f", "nope"]) {
+      expect((await work.failure(["refs", "--remote", url])).code).toBe("CliError");
+      expect((await work.failure(["record", "--topic", "note", "--remote", url])).code).toBe("CliError");
+    }
+    const token = "a\r\nX-Evil: 1";
+    expect((await work.failure(["refs", "--remote", "https://h.example/repos/x", "--token", token])).message).toContain("CR or LF");
   });
 });

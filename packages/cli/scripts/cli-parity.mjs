@@ -1,120 +1,46 @@
+// Checks that the built CLI prints the same bytes in Node and in Bun.
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const BIN_PATH = resolve(__dirname, "../dist/bin.js");
+const BIN = fileURLToPath(new URL("../dist/bin.js", import.meta.url));
+const root = mkdtempSync(join(tmpdir(), "bedstone-cli-parity-"));
 
-function exec(runtime, args, input) {
-  const proc = spawnSync(runtime, [BIN_PATH, ...args], {
-    input,
-    encoding: "utf8",
-    maxBuffer: 10 * 1024 * 1024,
-  });
-  return proc;
+function run(runtime, args) {
+  const env = { ...process.env, NODE_NO_WARNINGS: "1" };
+  const { status, stdout, stderr } = spawnSync(runtime, [BIN, ...args, "--json"], { cwd: root, encoding: "utf8", env });
+  if (status !== 0) throw new Error(`${runtime} bedstone ${args.join(" ")} failed:\n${stdout}${stderr}`);
+  return stdout;
 }
 
-const root = mkdtempSync(join(tmpdir(), "bedstone-cli-parity-"));
 try {
-  const repoDir = join(root, "repo");
-  const seedDir = join(root, "seed");
-  const stageDir = join(root, "stage");
-  mkdirSync(repoDir, { recursive: true });
-  mkdirSync(seedDir, { recursive: true });
-  mkdirSync(stageDir, { recursive: true });
-  writeFileSync(join(seedDir, "spec.md"), "# SeedSpec v0\n");
-  writeFileSync(join(stageDir, "spec.md"), "# SeedSpec v1\n");
-
-  const runMustPass = (args) => {
-    const p = exec("node", args);
-    if (p.status !== 0) {
-      console.error(`Command failed: bedstone ${args.join(" ")}\n${p.stdout}\n${p.stderr}`);
-      process.exit(1);
-    }
-    return JSON.parse(p.stdout);
-  };
-
-  runMustPass([
-    "init",
-    "--dir",
-    repoDir,
-    "--rp-id",
-    "bedstone.dev",
-    "--key-id",
-    "founder",
-    "--initial-dir",
-    seedDir,
-    "--signed-at",
-    "1767000000000",
-    "--json",
-  ]);
-  runMustPass([
-    "policy",
-    "admit",
-    "--dir",
-    repoDir,
-    "--key-id",
-    "agent-1",
-    "--roles",
-    "stage,contributor",
-    "--generate",
-    "--key",
-    "founder",
-    "--signed-at",
-    "1767000001000",
-    "--json",
-  ]);
-  const staged = runMustPass([
-    "stage",
-    "--dir",
-    repoDir,
-    "--from",
-    stageDir,
-    "--stage-id",
-    "parity-1",
-    "--key",
-    "agent-1",
-    "--signed-at",
-    "1767000002000",
-    "--json",
-  ]);
-  runMustPass([
-    "promote",
-    staged.stageDigest,
-    "--dir",
-    repoDir,
-    "--key",
-    "founder",
-    "--signed-at",
-    "1767000003000",
-    "--json",
-  ]);
-
-  const bundlePath = join(root, "parity.ndjson");
-  runMustPass(["export", "--dir", repoDir, "--out", bundlePath, "--json"]);
-
-  for (const args of [
-    ["verify", bundlePath, "--json"],
-    ["inspect", bundlePath, "--json"],
-    ["log", bundlePath, "--json"],
-    ["explain", "main", "--bundle", bundlePath, "--as-of", "1767000004000", "--json"],
-  ]) {
-    const n = exec("node", args);
-    const b = exec("bun", args);
-    if (n.status !== 0 || b.status !== 0 || n.stdout !== b.stdout) {
-      console.error(`CLI parity mismatch for: bedstone ${args.join(" ")}`);
-      console.error("Node:", n.status, n.stdout, n.stderr);
-      console.error("Bun: ", b.status, b.stdout, b.stderr);
-      process.exit(1);
-    }
+  for (const version of ["v0", "v1"]) {
+    mkdirSync(join(root, version));
+    writeFileSync(join(root, version, "spec.md"), `# ${version}\n`);
   }
+  let clock = 1_798_700_000_000;
+  const write = (runtime, ...args) => JSON.parse(run(runtime, [...args, "--signed-at", String((clock += 1000))]));
+  write("node", "init", "--initial-dir", "v0");
+  write("bun", "policy", "admit", "agent", "--roles", "stage", "--generate", "--hybrid-with", "ecdsa-p256");
+  const { digest } = write("node", "stage", "--from", "v1", "--key", "agent");
+  write("bun", "promote", digest);
+  run("node", ["export", "--out", "log.ndjson"]);
 
-  const verified = JSON.parse(exec("node", ["verify", bundlePath, "--json"]).stdout);
-  console.log("CLI cross-runtime parity PASSED (Node 24 === Bun byte-for-byte):");
-  console.log(`  Bedstone ID:       ${verified.bedstoneId}`);
-  console.log(`  Projection Digest: ${verified.projectionDigest}`);
+  const source = ["--bundle", "log.ndjson"];
+  for (const args of [
+    ["verify", "log.ndjson"],
+    ["inspect", ...source],
+    ["timeline", ...source],
+    ["fingerprint", ...source],
+    ["explain", "--ref", "main", "--as-of-ms", String(clock), ...source],
+  ]) {
+    const [node, bun] = ["node", "bun"].map((runtime) => run(runtime, args));
+    if (node !== bun) throw new Error(`bedstone ${args.join(" ")} differs:\nNode: ${node}\nBun:  ${bun}`);
+  }
+  const { repoId, fingerprint } = JSON.parse(run("node", ["verify", "log.ndjson"]));
+  console.log(`The CLI prints the same bytes in Node and in Bun.\n  repoId:           ${repoId}\n  stateFingerprint: ${fingerprint.stateFingerprint}`);
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

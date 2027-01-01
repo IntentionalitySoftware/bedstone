@@ -1,477 +1,147 @@
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { runCli, type CliIo } from "../src/index.js";
+import { beforeEach, describe, expect, it } from "vitest";
+import { Workspace, type Appended } from "./support/workspace.js";
 
-const tempDirs: string[] = [];
-
-async function makeTempDir(prefix: string): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
-}
-
-function createOfflineIo(cwd: string, nowMs = 1767000000000): Partial<CliIo> {
-  let tick = nowMs;
-  return {
-    cwd,
-    env: {},
-    now: () => {
-      tick += 1000;
-      return tick;
-    },
-    fetch: (async () => {
-      throw new Error("UNEXPECTED NETWORK CALL IN OFFLINE MODE");
-    }) as typeof globalThis.fetch,
-  };
-}
-
-afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
-    await rm(dir, { recursive: true, force: true });
-  }
+let work: Workspace;
+beforeEach(async () => {
+  work = await Workspace.create();
 });
 
-describe("@bedstone/cli Phase 1 policy-ref consistency & authority lifecycle", () => {
-  it("runs full authority-history lifecycle with default --ref policy, accurate policy show --ref main, quorum enforcement, and offline bundle parity", async () => {
-    const root = await makeTempDir("bedstone-cli-phase1-lifecycle-");
-    const repoDir = join(root, "repo");
-    const seedDir = join(root, "seed");
-    const proposalDir = join(root, "proposal");
-    await mkdir(repoDir, { recursive: true });
-    await mkdir(seedDir, { recursive: true });
-    await mkdir(proposalDir, { recursive: true });
+interface Refs {
+  readonly activePolicyDigest: string;
+  readonly refs: readonly { readonly ref: string; readonly mode: string; readonly head?: string }[];
+}
+type ShownPolicy = { readonly activePolicyDigest: string; readonly policy: Readonly<Record<string, never>> };
 
-    await writeFile(join(seedDir, "rules.json"), '{"version":1}\n', "utf8");
-    await writeFile(join(proposalDir, "rules.json"), '{"version":2}\n', "utf8");
+describe("policy and refs", () => {
+  it("changes the policy without moving any ref, and enforces a raised quorum on a stage that came before it", async () => {
+    await work.write("seed/rules.json", '{"version":1}\n');
+    await work.write("proposal/rules.json", '{"version":2}\n');
+    const { digest: inception } = await work.json<Appended>(["init", "--key-id", "promoter-1", "--initial-dir", "seed"]);
+    await work.json(["policy", "admit", "stager-1", "--roles", "stage", "--generate"]);
+    await work.json(["policy", "admit", "promoter-2", "--roles", "promoter", "--generate"]);
+    const stage = await work.json<Appended>(["stage", "--from", "proposal", "--key", "stager-1"]);
+    const quorum = await work.json<Appended>(["policy", "set", "--k", "2", "--key", "promoter-1"]);
+    const refs = await work.json<Refs>(["refs"]);
+    expect(refs).toEqual({ activePolicyDigest: quorum.digest, refs: [{ ref: "main", mode: "tree", head: inception }] });
 
-    const io = createOfflineIo(root);
+    const refused = await work.failure(["promote", stage.digest, "--key", "promoter-1"]);
+    expect(refused).toMatchObject({ code: "QuorumNotMet", required: 2, achieved: 1, evaluatedPolicy: quorum.digest });
+    const promote = await work.json<Appended>(["promote", stage.digest, "--key", "promoter-1", "--key", "promoter-2"]);
+    const { manifest } = await work.json<{ manifest: object }>(["show", promote.digest]);
+    expect(manifest).toMatchObject({ policyRef: quorum.digest, signers: [{ keyId: "promoter-1" }, { keyId: "promoter-2" }] });
+    const files = await work.json<{ files: { path: string; bytes: string }[] }>(["files", "--ref", "main", "--inline", "1000"]);
+    expect(files.files.map(({ path, bytes }) => [path, Buffer.from(bytes, "base64url").toString()])).toEqual([["rules.json", '{"version":2}\n']]);
 
-    // 1. init repo (k=1), admit a staging key and a second promoter using default flags (--ref policy)
-    const initRes = await runCli(
-      [
-        "init",
-        "--dir",
-        repoDir,
-        "--rp-id",
-        "bedstone.dev",
-        "--key-id",
-        "promoter-1",
-        "--initial-dir",
-        seedDir,
-        "--json",
-      ],
-      io,
-    );
-    expect(initRes.exitCode).toBe(0);
-    const initJson = JSON.parse(initRes.stdout) as {
-      bedstoneId: string;
-      inceptionDigest: string;
-    };
-    const inceptionDigest = initJson.inceptionDigest;
-
-    const admitStageRes = await runCli(
-      [
-        "policy",
-        "admit",
-        "--dir",
-        repoDir,
-        "--key-id",
-        "stager-1",
-        "--roles",
-        "stage",
-        "--generate",
-        "--key",
-        "promoter-1",
-        "--json",
-      ],
-      io,
-    );
-    expect(admitStageRes.exitCode).toBe(0);
-    const admitStageJson = JSON.parse(admitStageRes.stdout) as { ref: string };
-    expect(admitStageJson.ref).toBe("policy");
-
-    const admitP2Res = await runCli(
-      [
-        "policy",
-        "admit",
-        "--dir",
-        repoDir,
-        "--key-id",
-        "promoter-2",
-        "--roles",
-        "promoter",
-        "--generate",
-        "--key",
-        "promoter-1",
-        "--json",
-      ],
-      io,
-    );
-    expect(admitP2Res.exitCode).toBe(0);
-    const admitP2Json = JSON.parse(admitP2Res.stdout) as { ref: string };
-    expect(admitP2Json.ref).toBe("policy");
-
-    // Verify main head remained untouched at inceptionDigest
-    const inspectPreStage = JSON.parse(
-      (await runCli(["inspect", "--dir", repoDir, "--json"], io)).stdout,
-    ) as { refs: Record<string, string> };
-    expect(inspectPreStage.refs["main"]).toBe(inceptionDigest);
-
-    // 2. Stage a proposal against main
-    const stageRes = await runCli(
-      [
-        "stage",
-        "--dir",
-        repoDir,
-        "--from",
-        proposalDir,
-        "--stage-id",
-        "proposal-1",
-        "--key",
-        "stager-1",
-        "--json",
-      ],
-      io,
-    );
-    expect(stageRes.exitCode).toBe(0);
-    const stageJson = JSON.parse(stageRes.stdout) as {
-      stageDigest: string;
-      treeDigest: string;
-    };
-    const stageDigest = stageJson.stageDigest;
-
-    // 3. Run default bedstone policy quorum --k 2 (writes to ref: "policy", leaves main head unchanged)
-    const quorumRes = await runCli(
-      [
-        "policy",
-        "quorum",
-        "--dir",
-        repoDir,
-        "--k",
-        "2",
-        "--key",
-        "promoter-1",
-        "--json",
-      ],
-      io,
-    );
-    expect(quorumRes.exitCode).toBe(0);
-    const quorumJson = JSON.parse(quorumRes.stdout) as {
-      ref: string;
-      digest: string;
-      policy: { promotionQuorum: { k: number } };
-    };
-    expect(quorumJson.ref).toBe("policy");
-    expect(quorumJson.policy.promotionQuorum.k).toBe(2);
-
-    const inspectAfterQuorum = JSON.parse(
-      (await runCli(["inspect", "--dir", repoDir, "--json"], io)).stdout,
-    ) as { refs: Record<string, string>; activePolicyDigest: string };
-    expect(inspectAfterQuorum.refs["main"]).toBe(inceptionDigest);
-    expect(inspectAfterQuorum.refs["policy"]).toBe(quorumJson.digest);
-    expect(inspectAfterQuorum.activePolicyDigest).toBe(quorumJson.digest);
-
-    // 4. Assert bedstone policy show --ref main --json reports promotionQuorum.k === 2
-    //    and governingPolicyDigest === activePolicyDigest alongside lastRecordedRefPolicyDigest
-    const policyShowMainRes = await runCli(
-      ["policy", "show", "--dir", repoDir, "--ref", "main", "--json"],
-      io,
-    );
-    expect(policyShowMainRes.exitCode).toBe(0);
-    const policyShowMainJson = JSON.parse(policyShowMainRes.stdout) as {
-      ref: string;
-      protectedRef: boolean;
-      activePolicyDigest: string;
-      governingPolicyDigest: string;
-      lastRecordedRefPolicyDigest?: string;
-      policy: { promotionQuorum: { k: number } };
-    };
-    expect(policyShowMainJson.ref).toBe("main");
-    expect(policyShowMainJson.protectedRef).toBe(true);
-    expect(policyShowMainJson.policy.promotionQuorum.k).toBe(2);
-    expect(policyShowMainJson.governingPolicyDigest).toBe(quorumJson.digest);
-    expect(policyShowMainJson.activePolicyDigest).toBe(quorumJson.digest);
-    expect(policyShowMainJson.lastRecordedRefPolicyDigest).toBe(inceptionDigest);
-
-    // 5. Attempt 1-signer bedstone promote <stage> -> fails with QuorumNotMet (NOT HeadMismatch or BindingMismatch)
-    const singlePromoteRes = await runCli(
-      [
-        "promote",
-        stageDigest,
-        "--dir",
-        repoDir,
-        "--key",
-        "promoter-1",
-        "--json",
-      ],
-      io,
-    );
-    expect(singlePromoteRes.exitCode).toBe(1);
-    const singlePromoteErr = JSON.parse(singlePromoteRes.stdout) as {
-      ok: false;
-      error: { code: string };
-    };
-    expect(singlePromoteErr.error.code).toBe("QuorumNotMet");
-
-    // 6. Run 2-signer bedstone promote <stage> with default flags (no --policy-ref) -> succeeds, original stage survives intact
-    const multiPromoteRes = await runCli(
-      [
-        "promote",
-        stageDigest,
-        "--dir",
-        repoDir,
-        "--key",
-        "promoter-1",
-        "--key",
-        "promoter-2",
-        "--json",
-      ],
-      io,
-    );
-    expect(multiPromoteRes.exitCode).toBe(0);
-    const multiPromoteJson = JSON.parse(multiPromoteRes.stdout) as {
-      promoteDigest: string;
-      stageDigest: string;
-      policyRef: string;
-      ref: string;
-      treeDigest: string;
-      signers: string[];
-    };
-    expect(multiPromoteJson.ref).toBe("main");
-    expect(multiPromoteJson.stageDigest).toBe(stageDigest);
-    expect(multiPromoteJson.policyRef).toBe(quorumJson.digest);
-    expect(multiPromoteJson.treeDigest).toBe(stageJson.treeDigest);
-    expect(multiPromoteJson.signers).toEqual(["promoter-1", "promoter-2"]);
-
-    // After promote updates main under activePolicyDigest, lastRecordedRefPolicyDigest is omitted
-    const policyShowPostPromote = JSON.parse(
-      (await runCli(["policy", "show", "--dir", repoDir, "--ref", "main", "--json"], io)).stdout,
-    ) as {
-      governingPolicyDigest: string;
-      lastRecordedRefPolicyDigest?: string;
-    };
-    expect(policyShowPostPromote.governingPolicyDigest).toBe(quorumJson.digest);
-    expect(policyShowPostPromote.lastRecordedRefPolicyDigest).toBeUndefined();
-
-    // Verify original stage survived intact in log & files
-    const stageLog = JSON.parse(
-      (await runCli(["log", "--dir", repoDir, "--kind", "stage", "--json"], io)).stdout,
-    ) as { entries: Array<{ digest: string; kind: string }> };
-    expect(stageLog.entries.some((e) => e.digest === stageDigest)).toBe(true);
-
-    const filesRes = JSON.parse(
-      (await runCli(["files", "--dir", repoDir, "--inline", "--json"], io)).stdout,
-    ) as { entries: Array<{ path: string; encoding?: string; content?: string }> };
-    expect(filesRes.entries).toHaveLength(1);
-    expect(filesRes.entries[0]?.path).toBe("rules.json");
-    expect(filesRes.entries[0]?.encoding).toBe("utf8");
-    expect(filesRes.entries[0]?.content).toBe('{"version":2}\n');
-
-    // 7. Export bundle and run offline bedstone verify <bundle> --json -> passes with exact projection parity
-    const bundlePath = join(root, "authority-lifecycle.ndjson");
-    const exportRes = await runCli(
-      ["export", "--dir", repoDir, "--out", bundlePath, "--json"],
-      io,
-    );
-    expect(exportRes.exitCode).toBe(0);
-
-    const localInspect = JSON.parse(
-      (await runCli(["inspect", "--dir", repoDir, "--json"], io)).stdout,
-    ) as { projectionDigest: string; bedstoneId: string };
-    const verifyRes = await runCli(["verify", bundlePath, "--json"], io);
-    expect(verifyRes.exitCode).toBe(0);
-    const verifyJson = JSON.parse(verifyRes.stdout) as {
-      verified: boolean;
-      bedstoneId: string;
-      projectionDigest: string;
-    };
-    expect(verifyJson.verified).toBe(true);
-    expect(verifyJson.bedstoneId).toBe(localInspect.bedstoneId);
-    expect(verifyJson.projectionDigest).toBe(localInspect.projectionDigest);
+    await work.json(["export", "--out", "log.ndjson"]);
+    const local = await work.json<{ stateFingerprint: string }>(["inspect"]);
+    const verified = await work.json<{ fingerprint: { stateFingerprint: string } }>(["verify", "log.ndjson"]);
+    expect(verified.fingerprint.stateFingerprint).toBe(local.stateFingerprint);
   });
 
-  it("handles policy quorum stale-parent regression: policy admit --ref main followed by default policy quorum --k 2 succeeds cleanly", async () => {
-    const root = await makeTempDir("bedstone-cli-phase1-quorum-parent-");
-    const repoDir = join(root, "repo");
-    await mkdir(repoDir, { recursive: true });
-    const io = createOfflineIo(root);
+  it("requires the quorum of the active policy for the next policy", async () => {
+    await work.json(["init"]);
+    await work.json(["policy", "admit", "second", "--roles", "promoter", "--generate"]);
+    await work.json(["policy", "set", "--policy-k", "2"]);
+    expect((await work.failure(["policy", "set", "--k", "1"])).code).toBe("QuorumNotMet");
+    await work.json(["policy", "set", "--k", "1", "--key", "founder", "--key", "second"]);
+  });
 
-    expect(
-      (await runCli(["init", "--dir", repoDir, "--key-id", "founder", "--json"], io)).exitCode,
-    ).toBe(0);
+  it("refuses a draft whose policy was replaced before it was submitted", async () => {
+    await work.json(["init"]);
+    await work.write("a.txt", "a\n");
+    await work.json(["stage", "--file", "a.txt", "--prepare", "stage.json"]);
+    await work.json(["policy", "set", "--distinct-from-author", "false"]);
+    expect((await work.failure(["submit", "stage.json", "--key", "founder"])).code).toBe("PolicyRefStale");
+  });
 
-    // Explicitly admit on ref "main" so activePolicyDigest moves off inception while ref "policy" does not exist yet
-    const admitMain = await runCli(
-      [
-        "policy",
-        "admit",
-        "--dir",
-        repoDir,
-        "--key-id",
-        "promoter-2",
-        "--roles",
-        "promoter",
-        "--generate",
-        "--ref",
-        "main",
-        "--key",
-        "founder",
-        "--json",
-      ],
-      io,
-    );
-    expect(admitMain.exitCode).toBe(0);
-    const admitMainJson = JSON.parse(admitMain.stdout) as {
-      ref: string;
-      digest: string;
-    };
-    expect(admitMainJson.ref).toBe("main");
-
-    // Now run default policy quorum --k 2 (defaults to --ref policy); must parent off activePolicyDigest (admitMain), not inceptionDigest
-    const quorumRes = await runCli(
-      [
-        "policy",
-        "quorum",
-        "--dir",
-        repoDir,
-        "--k",
-        "2",
-        "--key",
-        "founder",
-        "--json",
-      ],
-      io,
-    );
-    expect(quorumRes.exitCode).toBe(0);
-    const quorumJson = JSON.parse(quorumRes.stdout) as {
-      ref: string;
-      policy: {
-        activeSignerCount: number;
-        promotionQuorum: { k: number };
-        signers: Array<{ id: string }>;
-      };
-    };
-    expect(quorumJson.ref).toBe("policy");
-    expect(quorumJson.policy.promotionQuorum.k).toBe(2);
-    expect(quorumJson.policy.activeSignerCount).toBe(2);
-    expect(quorumJson.policy.signers.map((s) => s.id).sort()).toEqual([
-      "founder",
-      "promoter-2",
+  it("branches a new ref from main and promotes onto it", async () => {
+    const { digest: inception } = await work.json<Appended>(["init"]);
+    await work.write("note.txt", "hello\n");
+    const stage = await work.json<Appended>(["stage", "--file", "note.txt", "--ref", "feature/demo"]);
+    const promote = await work.json<Appended>(["promote", stage.digest]);
+    expect((await work.json<Refs>(["refs"])).refs).toEqual([
+      { ref: "feature/demo", mode: "tree", head: promote.digest },
+      { ref: "main", mode: "tree", head: inception },
     ]);
   });
 
-  it("preserves explicit --policy-ref override on promote and reports protectedRef=false on unprotected refs", async () => {
-    const root = await makeTempDir("bedstone-cli-phase1-unprotected-");
-    const repoDir = join(root, "repo");
-    const workDir = join(root, "work");
-    await mkdir(repoDir, { recursive: true });
-    await mkdir(workDir, { recursive: true });
-    await writeFile(join(workDir, "note.txt"), "hello\n", "utf8");
-    const io = createOfflineIo(root);
+  it("sets every policy member of v0.3, merges maps, and unsets members", async () => {
+    await work.json(["init", "--rp-id", "example.com"]);
+    await work.json(["policy", "admit", "second", "--roles", "promoter,steward", "--generate"]);
+    await work.json([
+      ...["policy", "set", "--allowed-key-types", "ml-dsa-65,webauthn-es256+ml-dsa-65", "--allowed-key-types-by-kind", "record=ml-dsa-65"],
+      ...["--allowed-key-types-by-kind", "checkpoint=ml-dsa-65", "--allowed-origins", "https://example.com,https://app.example.com"],
+      ...["--pin-roles", "promoter,steward", "--topic-roles", "receipt=steward", "--topic-roles", "note=", "--kind-roles", "record=contributor,steward"],
+      ...["--ref-mode", "events=log", "--ref-mode", "docs=tree", "--commit-roles", "events=steward", "--path-rule", "src=promoter"],
+      ...["--emergency-k", "1", "--emergency-roles", "steward", "--executor-roles", "steward,promoter", "--protected-refs", "main,release"],
+      ...["--max-delegation-ttl-ms", "60000", "--checkpoint-keys", "second", "--checkpoint-k", "1"],
+      ...["--policy-source", `bedstone:${"1".repeat(64)}/${"2".repeat(64)}`, "--policy-source-profile", "baseline"],
+    ]);
+    const first = await work.json<ShownPolicy>(["policy", "show"]);
+    expect(first.policy).toMatchObject({
+      allowedKeyTypes: ["ml-dsa-65", "webauthn-es256+ml-dsa-65"],
+      allowedKeyTypesByKind: { record: ["ml-dsa-65"], checkpoint: ["ml-dsa-65"] },
+      allowedOrigins: ["https://example.com", "https://app.example.com"],
+      pinRoles: ["promoter", "steward"],
+      topicRoles: { receipt: ["steward"], note: [] },
+      kindRoles: { record: ["contributor", "steward"] },
+      refModes: { events: "log", docs: "tree" },
+      commitRolesByRef: { events: ["steward"] },
+      pathRules: [{ prefix: "src", allowedRoles: ["promoter"] }],
+      emergencyRevocation: { k: 1, roles: ["steward"] },
+      approvalGateExecutorRoles: ["steward", "promoter"],
+      protectedRefs: ["main", "release"],
+      maxDelegationTtlMs: 60_000,
+      checkpointPolicy: { keyIds: ["second"], k: 1 },
+      policySource: { repoId: `bedstone:${"1".repeat(64)}`, artifactDigest: "2".repeat(64), profile: "baseline" },
+    });
 
-    const initJson = JSON.parse(
-      (await runCli(["init", "--dir", repoDir, "--key-id", "founder", "--json"], io)).stdout,
-    ) as { inceptionDigest: string };
-
-    // Admit a staging key on default ref "policy" (advances activePolicyDigest off inception)
-    const admitRes = await runCli(
-      [
-        "policy",
-        "admit",
-        "--dir",
-        repoDir,
-        "--key-id",
-        "stager",
-        "--roles",
-        "stage",
-        "--generate",
-        "--key",
-        "founder",
-        "--json",
-      ],
-      io,
-    );
-    expect(admitRes.exitCode).toBe(0);
-    const admitDigest = (JSON.parse(admitRes.stdout) as { digest: string }).digest;
-
-    const showSide = JSON.parse(
-      (await runCli(["policy", "show", "--dir", repoDir, "--ref", "feature/demo", "--json"], io))
-        .stdout,
-    ) as {
-      ref: string;
-      protectedRef: boolean;
-      governingPolicyDigest: string;
-    };
-    expect(showSide.ref).toBe("feature/demo");
-    expect(showSide.protectedRef).toBe(false);
-    expect(showSide.governingPolicyDigest).toBe(admitDigest);
-
-    const stageDigest = (
-      JSON.parse(
-        (
-          await runCli(
-            [
-              "stage",
-              "--dir",
-              repoDir,
-              "--from",
-              workDir,
-              "--key",
-              "stager",
-              "--json",
-            ],
-            io,
-          )
-        ).stdout,
-      ) as { stageDigest: string }
-    ).stageDigest;
-
-    // Explicit stale --policy-ref override is forwarded and rejected with BindingMismatch
-    const staleOverride = await runCli(
-      [
-        "promote",
-        stageDigest,
-        "--dir",
-        repoDir,
-        "--ref",
-        "feature/demo",
-        "--policy-ref",
-        initJson.inceptionDigest,
-        "--key",
-        "founder",
-        "--json",
-      ],
-      io,
-    );
-    expect(staleOverride.exitCode).toBe(1);
-    expect(JSON.parse(staleOverride.stdout).error.code).toBe("BindingMismatch");
-
-    // Default promote onto unprotected ref uses activePolicyDigest and succeeds cleanly (R3-H-1 compatible)
-    const okSidePromote = await runCli(
-      [
-        "promote",
-        stageDigest,
-        "--dir",
-        repoDir,
-        "--ref",
-        "feature/demo",
-        "--key",
-        "founder",
-        "--json",
-      ],
-      io,
-    );
-    expect(okSidePromote.exitCode).toBe(0);
-    expect(JSON.parse(okSidePromote.stdout).policyRef).toBe(admitDigest);
+    await work.json(["policy", "set", "--topic-roles", "note=observer", "--unset", "pathRules,policySource,allowedKeyTypes"]);
+    const { policy } = await work.json<ShownPolicy>(["policy", "show"]);
+    expect(policy).toMatchObject({ topicRoles: { receipt: ["steward"], note: ["observer"] } });
+    for (const member of ["pathRules", "policySource", "allowedKeyTypes"]) expect(policy).not.toHaveProperty(member);
+    expect((await work.failure(["policy", "set", "--unset", "keys"])).code).toBe("CliError");
+    expect((await work.failure(["policy", "set", "--roles", "king"])).message).toContain("king");
   });
 
-  it("displays updated staging key help text in bedstone --help", async () => {
-    const res = await runCli(["--help"], createOfflineIo(process.cwd()));
-    expect(res.exitCode).toBe(0);
-    expect(res.stdout).toContain("using a staging or delegated Ed25519 key");
-    expect(res.stdout).not.toContain("using an agent Ed25519 key");
+  it("adds, replaces, and removes gates by scope, refs, and path prefixes", async () => {
+    await work.json(["init"]);
+    for (const id of ["first", "second"]) {
+      await work.json(["policy", "admit", id, "--roles", "approver", "--approval-scopes", "legal", "--generate"]);
+    }
+    const gates = async (): Promise<unknown> => (await work.json<ShownPolicy>(["policy", "show"])).policy["approvalGates"];
+    await work.json(["policy", "gate", "legal", "--path-prefixes", "terms", "--distinct-from-author", "true"]);
+    await work.json(["policy", "gate", "legal", "--k", "2"]);
+    expect(await gates()).toEqual([
+      { scope: "legal", k: 1, pathPrefixes: ["terms"], distinctFromAuthor: true },
+      { scope: "legal", k: 2 },
+    ]);
+    await work.json(["policy", "gate", "legal", "--k", "1"]);
+    await work.json(["policy", "gate", "legal", "--path-prefixes", "terms", "--remove"]);
+    expect(await gates()).toEqual([{ scope: "legal", k: 1 }]);
+    expect((await work.failure(["policy", "gate", "legal", "--refs", "release", "--remove"])).code).toBe("CliError");
+    await work.json(["policy", "gate", "legal", "--remove"]);
+    expect(await gates()).toBeUndefined();
+  });
+
+  it("applies a policy from a file, and compares it with the repository it was copied from", async () => {
+    const template = ["--dir", "template"];
+    const source = await work.json<Appended>(["init", ...template]);
+    const { policy } = await work.json<ShownPolicy>(["policy", "show", ...template]);
+    await work.json(["export", "--out", "template.ndjson", ...template]);
+
+    await work.json(["init", "--dir", "app", "--key", "template/.bedstone/keys/founder.json"]);
+    const app = ["--dir", "app", "--key", "template/.bedstone/keys/founder.json"];
+    await work.write("policy.json", JSON.stringify({ ...policy, policySource: { repoId: source.repoId, artifactDigest: source.digest } }));
+    await work.json(["policy", "apply", "policy.json", ...app]);
+    const check = ["template.ndjson", "--dir", "app"];
+    expect(await work.json(["policy", "check-source", ...check])).toMatchObject({ matched: true, differences: [] });
+
+    await work.json(["policy", "set", "--distinct-from-author", "true", ...app]);
+    for (const name of [["policy", "check-source"], ["policy-match"]]) {
+      const drifted = await work.run([...name, ...check, "--json"]);
+      expect(drifted.exitCode).toBe(1);
+      expect(drifted.json).toMatchObject({ matched: false, sourcePolicyDigest: source.digest, differences: [{ pointer: "/promotionQuorum/distinctFromAuthor", after: true }] });
+    }
   });
 });

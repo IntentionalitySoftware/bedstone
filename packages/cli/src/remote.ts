@@ -1,147 +1,31 @@
 import {
-  bytesToBase64Url,
-  decodeBundle,
+  ERROR_CODES,
+  LIMITS,
   err,
+  isDigest,
   ok,
+  parseStrictJson,
+  sha256Hex,
+  utf8Decode,
   utf8Encode,
-  verifyRepository,
-  type AlertProjection,
-  type ApprovalProjection,
-  type ArtifactKind,
   type BedstoneError,
-  type FileEntry,
-  type FileTree,
-  type NoteProjection,
-  type Policy,
-  type Result,
-  type SignedArtifact,
-  type StageGateEvaluation,
-  type StageProjection,
-  type TicketProjection,
-  type TreeDiff,
-  type VerifiedDelegationAttribution,
-  type VerifyOptions,
+  type BlobSource,
+  type JsonValue,
 } from "@bedstone/core";
-import type { CliIo } from "./io.js";
-import type { LoadedVerifiedRepo } from "./store.js";
+import type { CliIo } from "./context.js";
+import { Failed, fail, reasonOf, type CliResult, type Failure } from "./result.js";
 
 export interface RemoteConfig {
   readonly url: string;
   readonly token?: string;
-  readonly expectedBedstoneId?: string;
 }
 
-export interface RemoteRefsSummary {
-  readonly bedstoneId: string;
-  readonly inceptionDigest: string;
-  readonly rpId: string;
-  readonly allowedOrigins: readonly string[];
-  readonly refs: Readonly<Record<string, string>>;
-  readonly activePolicyDigest: string;
-  readonly artifactCount: number;
-  readonly filesCountByRef: Readonly<Record<string, number>>;
-  readonly openStagesCount: number;
-  readonly ticketsCount: number;
-  readonly notesCount: number;
-  readonly alertsCount: number;
-  readonly approvalsCount: number;
-}
-
-export interface RemoteStateWithoutTrees {
-  readonly bedstoneId: string;
-  readonly rpId: string;
-  readonly allowedOrigins: readonly string[];
-  readonly inceptionDigest: string;
-  readonly refs: Readonly<Record<string, string>>;
-  readonly activePolicy: Policy;
-  readonly activePolicyDigest: string;
-  readonly policyByRef: Readonly<Record<string, Policy>>;
-  readonly stages: Readonly<Record<string, StageProjection>>;
-  readonly tickets: Readonly<Record<string, TicketProjection>>;
-  readonly notes: readonly NoteProjection[];
-  readonly alerts: Readonly<Record<string, AlertProjection>>;
-  readonly approvals: readonly ApprovalProjection[];
-  readonly artifactCount: number;
-  readonly pendingOutboxCount: number;
-}
-
-export interface RemoteHistoryEntry {
-  readonly seq: number;
-  readonly digest: string;
-  readonly kind: ArtifactKind;
-  readonly ref?: string;
-  readonly parents: readonly string[];
-  readonly policyRef?: string;
-  readonly signedAt: number;
-  readonly summary: string;
-  readonly message?: string;
-  readonly signers: readonly string[];
-  readonly delegation?: VerifiedDelegationAttribution;
-  readonly stageId?: string;
-  readonly baseCommit?: string;
-  readonly stageDigest?: string;
-  readonly ticketId?: string;
-}
-
-export interface RemoteHistoryResponse {
-  readonly bedstoneId: string;
-  readonly totalArtifacts: number;
-  readonly count: number;
-  readonly entries: readonly RemoteHistoryEntry[];
-  readonly nextCursor: number | null;
-}
-
-export interface RemoteDiffResponse {
-  readonly bedstoneId: string;
-  readonly from: {
-    readonly label: string;
-    readonly kind: "ref" | "stage" | "artifact";
-    readonly digest: string;
-  };
-  readonly to: {
-    readonly label: string;
-    readonly kind: "ref" | "stage" | "artifact";
-    readonly digest: string;
-  };
-  readonly diff: TreeDiff;
-}
-
-export interface RemoteListedFileEntry {
-  readonly path: string;
-  readonly sha256: string;
-  readonly size: number;
-  readonly mode: string;
-  readonly storage?: "inline" | "r2";
-  readonly inline?: boolean;
-  readonly encoding?: "utf8" | "base64";
-  readonly content?: string;
-}
-
-export interface RemoteListFilesResponse {
-  readonly bedstoneId: string;
-  readonly ref: string;
-  readonly prefix: string;
-  readonly entries: readonly RemoteListedFileEntry[];
-  readonly count: number;
-  readonly inline: boolean;
-  readonly inlineBytes: number;
-  readonly truncated: boolean;
-  readonly nextCursor: string | null;
-}
-
-export type RemoteJsonOutcome<T> =
-  | { readonly status: "ok"; readonly value: T; readonly etag?: string }
-  | { readonly status: "route_unavailable" }
-  | { readonly status: "error"; readonly error: BedstoneError };
-
-export const REMOTE_MAX_JSON_REQUEST_BYTES = 16 * 1024 * 1024;
-export const REMOTE_MAX_BLOB_REQUEST_BYTES = 32 * 1024 * 1024;
-export const REMOTE_MAX_INLINE_BLOB_ENTRIES = 4096;
-export const REMOTE_BLOB_UPLOAD_CONCURRENCY = 6;
-const REMOTE_BLOB_UPLOAD_MAX_ATTEMPTS = 3;
-const REMOTE_BLOB_UPLOAD_BASE_BACKOFF_MS = 50;
+export type Query = Readonly<Record<string, string | number | boolean | undefined>>;
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+const UPLOAD_CONCURRENCY = 6;
+const UPLOAD_ATTEMPTS = 3;
+const UPLOAD_BACKOFF_MS = 50;
 
 export interface RemoteEndpoint {
   /** Full request URL. It can carry secrets from the base URL, so never print it. */
@@ -151,70 +35,60 @@ export interface RemoteEndpoint {
 }
 
 /** Matches the token in a path segment such as `<actor id>@<token>`, the form some gateways use. */
-const PATH_TOKEN_RE = /(?<=[^/]@)[^/]+/g;
+const PATH_TOKEN = /(?<=[^/]@)[^/]+/g;
 const REDACTED = "[redacted]";
 
 /**
  * Builds the URL of one endpoint under a remote base URL. Query parameters of the base URL are kept
  * as written, except those that the endpoint sets itself.
  */
-export function resolveRemoteEndpoint(
-  baseUrl: string,
-  path: string,
-  query: Readonly<Record<string, string>> = {},
-): Result<RemoteEndpoint, BedstoneError> {
-  const invalid = (message: string): Result<never, BedstoneError> =>
-    err({ code: "InvalidManifest", message });
+export function resolveRemoteEndpoint(baseUrl: string, path: string, query: Query = {}): CliResult<RemoteEndpoint> {
   let url: URL;
   try {
     url = new URL(baseUrl);
   } catch {
-    return invalid(
-      "Invalid remote URL (expected an absolute URL such as https://example.com/repos/my-repo)",
-    );
+    return fail("Invalid remote URL (expected an absolute URL such as https://example.com/repos/my-repo)");
   }
   if (url.protocol !== "https:" && url.protocol !== "http:") {
-    return invalid(
-      `Unsupported remote URL scheme "${url.protocol}" (only https:// and loopback http:// are allowed)`,
-    );
+    return fail(`Unsupported remote URL scheme "${url.protocol}" (only https:// and loopback http:// are allowed)`);
   }
   if (url.protocol === "http:" && !LOOPBACK_HOSTS.has(url.hostname.toLowerCase())) {
-    return invalid(
+    return fail(
       `Remote URL for host "${url.host}" must use https:// (http:// is permitted only for loopback hosts localhost, 127.0.0.1, or [::1])`,
     );
   }
-  if (url.username !== "" || url.password !== "") {
-    return invalid("Remote URL must not contain embedded credentials");
-  }
-  if (baseUrl.includes("#")) {
-    return invalid("Remote URL must not contain a fragment (#...)");
-  }
+  if (url.username !== "" || url.password !== "") return fail("Remote URL must not contain embedded credentials");
+  if (baseUrl.includes("#")) return fail("Remote URL must not contain a fragment (#...)");
 
+  const own = Object.entries(query).flatMap(([name, value]) => (value === undefined ? [] : [[name, String(value)]]));
+  const ownNames = new Set(own.map(([name]) => name));
   url.pathname = `${url.pathname.replace(/\/+$/, "")}/${path.replace(/^\/+/, "")}`;
   const kept = url.search
     .slice(1)
     .split("&")
     .filter((pair) => {
       const [name] = [...new URLSearchParams(pair).keys()];
-      return name !== undefined && !Object.hasOwn(query, name);
+      return name !== undefined && !ownNames.has(name);
     });
-  const added = new URLSearchParams(query).toString();
+  const added = new URLSearchParams(own).toString();
   url.search = [...kept, ...(added ? [added] : [])].join("&");
-  return ok({
-    url: url.toString(),
-    label: `${url.origin}${url.pathname.replace(PATH_TOKEN_RE, REDACTED)}`,
-  });
+  return ok({ url: url.toString(), label: `${url.origin}${url.pathname.replace(PATH_TOKEN, REDACTED)}` });
+}
+
+/** The base URL of the host that serves a repository at `/repos/{repo}` (§21.9). Other URLs are unchanged. */
+export function hostBaseUrl(baseUrl: string): string {
+  return baseUrl.replace(/\/repos\/[^/?#]+\/*(?=$|[?#])/, "");
 }
 
 /**
- * Removes the base URL's query values and path tokens from text that a server or `fetch` produced,
- * because either can echo the request URL. Short values are removed only as `name=value`, so that a
- * value like `dev` does not blank out ordinary words.
+ * Lists every form in which a secret of the configuration can show up in text that a server or
+ * `fetch` produced, because either can echo the request. Short values are removed only as
+ * `name=value`, so that a value like `dev` does not blank out ordinary words.
  */
-function redactRemoteSecrets<T>(value: T, baseUrl: string): T {
-  const { search, searchParams, pathname } = new URL(baseUrl);
+function secretsOf({ url, token }: RemoteConfig): readonly (readonly [string, string])[] {
+  const { search, searchParams, pathname } = new URL(url);
   const replacements = new Map<string, string>();
-  const add = (name: string, secret: string) => {
+  const add = (name: string, secret: string): void => {
     if (secret === "") return;
     replacements.set(`${name}=${secret}`, `${name}=${REDACTED}`);
     if (secret.length >= 8) replacements.set(secret, REDACTED);
@@ -224,756 +98,189 @@ function redactRemoteSecrets<T>(value: T, baseUrl: string): T {
     add(name, encodeURIComponent(secret));
   }
   for (const pair of search.slice(1).split("&")) {
-    const eq = pair.indexOf("=");
-    if (eq !== -1) add(pair.slice(0, eq), pair.slice(eq + 1));
+    const at = pair.indexOf("=");
+    if (at !== -1) add(pair.slice(0, at), pair.slice(at + 1));
   }
-  for (const [token] of pathname.matchAll(PATH_TOKEN_RE)) {
-    replacements.set(`@${token}`, `@${REDACTED}`);
+  for (const [secret] of pathname.matchAll(PATH_TOKEN)) {
+    replacements.set(`@${secret}`, `@${REDACTED}`);
+    if (secret.length >= 8) replacements.set(secret, REDACTED);
+  }
+  if (token) {
+    replacements.set(`Bearer ${token}`, `Bearer ${REDACTED}`);
     if (token.length >= 8) replacements.set(token, REDACTED);
   }
-  const ordered = [...replacements].sort(([a], [b]) => b.length - a.length);
-
-  const visit = (node: unknown): unknown => {
-    if (typeof node === "string") {
-      return ordered.reduce((text, [from, to]) => text.replaceAll(from, () => to), node);
-    }
-    if (Array.isArray(node)) return node.map(visit);
-    if (node !== null && typeof node === "object") {
-      return Object.fromEntries(Object.entries(node).map(([k, v]) => [k, visit(v)]));
-    }
-    return node;
-  };
-  return visit(value) as T;
+  return [...replacements].sort(([a], [b]) => b.length - a.length);
 }
 
-function describeFetchError(e: unknown, baseUrl: string): string {
-  return redactRemoteSecrets(e instanceof Error ? e.message : String(e), baseUrl);
+function isObject(value: unknown): value is Readonly<Record<string, unknown>> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function buildHeaders(
-  token: string | undefined,
-  extra?: Record<string, string>,
-): Record<string, string> {
-  const headers: Record<string, string> = { ...extra };
-  if (token) {
-    headers["Authorization"] = `Bearer ${token}`;
-  }
-  return headers;
+/** Percent-encodes a tree path and keeps the slashes between its segments (§21.1). */
+export function encodePath(path: string): string {
+  return path.split("/").map(encodeURIComponent).join("/");
 }
 
-function extractBedstoneError(
-  body: unknown,
-  fallbackMessage: string,
-  baseUrl: string,
-): BedstoneError {
-  if (body && typeof body === "object" && !Array.isArray(body)) {
-    const obj = body as Record<string, unknown>;
-    const candidate =
-      obj["error"] && typeof obj["error"] === "object"
-        ? (obj["error"] as Record<string, unknown>)
-        : obj;
-    if (
-      typeof candidate["code"] === "string" &&
-      typeof candidate["message"] === "string"
-    ) {
-      return redactRemoteSecrets(candidate, baseUrl) as unknown as BedstoneError;
-    }
-  }
-  return {
-    code: "InvalidManifest",
-    message: fallbackMessage,
-  };
-}
+/** The HTTP interface of a host (§21.1), under the base URL of one repository. */
+export class RemoteHost {
+  /** Blobs are fetched one at a time, when something reads them. */
+  readonly blobs: BlobSource = { get: (sha256) => this.fetchBlob(sha256) };
+  private readonly secrets: readonly (readonly [string, string])[];
 
-function isUnknownRoute404(body: unknown): boolean {
-  if (body === null || typeof body !== "object" || Array.isArray(body)) {
-    return true;
-  }
-  const obj = body as Record<string, unknown>;
-  const errObj =
-    obj["error"] && typeof obj["error"] === "object"
-      ? (obj["error"] as Record<string, unknown>)
-      : null;
-  if (!errObj || typeof errObj["message"] !== "string") {
-    return true;
-  }
-  return errObj["message"].startsWith("Unknown route ");
-}
-
-async function fetchRemoteJson<T>(
-  remote: RemoteConfig,
-  path: string,
-  query: Readonly<Record<string, string>>,
-  io: CliIo,
-): Promise<RemoteJsonOutcome<T>> {
-  const fetchFn = io.fetch;
-  if (!fetchFn) {
-    return {
-      status: "error",
-      error: {
-        code: "InvalidManifest",
-        message: "HTTP fetch is unavailable in this environment",
-      },
-    };
-  }
-
-  if (remote.token !== undefined && /[\r\n]/.test(remote.token)) {
-    return {
-      status: "error",
-      error: {
-        code: "InvalidManifest",
-        message: "Remote bearer token must not contain CR or LF characters",
-      },
-    };
-  }
-  const endpointRes = resolveRemoteEndpoint(remote.url, path, query);
-  if (!endpointRes.ok) {
-    return { status: "error", error: endpointRes.error };
-  }
-  const endpoint = endpointRes.value;
-  let response: Response;
-  try {
-    response = await fetchFn(endpoint.url, {
-      method: "GET",
-      headers: buildHeaders(remote.token, {
-        Accept: "application/json",
-      }),
-    });
-  } catch (e) {
-    return {
-      status: "error",
-      error: {
-        code: "InvalidManifest",
-        message: `Failed to reach remote endpoint "${endpoint.label}": ${describeFetchError(e, remote.url)}`,
-      },
-    };
-  }
-
-  let parsed: unknown = null;
-  try {
-    parsed = await response.json();
-  } catch {
-    parsed = null;
-  }
-
-  if (response.status === 405 || response.status === 501) {
-    return { status: "route_unavailable" };
-  }
-  if (response.status === 404 && isUnknownRoute404(parsed)) {
-    return { status: "route_unavailable" };
-  }
-
-  if (!response.ok) {
-    return {
-      status: "error",
-      error: extractBedstoneError(
-        parsed,
-        `Remote GET ${endpoint.label} failed with HTTP ${response.status}`,
-        remote.url,
-      ),
-    };
-  }
-
-  if (
-    parsed &&
-    typeof parsed === "object" &&
-    !Array.isArray(parsed) &&
-    (parsed as Record<string, unknown>)["ok"] === true &&
-    "value" in (parsed as Record<string, unknown>)
+  private constructor(
+    private readonly config: RemoteConfig,
+    private readonly io: CliIo,
   ) {
-    const value = (parsed as { value: T }).value;
-    if (remote.expectedBedstoneId !== undefined) {
-      const actualId =
-        value &&
-        typeof value === "object" &&
-        typeof (value as Record<string, unknown>)["bedstoneId"] === "string"
-          ? ((value as Record<string, unknown>)["bedstoneId"] as string)
-          : undefined;
-      if (actualId !== remote.expectedBedstoneId) {
-        return {
-          status: "error",
-          error: {
-            code: "DigestMismatch",
-            message: `Remote bedstoneId "${actualId ?? "(missing)"}" does not match expected "${remote.expectedBedstoneId}"`,
-            expected: remote.expectedBedstoneId,
-            actual: actualId,
-            target: "bedstone_id",
-          },
-        };
+    this.secrets = secretsOf(config);
+  }
+
+  static open(config: RemoteConfig, io: CliIo): CliResult<RemoteHost> {
+    const base = resolveRemoteEndpoint(config.url, "/");
+    if (!base.ok) return base;
+    if (config.token !== undefined && /[\r\n]/.test(config.token)) {
+      return fail("Remote bearer token must not contain CR or LF characters");
+    }
+    return ok(new RemoteHost(config, io));
+  }
+
+  /** The value of a JSON route. */
+  async get(path: string, query: Query = {}): Promise<CliResult<JsonValue>> {
+    const sent = await this.send("GET", path, query);
+    return sent.ok ? this.readEnvelope("GET", sent.value) : sent;
+  }
+
+  async post(path: string, body: string): Promise<CliResult<JsonValue>> {
+    const sent = await this.send("POST", path, {}, { body, type: "application/json" });
+    const answer = sent.ok ? await this.readEnvelope("POST", sent.value) : sent;
+    if (answer.ok || answer.error.code !== "CliError") return answer;
+    return err({ ...answer.error, outcome: "unknown" });
+  }
+
+  /** The body of a route that does not answer with JSON. */
+  async getBytes(path: string, query: Query = {}): Promise<CliResult<Uint8Array>> {
+    const sent = await this.send("GET", path, query);
+    if (!sent.ok) return sent;
+    const { response, label } = sent.value;
+    const bytes = await this.readBody(response, label);
+    return bytes.ok && !response.ok ? this.refusal("GET", sent.value, bytes.value) : bytes;
+  }
+
+  /** Uploads blobs a few at a time and stops at the first failure. */
+  async putBlobs(blobs: ReadonlyMap<string, Uint8Array>): Promise<CliResult<void>> {
+    const queue = [...blobs];
+    let failure: { readonly ok: false; readonly error: Failure } | undefined;
+    const work = async (): Promise<void> => {
+      for (let next = queue.shift(); next && !failure; next = queue.shift()) {
+        const put = await this.putBlob(next[1]);
+        if (!put.ok) failure ??= put;
       }
-    }
-    const etag = response.headers.get("etag") ?? undefined;
-    return {
-      status: "ok",
-      value,
-      ...(etag ? { etag } : {}),
     };
+    await Promise.all(Array.from({ length: UPLOAD_CONCURRENCY }, work));
+    return failure ?? ok(undefined);
   }
 
-  return {
-    status: "error",
-    error: extractBedstoneError(
-      parsed,
-      `Unexpected JSON response from GET ${endpoint.label}`,
-      remote.url,
-    ),
-  };
-}
-
-export async function fetchRemoteRefs(
-  remote: RemoteConfig,
-  io: CliIo,
-): Promise<RemoteJsonOutcome<RemoteRefsSummary>> {
-  return fetchRemoteJson<RemoteRefsSummary>(remote, "/refs", {}, io);
-}
-
-export async function fetchRemoteStateWithoutTrees(
-  remote: RemoteConfig,
-  io: CliIo,
-): Promise<RemoteJsonOutcome<RemoteStateWithoutTrees>> {
-  return fetchRemoteJson<RemoteStateWithoutTrees>(
-    remote,
-    "/state",
-    { includeTrees: "false" },
-    io,
-  );
-}
-
-export async function fetchRemoteHistory(
-  remote: RemoteConfig,
-  query: {
-    readonly ref?: string;
-    readonly kinds?: readonly ArtifactKind[];
-    readonly limit?: number;
-    readonly cursor?: number;
-    readonly reverse?: boolean;
-  },
-  io: CliIo,
-): Promise<RemoteJsonOutcome<RemoteHistoryResponse>> {
-  const params: Record<string, string> = {};
-  if (query.ref !== undefined) params["ref"] = query.ref;
-  if (query.kinds && query.kinds.length > 0) {
-    params["kind"] = query.kinds.join(",");
-  }
-  if (query.limit !== undefined) params["limit"] = String(query.limit);
-  if (query.cursor !== undefined) params["cursor"] = String(query.cursor);
-  if (query.reverse === true) params["reverse"] = "true";
-  return fetchRemoteJson<RemoteHistoryResponse>(
-    remote,
-    "/history",
-    params,
-    io,
-  );
-}
-
-export async function fetchRemoteStageGates(
-  remote: RemoteConfig,
-  stageDigest: string,
-  ref: string | undefined,
-  io: CliIo,
-): Promise<RemoteJsonOutcome<StageGateEvaluation>> {
-  return fetchRemoteJson<StageGateEvaluation>(
-    remote,
-    `/stages/${encodeURIComponent(stageDigest)}/gates`,
-    ref !== undefined ? { ref } : {},
-    io,
-  );
-}
-
-export async function fetchRemoteDiff(
-  remote: RemoteConfig,
-  query: { readonly from: string; readonly to: string },
-  io: CliIo,
-): Promise<RemoteJsonOutcome<RemoteDiffResponse>> {
-  return fetchRemoteJson<RemoteDiffResponse>(
-    remote,
-    "/diff",
-    { from: query.from, to: query.to },
-    io,
-  );
-}
-
-export async function fetchRemoteFiles(
-  remote: RemoteConfig,
-  query: {
-    readonly ref?: string;
-    readonly prefix?: string;
-    readonly inline?: boolean;
-    readonly limit?: number;
-    readonly cursor?: string;
-  },
-  io: CliIo,
-): Promise<RemoteJsonOutcome<RemoteListFilesResponse>> {
-  const params: Record<string, string> = {};
-  if (query.ref !== undefined) params["ref"] = query.ref;
-  if (query.prefix !== undefined && query.prefix.length > 0) {
-    params["prefix"] = query.prefix;
-  }
-  if (query.inline === true) params["inline"] = "true";
-  if (query.limit !== undefined) params["limit"] = String(query.limit);
-  if (query.cursor !== undefined) params["cursor"] = query.cursor;
-  return fetchRemoteJson<RemoteListFilesResponse>(
-    remote,
-    "/files",
-    params,
-    io,
-  );
-}
-
-/**
- * Reconstructs a ref's FileTree metadata from a remote BedstoneDO via paginated
- * GET /files?ref=<ref>&inline=false without downloading blobs or full bundles.
- */
-export async function fetchRemoteFileTree(
-  remote: RemoteConfig,
-  ref: string,
-  io: CliIo,
-): Promise<RemoteJsonOutcome<{ readonly bedstoneId: string; readonly tree: FileTree }>> {
-  const tree: Record<string, FileEntry> = {};
-  let cursor: string | undefined;
-  let bedstoneId = "";
-
-  for (let page = 0; page < 1000; page++) {
-    const res = await fetchRemoteFiles(
-      remote,
-      { ref, inline: false, limit: 1000, ...(cursor ? { cursor } : {}) },
-      io,
-    );
-    if (res.status !== "ok") {
-      return res;
-    }
-    bedstoneId = res.value.bedstoneId;
-    for (const entry of res.value.entries) {
-      Object.defineProperty(tree, entry.path, {
-        value: { sha256: entry.sha256, size: entry.size, mode: entry.mode },
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
-    }
-    if (!res.value.nextCursor) {
-      return { status: "ok", value: { bedstoneId, tree } };
-    }
-    cursor = res.value.nextCursor;
-  }
-
-  return {
-    status: "error",
-    error: {
-      code: "InvalidManifest",
-      message: "Exceeded maximum page count while listing remote files",
-    },
-  };
-}
-
-/**
- * Fetches an NDJSON bundle from a remote BedstoneDO HTTP endpoint and
- * cryptographically verifies the entire repository locally via @bedstone/core.
- */
-export async function fetchAndVerifyRemoteRepo(
-  remote: RemoteConfig,
-  io: CliIo,
-  options?: {
-    readonly expectedBedstoneId?: string;
-    readonly verifyOptions?: VerifyOptions;
-  },
-): Promise<Result<LoadedVerifiedRepo & { readonly rawBundle: string }, BedstoneError>> {
-  const fetchFn = io.fetch;
-  if (!fetchFn) {
-    return err({
-      code: "InvalidManifest",
-      message: "HTTP fetch is unavailable in this environment",
-    });
-  }
-
-  if (remote.token !== undefined && /[\r\n]/.test(remote.token)) {
-    return err({
-      code: "InvalidManifest",
-      message: "Remote bearer token must not contain CR or LF characters",
-    });
-  }
-  const endpointRes = resolveRemoteEndpoint(remote.url, "/bundle");
-  if (!endpointRes.ok) {
-    return endpointRes;
-  }
-  const endpoint = endpointRes.value;
-  let response: Response;
-  try {
-    response = await fetchFn(endpoint.url, {
-      method: "GET",
-      headers: buildHeaders(remote.token, {
-        Accept: "application/x-ndjson, text/plain",
-      }),
-    });
-  } catch (e) {
-    return err({
-      code: "InvalidManifest",
-      message: `Failed to reach remote endpoint "${endpoint.label}": ${describeFetchError(e, remote.url)}`,
-    });
-  }
-
-  if (!response.ok) {
-    let parsed: unknown = null;
-    try {
-      parsed = await response.json();
-    } catch {
-      // non-JSON error body
-    }
-    return err(
-      extractBedstoneError(
-        parsed,
-        `Remote GET ${endpoint.label} failed with HTTP ${response.status}`,
-        remote.url,
-      ),
-    );
-  }
-
-  const rawBundle = await response.text();
-  const decodedRes = await decodeBundle(rawBundle);
-  if (!decodedRes.ok) {
-    return decodedRes;
-  }
-  const decoded = decodedRes.value;
-
-  const pinnedId = options?.expectedBedstoneId ?? remote.expectedBedstoneId;
-  const verifyRes = await verifyRepository(
-    {
-      expectedBedstoneId: pinnedId ?? decoded.bedstoneId,
-      artifacts: decoded.records.map((r) => ({
-        rawJson: r.rawJson,
-        expectedDigest: r.digest,
-      })),
-    },
-    {
-      ...options?.verifyOptions,
-      verifyBlobs: true,
-      ports: {
-        ...options?.verifyOptions?.ports,
-        blobs: decoded.blobStore,
-      },
-    },
-  );
-  if (!verifyRes.ok) {
-    return verifyRes;
-  }
-
-  return ok({
-    source: "remote",
-    state: verifyRes.value,
-    blobStore: decoded.blobStore,
-    blobCount: decoded.blobs.size,
-    storePaths: null,
-    rawBundle,
-    ...(decoded.checkpoint !== undefined
-      ? {
-          checkpoint: decoded.checkpoint,
-          checkpointDigest: decoded.checkpointDigest,
-        }
-      : {}),
-  });
-}
-
-type RemoteBlobUploadOutcome =
-  | { readonly status: "ok" }
-  | { readonly status: "route_unavailable" }
-  | { readonly status: "error"; readonly error: BedstoneError };
-
-function isTransientBlobUploadStatus(status: number): boolean {
-  return status === 408 || status === 429 || (status >= 500 && status <= 599);
-}
-
-function delayMs(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-export async function uploadRemoteBlob(
-  remote: RemoteConfig,
-  sha256: string,
-  bytes: Uint8Array,
-  io: CliIo,
-  maxAttempts = REMOTE_BLOB_UPLOAD_MAX_ATTEMPTS,
-): Promise<RemoteBlobUploadOutcome> {
-  const fetchFn = io.fetch;
-  if (!fetchFn) {
-    return {
-      status: "error",
-      error: {
-        code: "InvalidManifest",
-        message: "HTTP fetch is unavailable in this environment",
-      },
-    };
-  }
-  if (bytes.byteLength > REMOTE_MAX_BLOB_REQUEST_BYTES) {
-    return {
-      status: "error",
-      error: {
-        code: "InvalidManifest",
-        message: `Blob "${sha256}" (${bytes.byteLength} bytes) exceeds maximum single-blob upload limit of ${REMOTE_MAX_BLOB_REQUEST_BYTES} bytes`,
-        path: "blobs",
-      },
-    };
-  }
-  const endpointRes = resolveRemoteEndpoint(remote.url, "/blobs", { sha256 });
-  if (!endpointRes.ok) {
-    return { status: "error", error: endpointRes.error };
-  }
-  const endpoint = endpointRes.value;
-  const attempts = Math.max(1, maxAttempts);
-
-  for (let attempt = 1; attempt <= attempts; attempt++) {
-    let response: Response;
-    try {
-      const payload = new Uint8Array(bytes.byteLength);
-      payload.set(bytes);
-      response = await fetchFn(endpoint.url, {
-        method: "PUT",
-        headers: buildHeaders(remote.token, {
-          "Content-Type": "application/octet-stream",
-          Accept: "application/json",
-        }),
-        body: payload,
-      });
-    } catch (e) {
-      if (attempt < attempts) {
-        await delayMs(REMOTE_BLOB_UPLOAD_BASE_BACKOFF_MS * attempt);
+  /** A blob is named by its content, so an upload that may have arrived can be repeated. */
+  private async putBlob(bytes: Uint8Array): Promise<CliResult<void>> {
+    for (let attempt = 1; ; attempt++) {
+      const sent = await this.send("PUT", "/blobs", {}, { body: bytes as BodyInit, type: "application/octet-stream" });
+      const status = sent.ok ? sent.value.response.status : 0;
+      const transient = status === 0 || status === 408 || status === 429 || status >= 500;
+      if (transient && attempt < UPLOAD_ATTEMPTS) {
+        await new Promise((resolve) => setTimeout(resolve, UPLOAD_BACKOFF_MS * attempt));
         continue;
       }
-      return {
-        status: "error",
-        error: {
-          code: "InvalidManifest",
-          message: `Failed to upload blob "${sha256}" to "${endpoint.label}" after ${attempts} attempts: ${describeFetchError(e, remote.url)}`,
-        },
-      };
+      if (!sent.ok) return sent;
+      const stored = await this.readEnvelope("PUT", sent.value);
+      return stored.ok ? ok(undefined) : stored;
     }
+  }
 
-    let parsed: unknown = null;
+  private async fetchBlob(sha256: string): Promise<Uint8Array | undefined> {
+    if (!isDigest(sha256)) return undefined;
+    const blob = await this.getBytes(`/blobs/${sha256}`);
+    if (!blob.ok) {
+      if (blob.error.code === "NotFound" || blob.error.code === "BlobUnavailable") return undefined;
+      throw new Failed(blob.error);
+    }
+    if ((await sha256Hex(blob.value)) !== sha256) {
+      throw new Failed({ code: "DigestMismatch", message: `The host sent other bytes for blob ${sha256}` });
+    }
+    return blob.value;
+  }
+
+  private async send(
+    method: "GET" | "POST" | "PUT",
+    path: string,
+    query: Query,
+    payload?: { readonly body: BodyInit; readonly type: string },
+  ): Promise<CliResult<Sent>> {
+    const endpoint = resolveRemoteEndpoint(this.config.url, path, query);
+    if (!endpoint.ok) return endpoint;
+    const { url, label } = endpoint.value;
+    const headers: Record<string, string> = {};
+    if (this.config.token) headers["Authorization"] = `Bearer ${this.config.token}`;
+    if (payload) headers["Content-Type"] = payload.type;
     try {
-      parsed = await response.json();
-    } catch {
-      parsed = null;
+      const response = await this.io.fetch(url, { method, headers, ...(payload ? { body: payload.body } : {}) });
+      return ok({ response, label });
+    } catch (cause) {
+      return fail(`Failed to reach the remote endpoint "${label}": ${this.redact(reasonOf(cause))}`);
     }
-
-    if (response.status === 405 || response.status === 501) {
-      return { status: "route_unavailable" };
-    }
-    if (response.status === 404 && isUnknownRoute404(parsed)) {
-      return { status: "route_unavailable" };
-    }
-
-    if (!response.ok) {
-      if (isTransientBlobUploadStatus(response.status) && attempt < attempts) {
-        await delayMs(REMOTE_BLOB_UPLOAD_BASE_BACKOFF_MS * attempt);
-        continue;
-      }
-      return {
-        status: "error",
-        error: extractBedstoneError(
-          parsed,
-          `Remote PUT ${endpoint.label} failed with HTTP ${response.status}`,
-          remote.url,
-        ),
-      };
-    }
-
-    if (
-      parsed &&
-      typeof parsed === "object" &&
-      (parsed as Record<string, unknown>)["ok"] === false
-    ) {
-      return {
-        status: "error",
-        error: extractBedstoneError(
-          parsed,
-          `Remote rejected blob upload "${sha256}"`,
-          remote.url,
-        ),
-      };
-    }
-
-    return { status: "ok" };
   }
 
-  return {
-    status: "error",
-    error: {
-      code: "InvalidManifest",
-      message: `Failed to upload blob "${sha256}" to "${endpoint.label}"`,
-    },
-  };
+  private async readBody(response: Response, label: string): Promise<CliResult<Uint8Array>> {
+    try {
+      return ok(new Uint8Array(await response.arrayBuffer()));
+    } catch (cause) {
+      return fail(`The response of "${label}" ended early: ${this.redact(reasonOf(cause))}`);
+    }
+  }
+
+  private async readEnvelope(method: string, sent: Sent): Promise<CliResult<JsonValue>> {
+    const { response, label } = sent;
+    const body = await this.readBody(response, label);
+    if (!body.ok) return body;
+    const envelope = parseBody(body.value);
+    if (response.ok && isObject(envelope) && envelope["ok"] === true && "value" in envelope) {
+      return ok(envelope["value"] as JsonValue);
+    }
+    return this.refusal(method, sent, body.value);
+  }
+
+  /** The error a host answered with, or a description of an answer that is not one. */
+  private refusal(method: string, { response, label }: Sent, body: Uint8Array): { readonly ok: false; readonly error: Failure } {
+    const envelope = parseBody(body);
+    const error = isObject(envelope) ? envelope["error"] : undefined;
+    if (isObject(error) && typeof error["message"] === "string" && Object.hasOwn(ERROR_CODES, String(error["code"]))) {
+      return err(this.redact(error) as unknown as BedstoneError);
+    }
+    return response.ok
+      ? fail(`Unexpected response from ${method} ${label}`)
+      : fail(`Remote ${method} ${label} failed with HTTP ${response.status}`);
+  }
+
+  private redact<T>(value: T): T {
+    const visit = (node: unknown): unknown => {
+      if (typeof node === "string") return this.secrets.reduce((text, [from, to]) => text.replaceAll(from, () => to), node);
+      if (Array.isArray(node)) return node.map(visit);
+      return isObject(node) ? Object.fromEntries(Object.entries(node).map(([name, member]) => [name, visit(member)])) : node;
+    };
+    return visit(value) as T;
+  }
 }
 
-export async function uploadRemoteBlobs(
-  remote: RemoteConfig,
-  blobs: ReadonlyMap<string, Uint8Array>,
-  io: CliIo,
-  concurrency = REMOTE_BLOB_UPLOAD_CONCURRENCY,
-): Promise<RemoteBlobUploadOutcome> {
-  if (blobs.size === 0) {
-    return { status: "ok" };
-  }
-  const entries = Array.from(blobs.entries());
-  for (const [sha, bytes] of entries) {
-    if (bytes.byteLength > REMOTE_MAX_BLOB_REQUEST_BYTES) {
-      return {
-        status: "error",
-        error: {
-          code: "InvalidManifest",
-          message: `Blob "${sha}" (${bytes.byteLength} bytes) exceeds maximum single-blob upload limit of ${REMOTE_MAX_BLOB_REQUEST_BYTES} bytes`,
-          path: "blobs",
-        },
-      };
-    }
-  }
-
-  // Probe the first blob so legacy remotes without PUT /blobs fall back immediately.
-  const first = await uploadRemoteBlob(remote, entries[0]![0], entries[0]![1], io);
-  if (first.status !== "ok" || entries.length === 1) {
-    return first;
-  }
-
-  const workerCount = Math.max(
-    1,
-    Math.min(Math.floor(concurrency), entries.length - 1),
-  );
-  let nextIdx = 1;
-  let failure: RemoteBlobUploadOutcome | null = null;
-
-  const runWorker = async (): Promise<void> => {
-    while (failure === null) {
-      const idx = nextIdx++;
-      if (idx >= entries.length) return;
-      const [sha, bytes] = entries[idx]!;
-      const outcome = await uploadRemoteBlob(remote, sha, bytes, io);
-      if (outcome.status !== "ok") {
-        failure = outcome;
-        return;
-      }
-    }
-  };
-
-  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
-  return failure ?? { status: "ok" };
+interface Sent {
+  readonly response: Response;
+  readonly label: string;
 }
 
-export async function submitRemoteArtifact(
-  remote: RemoteConfig,
-  artifact: SignedArtifact,
-  blobs: ReadonlyMap<string, Uint8Array> | undefined,
-  io: CliIo,
-): Promise<Result<{ digest?: string; response: unknown }, BedstoneError>> {
-  const fetchFn = io.fetch;
-  if (!fetchFn) {
-    return err({
-      code: "InvalidManifest",
-      message: "HTTP fetch is unavailable in this environment",
-    });
-  }
+function parseBody(body: Uint8Array): unknown {
+  const text = utf8Decode(body);
+  const parsed = text.ok ? parseStrictJson(text.value) : text;
+  return parsed.ok ? parsed.value : undefined;
+}
 
-  if (remote.token !== undefined && /[\r\n]/.test(remote.token)) {
-    return err({
-      code: "InvalidManifest",
-      message: "Remote bearer token must not contain CR or LF characters",
-    });
-  }
-  if (
-    remote.expectedBedstoneId !== undefined &&
-    artifact.kind !== "inception" &&
-    artifact.bedstone_id !== remote.expectedBedstoneId
-  ) {
-    return err({
-      code: "BindingMismatch",
-      message: `Artifact bedstone_id "${artifact.bedstone_id}" does not match expected pinned ID "${remote.expectedBedstoneId}"`,
-      field: "bedstone_id",
-      expected: remote.expectedBedstoneId,
-      actual: artifact.bedstone_id,
-    });
-  }
-
-  let inlineBlobs: Record<string, string> | undefined;
-  if (blobs && blobs.size > 0) {
-    const uploadRes = await uploadRemoteBlobs(remote, blobs, io);
-    if (uploadRes.status === "error") {
-      return err(uploadRes.error);
-    }
-    if (uploadRes.status === "route_unavailable") {
-      if (blobs.size > REMOTE_MAX_INLINE_BLOB_ENTRIES) {
-        return err({
-          code: "InvalidManifest",
-          message: `Remote does not support PUT /blobs and ${blobs.size} inline blobs exceeds maximum map size of ${REMOTE_MAX_INLINE_BLOB_ENTRIES}`,
-          path: "blobs",
-        });
-      }
-      inlineBlobs = {};
-      for (const [sha, bytes] of blobs.entries()) {
-        inlineBlobs[sha] = bytesToBase64Url(bytes);
-      }
-    }
-  }
-
-  const postBody = JSON.stringify({
-    manifest: artifact,
-    ...(inlineBlobs !== undefined && Object.keys(inlineBlobs).length > 0
-      ? { blobs: inlineBlobs }
-      : {}),
-  });
-  const postBodyBytes = utf8Encode(postBody).byteLength;
-  if (postBodyBytes > REMOTE_MAX_JSON_REQUEST_BYTES) {
-    return err({
-      code: "InvalidManifest",
-      message: `Remote artifact JSON payload (${postBodyBytes} bytes) exceeds maximum allowed request size of ${REMOTE_MAX_JSON_REQUEST_BYTES} bytes`,
-    });
-  }
-
-  const endpointRes = resolveRemoteEndpoint(remote.url, "/artifacts");
-  if (!endpointRes.ok) {
-    return endpointRes;
-  }
-  const endpoint = endpointRes.value;
-  let response: Response;
-  try {
-    response = await fetchFn(endpoint.url, {
-      method: "POST",
-      headers: buildHeaders(remote.token, {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      }),
-      body: postBody,
-    });
-  } catch (e) {
-    return err({
-      code: "InvalidManifest",
-      message: `Failed to reach remote endpoint "${endpoint.label}": ${describeFetchError(e, remote.url)}`,
-    });
-  }
-
-  let body: unknown = null;
-  try {
-    body = await response.json();
-  } catch {
-    // ignore non-JSON body
-  }
-
-  if (!response.ok) {
-    return err(
-      extractBedstoneError(
-        body,
-        `Remote POST ${endpoint.label} failed with HTTP ${response.status}`,
-        remote.url,
-      ),
-    );
-  }
-
-  if (body && typeof body === "object" && (body as Record<string, unknown>)["ok"] === false) {
-    return err(
-      extractBedstoneError(body, `Remote rejected artifact submission`, remote.url),
-    );
-  }
-
-  const digest =
-    body && typeof body === "object" && typeof (body as Record<string, unknown>)["digest"] === "string"
-      ? ((body as Record<string, unknown>)["digest"] as string)
-      : undefined;
-
-  return ok({ digest, response: body });
+/** A host refuses a larger artifact whatever its budgets are, so it is not worth sending. */
+export function fitsManifestLimit(canonical: string): boolean {
+  return utf8Encode(canonical).length <= LIMITS.manifestBytes;
 }
