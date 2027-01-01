@@ -248,6 +248,35 @@ describe("sync --full into a copy", () => {
     await work.json(["verify", "mirror", "--require-checkpoint"]);
   });
 
+  it("takes a full copy with --require-checkpoint when the latest checkpoint is the one it pinned, from a host and from a bundle", async () => {
+    await witnessed();
+    const pinOf = async (): Promise<{ checkpointVersion: number }> => JSON.parse((await storedLog()).split("\n")[0]!).pinnedCheckpoint;
+    const pin = await pinOf();
+    const latest = await work.json<Served>(["checkpoint", ...remote]);
+    // The host has signed nothing since the pin, so asking for the checkpoints after the pin would bring none.
+    expect([pin.checkpointVersion, latest.checkpoint.checkpointVersion]).toEqual([2, 2]);
+    const full = { cursor: { seq: 4 }, appliedCount: 0, attestedThroughSeq: 4, checkpoint: { checkpointVersion: 2 } };
+
+    host.forget();
+    expect(await sync("--full", "--require-checkpoint")).toMatchObject(full);
+    expect(host.requests.map(({ url }) => [url.pathname.split("/").at(-1), url.searchParams.get("checkpointsAfter")])).toEqual([["bundle", "1"]]);
+    expect([await held(), await pinOf()]).toEqual([[[1, 3], [2, 4]], pin]);
+
+    // A bundle of the whole log, which carries its latest checkpoint: the pinned one.
+    await work.json(["export", "--out", "pinned.ndjson", ...remote]);
+    const carried = must(await decodeBundle(await readFile(work.path("pinned.ndjson")))).checkpoints.map(({ checkpoint }) => checkpoint.checkpointVersion);
+    expect(carried).toEqual([2]);
+    expect(await work.json<Synced>(["sync", ...mirror, "--full", "--bundle", "pinned.ndjson", "--require-checkpoint"])).toMatchObject(full);
+    expect([await held(), await pinOf()]).toEqual([[[1, 3], [2, 4]], pin]);
+    expect(await work.json(["verify", "mirror", "--require-checkpoint"])).toMatchObject({ attestedThroughSeq: 4, checkpoint: { checkpointVersion: 2 } });
+
+    // A bundle without a checkpoint is no evidence of its own, and the copy stays as it is.
+    await work.json(["export", "--checkpoints-after", "2", "--out", "bare.ndjson", ...remote]);
+    const before = await storedLog();
+    expect((await work.failure(["sync", ...mirror, "--full", "--bundle", "bare.ndjson", "--require-checkpoint"])).code).toBe("CheckpointRequired");
+    expect(await storedLog()).toBe(before);
+  });
+
   it("does not place a checkpoint by the old numbering in a log that was numbered anew", async () => {
     await witnessed();
     await work.json(["export", "--checkpoints-after", "1", "--out", "log.ndjson", ...remote]);

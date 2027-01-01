@@ -3,7 +3,7 @@
 The TypeScript implementation of the [Bedstone](https://bedstone.dev) protocol, version 0.3: verify, explain, and sync a signed artifact repository without trusting the host that serves it.
 
 - **No runtime dependencies.** Strict ESM TypeScript on standard WebCrypto.
-- **The same results everywhere.** Node 24 and Bun run one conformance suite and must print identical bytes.
+- **The same results everywhere.** Node 24.7 and Bun run one conformance suite and must print identical bytes.
 - **Typed results.** An expected failure is `{ ok: false, error }` with a `code`, and never an exception.
 - **No hidden clock.** Any function that depends on time takes it as an argument.
 
@@ -90,7 +90,7 @@ Everything that reads a bundle takes `maxRecordBytes`, the longest record to hol
 
 `ml-dsa-65`, `ecdsa-p384`, `ecdsa-p256`, `ed25519`, and `webauthn-es256`. Each of the last four can be paired with an `ml-dsa-65` companion as one hybrid key.
 
-Node 24 and Bun support all five. Cloudflare Workers need the `webcrypto_modern_algorithms` compatibility flag for `ml-dsa-65`. Call `detectKeyTypeSupport()` at startup to find out. A runtime that lacks an algorithm returns `UnsupportedAlgorithm`, which says nothing about whether the signature is valid.
+Node 24.7 or later and Bun support all five. Cloudflare Workers need the `webcrypto_modern_algorithms` compatibility flag for `ml-dsa-65`. Call `detectKeyTypeSupport()` at startup to find out. A runtime that lacks an algorithm returns `UnsupportedAlgorithm`, which says nothing about whether the signature is valid.
 
 Core ships no cryptography of its own beyond WebCrypto. Where a runtime lacks a key type, such as `ml-dsa-65` in a browser, you can supply a verifier for it:
 

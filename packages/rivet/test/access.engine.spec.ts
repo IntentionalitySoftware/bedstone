@@ -275,6 +275,28 @@ describe("access tokens", () => {
     expect(codeOf(await push(repo, fromInception, both))).toBe("ok");
   });
 
+  it("lets a token that names paths and no refs write where the head of main is still the inception artifact", async (t) => {
+    const repo = await createRepo(await startHarness(t), { files: { "docs/a.md": "a\n", "src/b.ts": "b\n" } });
+    const { log } = repo;
+    const inception = log.heads.main;
+    // Without refs every ref is listed, main among them, so the tree of the inception artifact is one it may change.
+    const byPath = repo.as(await repo.mint({ scopes: ALL_SCOPES, pathPrefixes: ["docs"] }));
+    const stage = async (body: object) => log.make("stage", await log.stageBody(body), { by: "builder" });
+    const inside = await stage({ delta: { set: { "docs/new.md": "n\n" } } });
+    const outside = await stage({ delta: { set: { "src/new.ts": "n\n" } } });
+    const branch = await stage({ ref: "side", files: { "docs/a.md": "a\n", "src/b.ts": "b\n", "docs/side.md": "s\n" }, base: inception });
+    const commit = await log.make("commit", await log.commitBody({ delta: { set: { "docs/committed.md": "c\n" } } }));
+    for (const made of [inside, outside, branch, commit]) expect([made.artifact.baseCommit ?? made.artifact.parents[0]]).toEqual([inception]);
+
+    expect(codeOf(await push(repo, outside, byPath))).toBe("Forbidden");
+    expect(codeOf(await push(repo, inside, byPath))).toBe("ok");
+    expect(codeOf(await push(repo, branch, byPath))).toBe("ok");
+    log.add(inside);
+    const promotion = await log.make("promote", await log.promoteBody(inside.digest));
+    expect(codeOf(await push(repo, promotion, byPath))).toBe("ok");
+    expect(codeOf(await push(repo, commit, byPath))).not.toBe("Forbidden");
+  });
+
   it("RIVET-07: a token for one actor key cannot create or use a repository under another", async (t) => {
     const harness = await startHarness(t);
     const a = await createRepo(harness);
