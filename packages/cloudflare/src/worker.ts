@@ -1,290 +1,159 @@
-import { sha256Hex, type BedstoneError } from "@bedstone/core";
-import { BedstoneDO } from "./bedstone-do.js";
+import { detectKeyTypeSupport, PROTOCOL_VERSION, sha256Hex, type BedstoneError, type KeyType } from "@bedstone/core";
+import { requireScope, requireUnconfined } from "./access.js";
+import { BedstoneDO, type RepositorySummary } from "./bedstone-do.js";
+import { errorResponse, invalid, must, notFound, Query, Refusal, refuse, valueResponse } from "./http.js";
+import { checkDeclaredSize } from "./ingress.js";
+import { HostConfigError, rateLimited, resolveLimits } from "./resources.js";
+import { bearerToken, isRepoId, isRepoKey, unauthorized, verifyToken, type TokenClaims } from "./tokens.js";
 import {
-  EDGE_BLOB_BEDSTONE_ID_HEADER,
-  EDGE_BLOB_LOOKUP_HEADER,
-  EDGE_BLOB_SIZE_HEADER,
-  formatR2BlobKey,
-} from "./blobs.js";
-import {
-  checkDeclaredBodySize,
-  decodePathname,
-  invalidPathEncodingError,
-} from "./ingress.js";
-import {
-  rateLimitedError,
-  resolveResourceLimits,
-  ResourceLimitsConfigError,
-  type BedstoneHostError,
-  type BedstoneResourceLimits,
-  type ResolvedBedstoneResourceLimits,
-} from "./resources.js";
-import {
-  areTokensRequired,
-  extractBearerToken,
-  tokenVerifierConfigFromEnv,
-  verifyCapabilityToken,
-} from "./tokens.js";
-import {
-  bedstoneErrorToHttpStatus,
+  describeHost,
+  EDGE_KEY_HEADER,
+  EDGE_LOOKUP_HEADER,
+  EDGE_SIZE_HEADER,
+  SUMMARY_HEADER,
+  tokenKeysOf,
   type BedstoneEnv,
-  type CapabilityTokenVerifierConfig,
 } from "./types.js";
 
 export { BedstoneDO };
 
-export interface BedstoneWorkerOptions {
-  readonly resourceLimits?: BedstoneResourceLimits;
-  /**
-   * Serves R2-backed `GET /blobs/:sha256` and `GET /files/:path` bytes from the colo-local Workers Cache API
-   * after the Durable Object has authorized each request. Overrides `BEDSTONE_EDGE_BLOB_CACHE`; default off.
-   */
-  readonly edgeBlobCache?: boolean;
-  /**
-   * Keys the Worker checks bearer tokens against before it opens a Durable Object. Defaults to the token bindings.
-   * Set this when the DO uses `setTokenVerifierConfig()`, or to `null` to only require that a token is present.
-   */
-  readonly tokenVerifier?: CapabilityTokenVerifierConfig | null;
-  /**
-   * `true` refuses capability tokens without a `repoKey` at this Worker. Defaults to
-   * `BEDSTONE_REQUIRE_REPO_KEY_BINDING`, which the Durable Object enforces too, for direct RPC as well (default: off).
-   */
-  readonly requireRepoKeyBinding?: boolean;
+let keyTypes: Promise<Readonly<Record<KeyType, boolean>>> | undefined;
+const supportedKeyTypes = (): NonNullable<typeof keyTypes> => (keyTypes ??= detectKeyTypeSupport());
+
+async function authenticate(request: Request, env: BedstoneEnv): Promise<TokenClaims> {
+  const token = bearerToken(request) ?? refuse(unauthorized("The request needs an access token"));
+  return must(await verifyToken(token, tokenKeysOf(env), Date.now()));
 }
 
-export interface BedstoneWorkerHandler {
-  fetch(
-    request: Request,
-    env: BedstoneEnv,
-    ctx: ExecutionContext,
-  ): Promise<Response>;
+async function getHealth(url: URL): Promise<Response> {
+  new Query(url, []);
+  const supported = await supportedKeyTypes();
+  const body = { status: "ok", protocolVersion: PROTOCOL_VERSION, crypto: { keyTypes: supported } };
+  if (Object.values(supported).some(Boolean)) return valueResponse(body);
+  return errorResponse({
+    code: "UnsupportedAlgorithm",
+    message: "This runtime cannot verify any signature",
+    keyType: "ml-dsa-65",
+    operation: "verify",
+  });
+}
+
+/** A token is for one repository, so the caller may read at most one. */
+async function getRepos(request: Request, env: BedstoneEnv, url: URL): Promise<Response> {
+  const claims = await authenticate(request, env);
+  requireScope(claims, "read");
+  requireUnconfined(claims);
+  const query = new Query(url, ["afterRepoId", "limit"]);
+  const after = query.text("afterRepoId");
+  if (after !== undefined && !isRepoId(after)) refuse(invalid("afterRepoId is a repository ID", "afterRepoId"));
+  query.integer("limit", 1, 1_000);
+  const asked = new Request(url.origin, { headers: request.headers });
+  asked.headers.set(SUMMARY_HEADER, "1");
+  const response = await openRepository(env, claims.repoKey ?? claims.repoId!).fetch(asked);
+  const answer = (await response.json()) as
+    | { readonly ok: true; readonly value: RepositorySummary | null }
+    | { readonly ok: false; readonly error: BedstoneError };
+  const held = answer.ok ? answer.value : null;
+  return valueResponse({ repos: held && (after === undefined || held.repoId > after) ? [held] : [] });
+}
+
+function openRepository(env: BedstoneEnv, repo: string): DurableObjectStub {
+  return env.BEDSTONE_DO.get(env.BEDSTONE_DO.idFromName(repo));
 }
 
 /**
- * The DO authorizes every request and resolves it to a live (sha256, size) before the cache is consulted;
- * errors, 304s, and inline blobs are returned as the DO produced them.
+ * Serves large blobs from the cache of this data center. The Durable Object authorizes each request and resolves it to
+ * a blob before the cache is asked, and whatever it answers other than the place of a large blob is passed on.
  */
-async function fetchThroughEdgeBlobCache(
+async function fetchThroughCache(
   request: Request,
-  fetchFromDo: (request: Request) => Promise<Response>,
+  stub: DurableObjectStub,
   env: BedstoneEnv,
   ctx: ExecutionContext,
 ): Promise<Response> {
-  const lookupRequest = new Request(request);
-  lookupRequest.headers.set(EDGE_BLOB_LOOKUP_HEADER, "1");
-  const authorized = await fetchFromDo(lookupRequest);
-  const bedstoneId = authorized.headers.get(EDGE_BLOB_BEDSTONE_ID_HEADER);
-  const size = authorized.headers.get(EDGE_BLOB_SIZE_HEADER);
-  const sha256 = authorized.headers.get("x-bedstone-sha256");
-  if (
-    authorized.status !== 200 ||
-    bedstoneId === null ||
-    size === null ||
-    sha256 === null
-  ) {
-    return authorized;
-  }
-
+  const lookup = new Request(request);
+  lookup.headers.set(EDGE_LOOKUP_HEADER, "1");
+  const authorized = await stub.fetch(lookup);
+  const [key, size] = [authorized.headers.get(EDGE_KEY_HEADER), authorized.headers.get(EDGE_SIZE_HEADER)];
+  if (key === null || size === null) return authorized;
   const headers = new Headers(authorized.headers);
-  headers.delete(EDGE_BLOB_BEDSTONE_ID_HEADER);
-  headers.delete(EDGE_BLOB_SIZE_HEADER);
-  headers.delete("content-length");
+  for (const name of [EDGE_KEY_HEADER, EDGE_SIZE_HEADER, "content-length"]) headers.delete(name);
+  if (authorized.status !== 200) return new Response(null, { status: authorized.status, headers });
 
-  const cache = caches.default;
-  const cacheKey = `https://bedstone-edge-cache.internal/v1/${bedstoneId}/${sha256}`;
-  const hit = await cache.match(cacheKey).catch(() => undefined);
-  if (hit?.status === 200 && hit.headers.get("content-length") === size) {
-    headers.set("x-bedstone-edge-cache", "hit");
-    return new Response(hit.body, { status: 200, headers });
+  const cacheKey = `https://bedstone-edge-cache.invalid/${key}`;
+  const hit = await caches.default.match(cacheKey).catch(() => undefined);
+  if (hit?.status === 200 && hit.headers.get("content-length") === size) return new Response(hit.body, { headers });
+
+  const object = await env.BEDSTONE_BLOBS.get(key).catch(() => null);
+  const bytes = object && String(object.size) === size ? new Uint8Array(await object.arrayBuffer()) : undefined;
+  if (!bytes || !key.endsWith(await sha256Hex(bytes))) return stub.fetch(request);
+  // The cache does not take a private response. This one is stored under a name that no client can request.
+  const stored = new Response(bytes, { headers: { "cache-control": "public, max-age=31536000, immutable" } });
+  ctx.waitUntil(caches.default.put(cacheKey, stored).catch(() => {}));
+  return new Response(bytes, { headers });
+}
+
+/** Whether a token can be for a repository, as far as its name tells. The Durable Object checks the rest. */
+function mayBeFor({ repoKey, repoId }: TokenClaims, repo: string): boolean {
+  if (repoKey !== undefined && repoKey !== repo) return false;
+  return repoId === undefined || !isRepoId(repo) || repoId === repo;
+}
+
+async function handle(request: Request, env: BedstoneEnv, ctx: ExecutionContext): Promise<Response> {
+  const url = new URL(request.url);
+  const isGet = request.method === "GET";
+  if (isGet && url.pathname === "/health") return getHealth(url);
+  const limits = resolveLimits(env.BEDSTONE_RESOURCE_LIMITS);
+  if (isGet && url.pathname === "/repos") return getRepos(request, env, url);
+  if (isGet && url.pathname === "/resources") {
+    requireScope(await authenticate(request, env), "read");
+    new Query(url, []);
+    return valueResponse(describeHost(env, await supportedKeyTypes(), limits));
   }
 
-  const bytes = await env.BEDSTONE_BLOBS.get(formatR2BlobKey(bedstoneId, sha256))
-    .then(async (object) =>
-      object !== null && String(object.size) === size
-        ? new Uint8Array(await object.arrayBuffer())
-        : null,
-    )
-    .catch(() => null);
-  if (bytes === null || (await sha256Hex(bytes)) !== sha256) {
-    return fetchFromDo(request);
+  const [, encoded, route] = /^\/repos\/([^/]+)(\/.*)$/.exec(url.pathname) ?? [];
+  let repo: string | undefined;
+  try {
+    repo = encoded && decodeURIComponent(encoded);
+  } catch {
+    refuse(invalid("The path is not valid percent-encoding"));
   }
-  // cache.put refuses `private`, so the stored copy is `public` under an internal key that is never a client URL.
-  ctx.waitUntil(
-    cache
-      .put(
-        cacheKey,
-        new Response(bytes, {
-          headers: {
-            "content-type": "application/octet-stream",
-            "cache-control": "public, max-age=31536000, immutable",
-          },
-        }),
-      )
-      .catch(() => {}),
-  );
-  headers.set("x-bedstone-edge-cache", "miss");
-  return new Response(bytes, { status: 200, headers });
-}
+  if (!isRepoKey(repo) || route === undefined) return refuse(notFound("The host has no such route"));
 
-function errorResponse(
-  error: BedstoneHostError,
-  status = bedstoneErrorToHttpStatus(error),
-): Response {
-  return new Response(JSON.stringify({ ok: false, error }), {
-    status,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      ...("retryAfterMs" in error && error.retryAfterMs !== undefined
-        ? {
-            "retry-after": String(
-              Math.max(1, Math.ceil(error.retryAfterMs / 1000)),
-            ),
-          }
-        : {}),
-    },
-  });
-}
-
-/**
- * Opening a Durable Object creates its database, so a request without a genuine token must never get that far. The DO
- * still checks the repository id and scope, which the Worker cannot know.
- */
-async function rejectUnauthenticated(
-  request: Request,
-  repoKey: string,
-  env: BedstoneEnv,
-  options: BedstoneWorkerOptions | undefined,
-): Promise<BedstoneError | null> {
-  const envConfig = tokenVerifierConfigFromEnv(env);
-  const config =
-    options?.tokenVerifier !== undefined ? options.tokenVerifier : envConfig;
-  if (!areTokensRequired(env, config ?? envConfig)) return null;
-  const token = extractBearerToken(request);
-  if (token === null) {
-    return {
-      code: "InsufficientRole",
-      message: "Missing scoped capability token",
-    };
+  // Opening a Durable Object creates its database, so a request without a genuine token never gets that far.
+  if (!mayBeFor(await authenticate(request, env), repo)) {
+    refuse(unauthorized("The request needs an access token for this repository"));
   }
-  if (config === null) return null;
-  const verified = await verifyCapabilityToken(token, config, {
-    expectedRepoKey: repoKey,
-    requireRepoKey:
-      options?.requireRepoKeyBinding ?? env.BEDSTONE_REQUIRE_REPO_KEY_BINDING === "true",
-  });
-  return verified.ok ? null : verified.error;
+  const isSubmission = request.method === "POST" && route === "/artifacts";
+  if (env.BEDSTONE_RATE_LIMITER && !isSubmission) {
+    const { success } = await env.BEDSTONE_RATE_LIMITER.limit({ key: repo });
+    if (!success) refuse(rateLimited("Requests for this repository are over their rate limit", 1_000));
+  }
+  const maxBytes = request.method === "PUT" ? limits.maxBlobRequestBytes : limits.maxJsonRequestBytes;
+  const tooLarge = checkDeclaredSize(request, maxBytes);
+  if (tooLarge) refuse(tooLarge);
+
+  url.pathname = route;
+  const forwarded = new Request(url, request);
+  for (const name of [EDGE_LOOKUP_HEADER, SUMMARY_HEADER]) forwarded.headers.delete(name);
+  const stub = openRepository(env, repo);
+  const mayBeCached = isGet && env.BEDSTONE_EDGE_BLOB_CACHE === "true" && /^\/(?:blobs|files)\//.test(route);
+  return mayBeCached ? fetchThroughCache(forwarded, stub, env, ctx) : stub.fetch(forwarded);
 }
 
-/** Routes `/repos/:repoKey/<action>` HTTP requests to the repository's dedicated `BedstoneDO`. */
-export function createBedstoneWorker(
-  options?: BedstoneWorkerOptions,
-): BedstoneWorkerHandler {
-  return {
-    async fetch(
-      request: Request,
-      env: BedstoneEnv,
-      ctx: ExecutionContext,
-    ): Promise<Response> {
-      const url = new URL(request.url);
-      if (url.pathname === "/health") {
-        return new Response(JSON.stringify({ ok: true, service: "bedstone" }), {
-          status: 200,
-          headers: { "content-type": "application/json; charset=utf-8" },
-        });
+/** The HTTP host of §21: many repositories, each under `/repos/{repo}/`. */
+const worker = {
+  async fetch(request: Request, env: BedstoneEnv, ctx: ExecutionContext): Promise<Response> {
+    try {
+      return await handle(request, env, ctx);
+    } catch (cause) {
+      if (cause instanceof Refusal) return errorResponse(cause.error);
+      if (cause instanceof HostConfigError) {
+        console.error(cause.message);
+        return errorResponse({ code: "CorruptProjection", message: "The host is misconfigured and refuses to run" });
       }
-
-      const match = /^\/repos\/([^/]+)(\/.*)$/.exec(url.pathname);
-      if (!match) {
-        return errorResponse(
-          {
-            code: "InvalidManifest",
-            message: "Expected path /repos/:repoKey/<endpoint>",
-          },
-          404,
-        );
-      }
-
-      const repoKey = decodePathname(match[1]!);
-      if (repoKey === null) {
-        return errorResponse({
-          code: "InvalidManifest",
-          message: "Invalid percent-encoding in repoKey",
-        });
-      }
-      const subPath = match[2]!;
-      if (decodePathname(subPath) === null) {
-        return errorResponse(invalidPathEncodingError());
-      }
-
-      let limits: ResolvedBedstoneResourceLimits;
-      try {
-        limits = resolveResourceLimits(
-          options?.resourceLimits,
-          env.BEDSTONE_RESOURCE_LIMITS,
-        );
-      } catch (error) {
-        if (!(error instanceof ResourceLimitsConfigError)) throw error;
-        return errorResponse({
-          code: "CorruptProjection",
-          message: `Host is misconfigured and refuses to run: ${error.message}`,
-          field: "BEDSTONE_RESOURCE_LIMITS",
-        });
-      }
-
-      const unauthenticated = await rejectUnauthenticated(request, repoKey, env, options);
-      if (unauthenticated !== null) return errorResponse(unauthenticated);
-
-      if (env.BEDSTONE_RATE_LIMITER !== undefined) {
-        const outcome = await env.BEDSTONE_RATE_LIMITER.limit({
-          key: `repo:${repoKey}`,
-        });
-        if (!outcome.success) {
-          return errorResponse(
-            rateLimitedError({
-              scope: "worker",
-              retryAfterMs: 1_000,
-              message: `Worker ingress rate limit exceeded for repository "${repoKey}"`,
-              nextAction: "Wait and retry with exponential backoff",
-            }),
-          );
-        }
-      }
-
-      const method = request.method.toUpperCase();
-      const route = `${method} ${subPath.replace(/\/+$/, "") || "/"}`;
-      const declared =
-        route === "POST /inception" || route === "POST /artifacts"
-          ? checkDeclaredBodySize(request, limits.maxJsonRequestBytes, "json_body")
-          : route === "PUT /blobs"
-            ? checkDeclaredBodySize(request, limits.maxBlobRequestBytes, "blob_body")
-            : null;
-      if (declared !== null && !declared.ok) return errorResponse(declared.error);
-
-      const stub = env.BEDSTONE_DO.get(env.BEDSTONE_DO.idFromName(repoKey));
-      const workerLimits = options?.resourceLimits;
-      const fetchFromDo = (forwarded: Request): Promise<Response> =>
-        workerLimits !== undefined
-          ? (
-              stub as unknown as Pick<BedstoneDO, "fetchWithResourceLimits">
-            ).fetchWithResourceLimits(forwarded, workerLimits)
-          : stub.fetch(forwarded);
-
-      const forwardedUrl = new URL(request.url);
-      forwardedUrl.pathname = subPath;
-      const forwardedRequest = new Request(forwardedUrl.toString(), request);
-      forwardedRequest.headers.delete(EDGE_BLOB_LOOKUP_HEADER);
-      const edgeBlobCache =
-        options?.edgeBlobCache ?? env.BEDSTONE_EDGE_BLOB_CACHE === "true";
-      if (
-        edgeBlobCache &&
-        method === "GET" &&
-        (subPath.startsWith("/blobs/") || subPath.startsWith("/files/"))
-      ) {
-        return fetchThroughEdgeBlobCache(forwardedRequest, fetchFromDo, env, ctx);
-      }
-      return fetchFromDo(forwardedRequest);
-    },
-  };
-}
-const worker: BedstoneWorkerHandler = createBedstoneWorker();
+      throw cause;
+    }
+  },
+};
 export default worker;
