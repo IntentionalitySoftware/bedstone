@@ -259,6 +259,8 @@ fn export_delta(bytes: &[u8], input: &Value) -> Result<Value> {
     let state = verify_repository(&bundle.artifacts, Options::default())?;
     let options = ExportOptions {
         log_id: &bundle.header.log_id,
+        // The fixture says where its log ends, which is after its last artifact when that end was collected.
+        to_seq: Some(bundle.header.to_seq),
         since_seq: Some(integer(input, "sinceSeq")?),
         blobs: None,
         checkpoints: &[],
@@ -313,7 +315,7 @@ fn reader(category: &str) -> std::result::Result<Reader, HarnessError> {
             Ok(json!({"digest": digest}))
         },
         "gates" => |_, state, input| {
-            let digest = text(input, "stageDigest", is_digest)?;
+            let digest = text(input, "stageDigest", any)?;
             evaluate_stage_gates(state, digest, integer(input, "asOfMs")?)
         },
         "durable" => |_, state, input| {

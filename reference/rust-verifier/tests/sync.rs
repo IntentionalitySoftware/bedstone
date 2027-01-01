@@ -2,7 +2,7 @@
 
 mod common;
 
-use bedstone_verifier::bundle::{Bundle, Replica, apply_delta, collect};
+use bedstone_verifier::bundle::{Bundle, ExportOptions, Replica, apply_delta, collect, export};
 use bedstone_verifier::jcs::{canonicalize, sha256_hex};
 use bedstone_verifier::manifest::signed_digest;
 use bedstone_verifier::verify::{Options, verify_repository};
@@ -486,6 +486,37 @@ fn a_delta_from_every_cursor_reaches_the_same_state() {
             assert_eq!(a.fingerprint(), b.fingerprint());
         }
     }
+}
+
+#[test]
+fn an_export_ends_where_the_exporter_is_and_never_before_its_last_artifact() {
+    let c = cast();
+    let (repo, _) = busy(&c);
+    let last = repo.state.last_seq();
+    let cut = |to_seq: u64, since_seq: Option<u64>| {
+        let options = ExportOptions {
+            log_id: LOG_ID,
+            to_seq: Some(to_seq),
+            since_seq,
+            blobs: Some(&repo.blobs),
+            checkpoints: &[],
+        };
+        export(&repo.state, options).map_err(|e| e.code)
+    };
+    for since in [None, Some(2)] {
+        assert_eq!(cut(last - 1, since), Err(Code::InvalidManifest));
+    }
+    // The positions after the last artifact were collected: the bundle says so, and a delta leads there.
+    let end = last + 2;
+    let whole = Bundle::decode(cut(end, None).unwrap().as_bytes()).unwrap();
+    assert_eq!(whole.header.to_seq, end);
+    let (next, result) = apply(&replica(&repo, 2), &cut(end, Some(2)).unwrap()).unwrap();
+    assert_eq!(next.seq, end);
+    assert_eq!(next.state.fingerprint(), repo.state.fingerprint());
+    assert_eq!(result["cursor"]["seq"], end);
+    let (still, result) = apply(&next, &cut(end, Some(end)).unwrap()).unwrap();
+    assert_eq!((still.seq, &result["appliedCount"]), (end, &json!(0)));
+    assert_eq!(cut(end, Some(end + 1)), Err(Code::CursorStale));
 }
 
 #[test]

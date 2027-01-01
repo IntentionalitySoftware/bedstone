@@ -4747,6 +4747,9 @@
           "expectedId": {
             "$ref": "#/$defs/RepoId"
           },
+          "checkpoint": {
+            "$ref": "#/$defs/ExplainCheckpoint"
+          },
           "bounds": {
             "$ref": "#/$defs/ExplainBounds"
           }

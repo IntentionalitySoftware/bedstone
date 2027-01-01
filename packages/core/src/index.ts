@@ -74,7 +74,16 @@ export {
   type DecodedCheckpoint,
   type JsonInput,
 } from "./artifacts.js";
-export { applicableGates, isProtectedRef, kindRoles, pinRoles, recordRoles, type EffectiveGate } from "./policy.js";
+export {
+  applicableGates,
+  isInWindow,
+  isProfileAllowed,
+  isProtectedRef,
+  kindRoles,
+  pinRoles,
+  recordRoles,
+  type EffectiveGate,
+} from "./policy.js";
 
 export {
   appendArtifact,

@@ -843,8 +843,17 @@ export async function verifyCandidate(
 }
 
 /**
- * Appends an artifact that `verifyCandidate` accepted against exactly this state. The state is
- * updated in place and returned.
+ * Appends an artifact that `verifyCandidate` accepted against exactly this state, at `seq`.
+ *
+ * - **It changes `state` in place** and returns the same object. Nothing can undo that, so a caller that stores the
+ *   artifact first and may fail there appends to the state only once the artifact is stored. Pass `undefined` for the
+ *   inception artifact, and the new state is returned.
+ * - **It checks nothing about the artifact.** `verified` has to be the value `verifyCandidate` returned for this state,
+ *   with no other artifact appended in between: against another state the same artifact may be invalid, and appending
+ *   it anyway gives a state that no verifier reaches.
+ * - **It throws on misuse**, which is a mistake in the caller and not a property of the artifact: a first artifact that
+ *   is not an inception, a state that this module did not build, or a `seq` that is not greater than the last one. A
+ *   throw for `seq` or for the kind of the first artifact leaves the state unchanged.
  */
 export async function appendArtifact(
   state: RepositoryState | undefined,

@@ -1,3 +1,4 @@
+import { completeTree } from "./artifacts.js";
 import { diffTrees, type TreeChanges } from "./diff.js";
 import { setMember } from "./strict-json.js";
 import { digestJson } from "./encoding.js";
@@ -137,6 +138,9 @@ export async function buildIntegratedStage(
   if (lineage.size > LIMITS.lineage) {
     return err({ code: "BindingMismatch", message: `The lineage of a stage has at most ${LIMITS.lineage} stages` });
   }
+  // An integrator is the caller's own code, so its tree is checked like the tree of any artifact (§5.3).
+  const badTree = completeTree(tree, "output.tree");
+  if (badTree) return err(invalid(badTree.message, badTree.path));
   const treeDigest = await digestJson(tree);
   if (!treeDigest.ok) return treeDigest;
   return ok({

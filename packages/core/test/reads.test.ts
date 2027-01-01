@@ -77,6 +77,39 @@ describe("buildIntegratedStage", () => {
     for (const changes of [{ signedAt: -1 }, { signedAt: 1.5 }, { summary: "x".repeat(16_385) }, { summary: 1 }, { ttlMs: 0 }, { ttlMs: 31_536_000_001 }]) expect(await build([stage], changes)).toBe("InvalidManifest");
   });
 
+  it("checks the tree of an integrator like the tree of any artifact, before it hashes it", async () => {
+    const log = await base({});
+    const stage = await log.stage();
+    const state = await kit.stateOf(log);
+    const entry = { sha256: "a".repeat(64), size: 1, mode: "100644" };
+    const build = (tree: unknown) => core.buildIntegratedStage(state, "main", { tree: tree as core.FileTree, sourceStages: [stage] }, { signedAt: log.now + 1000, summary: "Merged" });
+    const refused: readonly (readonly [unknown, string])[] = [
+      [{ dir: entry, "dir/nested.txt": entry }, "output.tree.dir/nested.txt"],
+      [{ "../escape": entry }, "output.tree.../escape"],
+      [{ "/absolute": entry }, "output.tree./absolute"],
+      [{ "a.txt": { ...entry, sha256: "not-a-digest" } }, "output.tree.a.txt.sha256"],
+      [{ "a.txt": { ...entry, size: -5 } }, "output.tree.a.txt.size"],
+      [{ "a.txt": { ...entry, mode: "644" } }, "output.tree.a.txt.mode"],
+      [{ "a.txt": { ...entry, extra: true } }, "output.tree.a.txt"],
+      [{ "a.txt": "a" }, "output.tree.a.txt"],
+      [[entry], "output.tree"],
+      [null, "output.tree"],
+      [undefined, "output.tree"],
+    ];
+    for (const [tree, path] of refused) {
+      const built = await build(tree);
+      expect([path, built.ok ? "ok" : built.error.code]).toEqual([path, "InvalidManifest"]);
+      expect(!built.ok && "path" in built.error ? String(built.error.path).startsWith("output.tree") : false).toBe(true);
+    }
+    // What it accepts, a verifier accepts as the stage.
+    const draft = must(await build({ "README.md": entry, "dir/nested.txt": entry }));
+    const { version: _v, kind: _k, repoId: _r, policyRef: _p, signedAt, ...body } = draft;
+    const blobs = new Map([[entry.sha256, new Uint8Array()]]);
+    expect(blobs.size).toBe(1);
+    const made = await log.make("stage", body, { by: "founder", at: signedAt });
+    expect(codeOf(await core.verifyCandidate(state, made.artifact))).toBe("ok");
+  });
+
   it("refuses a lineage over 256 stages", async () => {
     const log = await base({});
     const groups: string[] = [];
@@ -184,6 +217,10 @@ describe("the package", () => {
     expect(manifest.version).toBe("0.3.0");
   });
 
+  it("knows its own version", () => {
+    expect(core.CORE_VERSION).toBe(JSON.parse(read("../package.json")).version);
+  });
+
   it("has a tool catalog that matches the code", () => {
     const { $defs, tools, version } = catalog;
     expect(version).toBe("0.3.0");
@@ -194,6 +231,23 @@ describe("the package", () => {
     expect($defs.ErrorCode.enum).toEqual(Object.keys(core.ERROR_CODES));
     for (const [, name] of JSON.stringify(catalog).matchAll(/"\$ref":"#\/\$defs\/([^"]+)"/g)) expect($defs).toHaveProperty(name!);
     expect(new Set(tools.map(({ name }: { name: string }) => name)).size).toBe(tools.length);
+  });
+
+  it("has a tool catalog in which every definition of an input or a result is used, and explain takes every input of §19.1", () => {
+    const { $defs, tools } = catalog;
+    const used = new Set([...JSON.stringify(catalog).matchAll(/"\$ref":"#\/\$defs\/([^"]+)"/g)].map(([, name]) => name));
+    // These two name a whole union for readers of the catalog. Tools refer to the members.
+    expect(Object.keys($defs).filter((name) => !used.has(name))).toEqual(["Artifact", "BedstoneError"]);
+    const explain = tools.find(({ name }: { name: string }) => name === "bedstone_explain");
+    expect(explain.inputSchema.properties).toEqual({
+      subject: { $ref: "#/$defs/Subject" },
+      asOfMs: { $ref: "#/$defs/Timestamp" },
+      expectedId: { $ref: "#/$defs/RepoId" },
+      checkpoint: { $ref: "#/$defs/ExplainCheckpoint" },
+      bounds: { $ref: "#/$defs/ExplainBounds" },
+    });
+    expect(explain.inputSchema.required).toEqual(["subject", "asOfMs"]);
+    expect(Object.keys($defs.ExplainCheckpoint.properties)).toEqual(["status", "digest", "version", "pinned"]);
   });
 
   it("describes what core and the hosts answer to a submission with one schema", () => {

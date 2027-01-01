@@ -434,6 +434,7 @@ impl Repo {
     pub fn export(&self, since: Option<u64>, checkpoints: &[(u64, Value)]) -> String {
         let options = ExportOptions {
             log_id: LOG_ID,
+            to_seq: None,
             since_seq: since,
             blobs: Some(&self.blobs),
             checkpoints,

@@ -123,7 +123,9 @@ const fileTree = (min: number): Check =>
     const inside = fileInsideFile(value as FileTree);
     return inside === undefined ? undefined : problem(`${path}.${inside}`, "A parent of this path is a file in this tree");
   });
-const tree: Check = fileTree(0);
+/** A complete tree (§5.3): every path a tree path, every entry a file entry, and no file inside a file. */
+export const completeTree: Check = fileTree(0);
+const tree = completeTree;
 
 const treeDelta: Check = all(
   object({}, { set: fileTree(1), remove: all(list(treePath, { min: 1 }), ascending) }),

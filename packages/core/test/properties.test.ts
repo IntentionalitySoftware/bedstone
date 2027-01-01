@@ -136,6 +136,109 @@ describe("restoring a stored log", () => {
   });
 });
 
+describe("restoring a log that is not the one that was verified", () => {
+  const recordedOf = (state: core.RepositoryState): core.RecordedEntry[] => {
+    const values = new Map(state.fingerprints.map((at) => [at.seq, at.values]));
+    return state.log.map(({ seq, digest, artifact }) => ({ seq, digest, artifact, ...(values.has(seq) ? { fingerprint: values.get(seq)! } : {}) }));
+  };
+  const zero = `sha256:${"0".repeat(64)}`;
+
+  it("compares the fingerprint after every artifact, and not only the last one", async () => {
+    const entries = recordedOf(await kit.stateOf(await grow(5, 40)));
+    expect(await core.restoreRepository(entries)).toBeDefined();
+    const recorded = entries.flatMap((entry, at) => (entry.fingerprint ? [at] : []));
+    expect(recorded.length).toBeGreaterThan(6);
+    // Every recorded fingerprint but the last one, with each member changed in turn.
+    for (const at of recorded.slice(0, -1)) {
+      const { fingerprint } = entries[at]!;
+      for (const change of [
+        { stateFingerprint: zero },
+        { durableOrderDigest: zero },
+        { governanceDigest: zero },
+        { recordsDigest: zero },
+        { refsDigest: zero },
+        { durableCount: fingerprint!.durableCount + 1 },
+      ]) {
+        const edited = entries.with(at, { ...entries[at]!, fingerprint: { ...fingerprint!, ...change } });
+        expect([at, Object.keys(change)[0], (await core.restoreRepository(edited)) === undefined]).toEqual([at, Object.keys(change)[0], true]);
+      }
+      // A fingerprint that an artifact without one did not lead to, and a missing one.
+      const { fingerprint: _, ...bare } = entries[at]!;
+      expect(await core.restoreRepository(entries.with(at, bare))).toBeUndefined();
+    }
+    const plain = entries.findIndex(({ fingerprint }) => !fingerprint);
+    if (plain !== -1) expect(await core.restoreRepository(entries.with(plain, { ...entries[plain]!, fingerprint: entries[0]!.fingerprint! }))).toBeUndefined();
+  });
+
+  it("checks the fingerprint of a log with one artifact", async () => {
+    const [first] = recordedOf(await kit.stateOf(await base()));
+    expect(await core.restoreRepository([first!])).toBeDefined();
+    const { fingerprint, ...bare } = first!;
+    expect(await core.restoreRepository([bare])).toBeUndefined();
+    expect(await core.restoreRepository([{ ...bare, fingerprint: { ...fingerprint!, stateFingerprint: zero } }])).toBeUndefined();
+    expect(await core.restoreRepository([{ ...bare, fingerprint: { ...fingerprint!, refsDigest: zero } }])).toBeUndefined();
+  });
+
+  it("takes only positions from 1 that increase", async () => {
+    const entries = recordedOf(await kit.stateOf(await grow(7, 12)));
+    const renumber = (seqs: (seq: number, at: number) => number) => entries.map((entry, at) => ({ ...entry, seq: seqs(entry.seq, at) }));
+    expect(await core.restoreRepository(renumber((seq) => seq * 3))).toBeDefined();
+    for (const broken of [
+      renumber((seq) => seq - 1),
+      renumber((seq, at) => (at === 0 ? 0 : seq)),
+      renumber((seq, at) => (at === 4 ? seq - 1 : seq)),
+      renumber((seq, at) => (at === 4 ? seq + 2 : seq)),
+      renumber((seq, at) => (at === 2 ? -1 : seq)),
+      renumber((seq, at) => (at === 2 ? seq + 0.5 : seq)),
+      renumber((seq, at) => (at === 2 ? Number.NaN : seq)),
+      renumber((seq, at) => (at === 2 ? (String(seq) as never) : seq)),
+    ]) expect(await core.restoreRepository(broken)).toBeUndefined();
+  });
+
+  it("returns undefined and does not throw, whatever the entries are", async () => {
+    const log = await base();
+    const stage = await log.stage({ files: { "a.txt": "a\n" } });
+    await log.approve(stage);
+    await log.promote(stage);
+    await log.commit({ files: { "b.txt": "b\n" } });
+    await log.record({ targets: [stage] });
+    const entries = recordedOf(await kit.stateOf(log));
+    expect(await core.restoreRepository(entries)).toBeDefined();
+    const restores = async (log: readonly core.RecordedEntry[]): Promise<boolean> => (await core.restoreRepository(log)) !== undefined;
+    // Without one of its artifacts, a later one refers to something that is not there or leads to another fingerprint.
+    // Without its last artifact a log is an earlier log, which only the caller can tell from the whole one.
+    for (let at = 1; at < entries.length - 1; at++) expect([at, await restores(entries.toSpliced(at, 1))]).toEqual([at, false]);
+    expect(await restores(entries.slice(0, -1))).toBe(true);
+    // Two durable artifacts in the other order lead to another durable order.
+    for (let at = 0; at < entries.length - 1; at++) {
+      if (!entries[at]!.fingerprint || !entries[at + 1]!.fingerprint) continue;
+      const swapped = entries.with(at, entries[at + 1]!).with(at + 1, entries[at]!).map((entry, i) => ({ ...entry, seq: i + 1 }));
+      expect([at, await restores(swapped)]).toEqual([at, false]);
+    }
+    const twice = [...entries, { ...entries.at(-1)!, seq: entries.at(-1)!.seq + 1 }];
+    expect(await core.restoreRepository(twice)).toBeUndefined();
+    const garbage: readonly unknown[] = [
+      [null],
+      [undefined],
+      ["entry"],
+      [{}],
+      [{ seq: 1 }],
+      [{ seq: 1, digest: "a".repeat(64), artifact: null }],
+      [{ seq: 1, digest: "a".repeat(64), artifact: { kind: "inception" } }],
+      [entries[0], null],
+      [entries[0], { seq: 2, digest: "b".repeat(64), artifact: { kind: "commit", refMode: "tree", ref: "main", parents: ["b".repeat(64)], treeDelta: { set: {} } } }],
+      [entries[0], { seq: 2, digest: "b".repeat(64), artifact: { kind: "promote", refMode: "tree", ref: "main", sourceStages: ["c".repeat(64)] } }],
+      [entries[0], { seq: 2, digest: "b".repeat(64), artifact: { kind: "approval", targetDigest: "c".repeat(64) }, fingerprint: "none" }],
+      [entries[0], { seq: 2, digest: "b".repeat(64), artifact: { kind: "revocation", policyRef: "c".repeat(64), keyIds: ["founder"] } }],
+      [entries[0], { seq: 2, digest: 7, artifact: entries[1]!.artifact }],
+      { [Symbol.iterator]: () => ({ next: () => { throw new TypeError("the storage is gone"); } }) },
+    ];
+    for (const [at, broken] of garbage.entries()) {
+      expect([at, (await core.restoreRepository(broken as never)) === undefined]).toEqual([at, true]);
+    }
+  });
+});
+
 describe("decision order", () => {
   it("gives every arrival order of the same decisions one result", async () => {
     const pick = random(7);

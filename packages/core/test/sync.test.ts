@@ -43,6 +43,32 @@ describe("bundles", () => {
     expect(codeOf(await core.verifyBundle(await fullBundle(await world()), { expectedId: `bedstone:${"0".repeat(64)}` }))).toBe("DigestMismatch");
   });
 
+  it("end at the exporter's position: after the last artifact when the log was collected there, and never before it", async () => {
+    const log = await world();
+    const state = await kit.stateOf(log);
+    expect(state.log.at(-1)!.seq).toBe(4);
+    const base = must(core.stateFingerprintAt(state, 2)).stateFingerprint;
+    for (const toSeq of [1, 2, 3]) {
+      for (const cursor of [{}, { sinceSeq: 2, baseStateFingerprint: base }]) {
+        const refused = await core.encodeBundle(state, { logId, toSeq, blobs: log.blobs, ...cursor });
+        expect(refused).toMatchObject({ ok: false, error: { code: "InvalidManifest", path: "toSeq" } });
+      }
+    }
+    // Two positions after the last artifact were collected: the bundle says so, verifies, and a delta leads there.
+    const full = must(await core.encodeBundle(state, { logId, toSeq: 6, blobs: log.blobs }));
+    const verified = must(await core.verifyBundle(full, { verifyBlobs: true }));
+    expect(verified.result).toMatchObject({ toSeq: 6, artifactCount: 4 });
+    expect(verified.result.fingerprint).toEqual(core.computeStateFingerprint(state));
+    const replica = { state: (await core.stateAt(state, 2))!, cursor: { logId, seq: 2 } };
+    const delta = must(await core.encodeBundle(state, { logId, toSeq: 6, sinceSeq: 2, baseStateFingerprint: base, blobs: log.blobs }));
+    expect(must(await core.decodeBundle(delta)).header).toMatchObject({ mode: "delta", fromSeq: 2, toSeq: 6 });
+    const applied = must(await core.applyDelta(replica, delta, { blobs: new Map() }));
+    expect(applied.result).toMatchObject({ cursor: { logId, seq: 6 }, appliedCount: 2 });
+    expect(applied.result.fingerprint).toEqual(core.computeStateFingerprint(state));
+    const empty = must(await core.encodeBundle(state, { logId, toSeq: 6, sinceSeq: 6, baseStateFingerprint: core.computeStateFingerprint(state).stateFingerprint, blobs: "none" }));
+    expect(must(await core.applyDelta(applied.replica, empty)).result).toMatchObject({ cursor: { seq: 6 }, appliedCount: 0 });
+  });
+
   it("cannot be written without a blob they promise", async () => {
     expect(codeOf(await core.encodeBundle(await kit.stateOf(await world()), { logId, blobs: new Map() }))).toBe("BlobUnavailable");
   });

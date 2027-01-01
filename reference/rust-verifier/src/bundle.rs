@@ -291,6 +291,9 @@ impl Decoder {
 #[derive(Clone, Copy, Default)]
 pub struct ExportOptions<'a> {
     pub log_id: &'a str,
+    /// The exporter's `lastSeq` (§16.1). Absent, the `seq` of the last artifact it holds. It can be
+    /// greater, because collection removes artifacts from the end of a log too, and never less.
+    pub to_seq: Option<u64>,
     /// The cursor a delta starts after. Absent, or 0, for a full bundle (§16.6).
     pub since_seq: Option<u64>,
     /// Writes every blob the exported artifacts name.
@@ -302,8 +305,14 @@ pub struct ExportOptions<'a> {
 /// Writes a full or delta bundle of `state` (§16.2).
 pub fn export(state: &State, options: ExportOptions<'_>) -> Result<String> {
     let from_seq = options.since_seq.unwrap_or(0);
+    let to_seq = options.to_seq.unwrap_or(state.last_seq());
     ensure(
-        from_seq <= state.last_seq(),
+        to_seq >= state.last_seq(),
+        Code::InvalidManifest,
+        "toSeq is before the last artifact of the log",
+    )?;
+    ensure(
+        from_seq <= to_seq,
         Code::CursorStale,
         "the cursor is ahead of the log",
     )?;
@@ -329,7 +338,7 @@ pub fn export(state: &State, options: ExportOptions<'_>) -> Result<String> {
         "logId": options.log_id,
         "mode": if base.is_some() { "delta" } else { "full" },
         "fromSeq": from_seq,
-        "toSeq": state.last_seq(),
+        "toSeq": to_seq,
         "blobs": if options.blobs.is_some() { "all" } else { "none" },
         "headStateFingerprint": state.fingerprint().state_fingerprint,
     })];
@@ -374,7 +383,7 @@ pub fn export(state: &State, options: ExportOptions<'_>) -> Result<String> {
         "artifactCount": artifacts.len(),
         "blobCount": blob_count,
         "checkpointCount": options.checkpoints.len(),
-        "toSeq": state.last_seq(),
+        "toSeq": to_seq,
     }));
     Ok(records.iter().map(|r| canonicalize(r) + "\n").collect())
 }

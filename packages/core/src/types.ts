@@ -1,4 +1,9 @@
 export const PROTOCOL_VERSION = "0.3";
+/**
+ * The version of this package. A host that remembers which release verified a stored log names it, so that a release
+ * which corrects a rule verifies the log again.
+ */
+export const CORE_VERSION = "0.3.0";
 
 export const ARTIFACT_KINDS = [
   "inception",

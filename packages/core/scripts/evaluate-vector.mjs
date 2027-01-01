@@ -146,8 +146,9 @@ export function createEvaluator(core, load) {
 
     async export({ fixture, input: { sinceSeq } }) {
       const { bundle, state } = await open(fixture);
-      const { logId } = bundle.header;
-      const encode = async (cursor) => outcome(await core.encodeBundle(state, { logId, ...cursor, blobs: "none" }), (text) => ({ bundle: text }));
+      // The fixture says where its log ends, which is after its last artifact when that end was collected (§13.3).
+      const { logId, toSeq } = bundle.header;
+      const encode = async (cursor) => outcome(await core.encodeBundle(state, { logId, toSeq, ...cursor, blobs: "none" }), (text) => ({ bundle: text }));
       // Position 0 is before every artifact, so what follows it is the whole log (§16.6).
       if (sinceSeq === 0) return encode({});
       const base = core.stateFingerprintAt(state, sinceSeq);

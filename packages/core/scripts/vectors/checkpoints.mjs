@@ -216,6 +216,25 @@ export async function syncVectors(suite) {
   await exported("export-leaves-out-untouched-stage", "An open stage that nothing after the cursor names is not a prerequisite, and neither is its rejection", split, 7, [split.entries.at(-1).digest]);
   await suite.verify("neg-verify-expected-id-malformed", "expectedId is not a repository ID, so it is not this one", split, "DigestMismatch", { input: { expectedId: "main" } });
   await exported("export-since-seq-0", "A cursor of 0 is before every artifact, so the answer is a full bundle", split, 0, split.entries.map(({ digest }) => digest), "full");
+  // The replica of "sync-delta-with-prerequisite-stage": its log ends at seq 3, and collection left only seq 1 of it.
+  const collectedTail = await suite.log(bare.base, without, { logId, toSeq: 3, blobs: "all" });
+  const afterCollectedTail = (id, description, sinceSeq, mode = "delta") =>
+    suite.add(id, "export", description, {
+      fixture: collectedTail,
+      input: { sinceSeq },
+      expect: {
+        bundle: (lines) => {
+          const [header, ...records] = lines.trimEnd().split("\n").map((line) => JSON.parse(line));
+          assert.deepEqual([header.mode, header.fromSeq, header.toSeq], [mode, sinceSeq, 3]);
+          assert.deepEqual(records.map(({ seq }) => seq), mode === "full" ? [1, undefined] : [undefined]);
+          assert.equal(records.at(-1).toSeq, 3);
+        },
+      },
+    });
+  await afterCollectedTail("export-collected-tail-from-last-artifact", "The log ends at seq 3 and its artifacts after seq 1 were collected. A delta from seq 1 is empty and still ends at seq 3", 1);
+  await afterCollectedTail("export-collected-tail-from-end", "The same log from a cursor at its end, which is after its last artifact: an empty delta, and not a stale cursor", 3);
+  await afterCollectedTail("export-collected-tail-full", "The same log as a full bundle, which ends at seq 3 as well", 0, "full");
+  await suite.add("neg-export-cursor-after-collected-tail", "export", "A cursor after the end of that log is stale", { fixture: collectedTail, input: { sinceSeq: 4 }, expect: "CursorStale" });
   const woven = await base(kit, WITNESSED);
   const [left, right] = [await woven.stage({ summary: "left" }), await woven.stage({ summary: "right" }), await woven.stage({ summary: "lone" })];
   const against = await woven.reject(left, { scope: "security" });

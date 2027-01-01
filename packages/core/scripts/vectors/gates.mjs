@@ -256,6 +256,7 @@ export async function gateVectors(suite) {
     const promoted = log.clone();
     await promoted.promote(stage, { approvals: [approval] });
     await suite.gates("neg-gates-unknown-stage", "A digest that is not in the log", promoted, "ab".repeat(32), "NotFound", { name: "gates-promoted-stage" });
+    await suite.gates("neg-gates-stage-digest-not-a-digest", "A string that is not a digest names no artifact, as in every read of core", promoted, "main", "NotFound", { name: "gates-promoted-stage" });
     await suite.gates("neg-gates-not-a-stage", "The digest of an approval", promoted, approval, "InvalidManifest", { name: "gates-promoted-stage" });
     await suite.gates("neg-gates-promoted-stage", "A stage that was promoted", promoted, stage, "BindingMismatch", { name: "gates-promoted-stage" });
   }

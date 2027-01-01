@@ -295,7 +295,6 @@ export function evaluateStageGates(
   asOfMs: number,
 ): Result<StageGateEvaluation> {
   if (!isTimestamp(asOfMs)) return err(invalid("asOfMs is a timestamp", "asOfMs"));
-  if (!isDigest(stageDigest)) return err(invalid("stageDigest is a digest", "stageDigest"));
   if (!state.getEntry(stageDigest)) return err(notFound(`No artifact ${stageDigest}`));
   const stage = entryOf(state, stageDigest, "stage");
   if (!stage) return err(invalid(`${stageDigest} is not a stage`, "stageDigest"));

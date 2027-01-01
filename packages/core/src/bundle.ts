@@ -355,7 +355,10 @@ export interface PlacedCheckpoint {
 
 export interface EncodeBundleOptions {
   readonly logId: string;
-  /** The exporter's `lastSeq`. Defaults to the `seq` of the last artifact it holds. */
+  /**
+   * The exporter's `lastSeq`. Defaults to the `seq` of the last artifact it holds. It can be greater, because
+   * collection removes artifacts from the end of a log too (§13.3), and never less: that is `InvalidManifest`.
+   */
   readonly toSeq?: number;
   /** Cuts a delta from this cursor. Omit it, or pass 0, for a full bundle (§16.6). */
   readonly sinceSeq?: number;
@@ -414,7 +417,10 @@ export async function* encodeBundleLines(
   options: EncodeBundleOptions,
 ): AsyncGenerator<Result<string>, void, undefined> {
   const { blobs, checkpoints = [], sinceSeq = 0 } = options;
-  const toSeq = options.toSeq ?? state.log.at(-1)!.seq;
+  const lastHeld = state.log.at(-1)!.seq;
+  const toSeq = options.toSeq ?? lastHeld;
+  // A header that ends before the last artifact would describe an earlier state than the records lead to.
+  if (toSeq < lastHeld) return yield err(invalid(`toSeq is before seq ${lastHeld}, the last artifact of the log`, "toSeq"));
   const isDelta = sinceSeq !== 0;
   const head = stateFingerprintAt(state, toSeq);
   if (!head.ok) return yield head;

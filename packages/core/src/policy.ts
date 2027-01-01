@@ -200,6 +200,7 @@ export function holdsRole(key: { readonly roles: readonly Role[] }, allowed: rea
   return key.roles.some((role) => allowed.includes(role));
 }
 
+/** Whether a key is valid at a time. Both ends of its window belong to it (§4.3). */
 export function isInWindow(key: { readonly notBefore?: number; readonly notAfter?: number }, at: number): boolean {
   return (key.notBefore === undefined || at >= key.notBefore) && (key.notAfter === undefined || at <= key.notAfter);
 }
@@ -213,6 +214,7 @@ export function allowedProfiles(policy: Policy, kind: SigningKind): readonly Key
   );
 }
 
+/** Whether the policy lets a key of this profile sign this kind (§4.4, §4.5). */
 export function isProfileAllowed(policy: Policy, kind: SigningKind, key: KeyMaterial): boolean {
   return allowedProfiles(policy, kind).includes(keyProfile(key));
 }
