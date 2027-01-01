@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { base, core, kit, must, random } from "./world.js";
 
 const SEEDS = Array.from({ length: 12 }, (_, i) => i + 1);
@@ -143,31 +143,73 @@ describe("restoring a log that is not the one that was verified", () => {
   };
   const zero = `sha256:${"0".repeat(64)}`;
 
-  it("compares the fingerprint after every artifact, and not only the last one", async () => {
+  it("holds every recorded fingerprint to its place, its form, and its count of durable artifacts", async () => {
     const entries = recordedOf(await kit.stateOf(await grow(5, 40)));
     expect(await core.restoreRepository(entries)).toBeDefined();
     const recorded = entries.flatMap((entry, at) => (entry.fingerprint ? [at] : []));
     expect(recorded.length).toBeGreaterThan(6);
-    // Every recorded fingerprint but the last one, with each member changed in turn.
-    for (const at of recorded.slice(0, -1)) {
+    for (const at of recorded) {
       const { fingerprint } = entries[at]!;
-      for (const change of [
-        { stateFingerprint: zero },
-        { durableOrderDigest: zero },
-        { governanceDigest: zero },
-        { recordsDigest: zero },
-        { refsDigest: zero },
-        { durableCount: fingerprint!.durableCount + 1 },
-      ]) {
-        const edited = entries.with(at, { ...entries[at]!, fingerprint: { ...fingerprint!, ...change } });
-        expect([at, Object.keys(change)[0], (await core.restoreRepository(edited)) === undefined]).toEqual([at, Object.keys(change)[0], true]);
+      const { refsDigest: _, ...short } = fingerprint!;
+      for (const [what, changed] of [
+        ["a count that is one more", { ...fingerprint!, durableCount: fingerprint!.durableCount + 1 }],
+        ["a count that is one less", { ...fingerprint!, durableCount: fingerprint!.durableCount - 1 }],
+        ["a count that is no integer", { ...fingerprint!, durableCount: String(fingerprint!.durableCount) }],
+        ["a digest that is no string", { ...fingerprint!, governanceDigest: 7 }],
+        ["a member that is missing", short],
+        ["no object", "none"],
+        ["null", null],
+      ] as const) {
+        const edited = entries.with(at, { ...entries[at]!, fingerprint: changed as never });
+        expect([at, what, (await core.restoreRepository(edited)) === undefined]).toEqual([at, what, true]);
       }
-      // A fingerprint that an artifact without one did not lead to, and a missing one.
-      const { fingerprint: _, ...bare } = entries[at]!;
+      // A fingerprint that is missing where the artifact led to one.
+      const { fingerprint: __, ...bare } = entries[at]!;
       expect(await core.restoreRepository(entries.with(at, bare))).toBeUndefined();
     }
+    // A fingerprint that an artifact without one did not lead to.
     const plain = entries.findIndex(({ fingerprint }) => !fingerprint);
-    if (plain !== -1) expect(await core.restoreRepository(entries.with(plain, { ...entries[plain]!, fingerprint: entries[0]!.fingerprint! }))).toBeUndefined();
+    expect(plain).toBeGreaterThan(0);
+    expect(await core.restoreRepository(entries.with(plain, { ...entries[plain]!, fingerprint: entries[plain - 1]!.fingerprint ?? entries[0]!.fingerprint! }))).toBeUndefined();
+    // The last one is held to the state itself.
+    const last = recorded.at(-1)!;
+    for (const change of [{ stateFingerprint: zero }, { durableOrderDigest: zero }, { governanceDigest: zero }, { recordsDigest: zero }, { refsDigest: zero }]) {
+      const edited = entries.with(last, { ...entries[last]!, fingerprint: { ...entries[last]!.fingerprint!, ...change } });
+      expect([Object.keys(change)[0], (await core.restoreRepository(edited)) === undefined]).toEqual([Object.keys(change)[0], true]);
+    }
+  });
+
+  it("computes no recorded fingerprint again, so a long log costs the digests of a short one", async () => {
+    const digests = async (commits: number): Promise<number> => {
+      const log = await base();
+      for (let i = 0; i < commits; i++) await log.commit({ files: { "README.md": `# ${i}\n` } });
+      const state: core.RepositoryState = await kit.stateOf(log);
+      const entries = recordedOf(state);
+      expect(entries.filter(({ fingerprint }) => fingerprint)).toHaveLength(commits + 1);
+      const counted = vi.spyOn(globalThis.crypto.subtle, "digest");
+      try {
+        expect(await core.restoreRepository(entries)).toStrictEqual(state);
+        return counted.mock.calls.length;
+      } finally {
+        counted.mockRestore();
+      }
+    };
+    const short = await digests(2);
+    expect(short).toBeGreaterThan(0);
+    expect(short).toBeLessThan(16);
+    expect(await digests(60)).toBe(short);
+  });
+
+  it("leaves a digest in an earlier fingerprint to the caller, who knows whether the rows are the stored ones", async () => {
+    const state: core.RepositoryState = await kit.stateOf(await grow(5, 40));
+    const entries = recordedOf(state);
+    const recorded = entries.flatMap((entry, at) => (entry.fingerprint ? [at] : []));
+    const at = recorded[recorded.length >> 1]!;
+    const edited = entries.with(at, { ...entries[at]!, fingerprint: { ...entries[at]!.fingerprint!, stateFingerprint: zero } });
+    // The state that comes back has the fingerprints it was given. A digest over the rows, as a host keeps, tells them apart.
+    const restored = await core.restoreRepository(edited);
+    expect(restored?.fingerprints.find(({ seq }) => seq === entries[at]!.seq)?.values.stateFingerprint).toBe(zero);
+    expect(core.computeStateFingerprint(restored!)).toEqual(core.computeStateFingerprint(state));
   });
 
   it("checks the fingerprint of a log with one artifact", async () => {

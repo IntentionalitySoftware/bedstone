@@ -370,8 +370,11 @@ export class StateBuilder implements RepositoryState {
     return this.headTrees.get(digest);
   }
 
-  /** Applies one verified artifact (§7.10) and updates the durable order and the fingerprint. */
-  async apply(digest: string, artifact: Artifact, seq: number): Promise<void> {
+  /**
+   * Applies one verified artifact (§7.10) and updates the durable order and the fingerprint. With `recorded`, the
+   * fingerprint after the artifact is taken from there and not computed.
+   */
+  async apply(digest: string, artifact: Artifact, seq: number, recorded?: FingerprintValues): Promise<void> {
     const entry: VerifiedEntry = { seq, position: this.log.length, digest, artifact };
     this.log.push(entry);
     this.entries.set(digest, entry);
@@ -427,7 +430,7 @@ export class StateBuilder implements RepositoryState {
         break;
       }
     }
-    if (durable.length > 0) await this.extendFingerprint(entry, durable, refsChanged);
+    if (durable.length > 0) await this.extendFingerprint(entry, durable, refsChanged, recorded);
   }
 
   private moveHead(ref: string, digest: string, artifact: ContentArtifact): void {
@@ -521,15 +524,31 @@ export class StateBuilder implements RepositoryState {
     return [...inLogOrder([...stages]), ...inLogOrder(approvals.map(({ digest: approval }) => approval)), digest, ...inLogOrder(complete)];
   }
 
-  private async extendFingerprint(entry: VerifiedEntry, durable: readonly string[], refsChanged: boolean): Promise<void> {
+  private async extendFingerprint(
+    entry: VerifiedEntry,
+    durable: readonly string[],
+    refsChanged: boolean,
+    recorded?: FingerprintValues,
+  ): Promise<void> {
     const { kind } = entry.artifact;
-    for (const digest of durable) {
+    for (const [index, digest] of durable.entries()) {
       this.durableOrder.push(digest);
       this.durableAt.set(digest, entry.position);
-      this.durableRuns.push(await extendRunningDigest(this.durableRuns.at(-1)!, digest));
-      if (this.entries.get(digest)!.artifact.kind === "record") {
+      this.durableRuns.push(
+        recorded && index === durable.length - 1
+          ? recorded.durableOrderDigest
+          : await extendRunningDigest(this.durableRuns.at(-1)!, digest),
+      );
+      if (!recorded && this.entries.get(digest)!.artifact.kind === "record") {
         this.recordsRun = await extendRunningDigest(this.recordsRun, digest);
       }
+    }
+    if (recorded) {
+      this.governanceRun = recorded.governanceDigest;
+      this.recordsRun = recorded.recordsDigest;
+      this.refsDigest = recorded.refsDigest;
+      this.fingerprints.push({ seq: entry.seq, values: recorded });
+      return;
     }
     if (kind === "policy" || kind === "delegation" || kind === "revocation") {
       this.governanceRun = await extendRunningDigest(this.governanceRun, entry.digest);
@@ -553,6 +572,14 @@ export class StateBuilder implements RepositoryState {
       ...parts,
     });
     return { stateFingerprint, ...parts };
+  }
+
+  /** Whether the last fingerprint is the one that the refs and the durable order of this state have. */
+  async hasLastFingerprint(): Promise<boolean> {
+    const { values } = this.fingerprints.at(-1)!;
+    const refsDigest = await computeRefsDigest(this.repoId, this.refs);
+    const { stateFingerprint, durableCount } = await this.fingerprintValues(refsDigest);
+    return stateFingerprint === values.stateFingerprint && durableCount === values.durableCount && refsDigest === values.refsDigest;
   }
 }
 
@@ -615,11 +642,21 @@ export interface RecordedEntry {
   readonly fingerprint?: FingerprintValues;
 }
 
-const FINGERPRINT_MEMBERS = ["stateFingerprint", "durableCount", "durableOrderDigest", "governanceDigest", "recordsDigest", "refsDigest"] as const;
+const FINGERPRINT_DIGESTS = ["stateFingerprint", "durableOrderDigest", "governanceDigest", "recordsDigest", "refsDigest"] as const;
 
-function sameFingerprint(computed: FingerprintValues, recorded: unknown): boolean {
+/** Whether a recorded fingerprint has every member of one, each of its type. */
+function isFingerprintValues(recorded: unknown): recorded is FingerprintValues {
   if (typeof recorded !== "object" || recorded === null) return false;
-  return FINGERPRINT_MEMBERS.every((name) => (recorded as Partial<FingerprintValues>)[name] === computed[name]);
+  const values = recorded as Partial<FingerprintValues>;
+  return Number.isSafeInteger(values.durableCount) && FINGERPRINT_DIGESTS.every((name) => typeof values[name] === "string");
+}
+
+function sameFingerprint(computed: FingerprintValues, recorded: FingerprintValues | undefined): boolean {
+  return (
+    recorded !== undefined &&
+    recorded.durableCount === computed.durableCount &&
+    FINGERPRINT_DIGESTS.every((name) => recorded[name] === computed[name])
+  );
 }
 
 /** Whether the tree a delta changes is the tree of an artifact that is in the log already, as verification requires. */
@@ -631,13 +668,19 @@ function hasBase(state: StateBuilder, artifact: Artifact): boolean {
 /**
  * Builds the state of a log that `verifyRepository` accepted earlier, from the log and the fingerprints it led to.
  *
- * This verifies no signature and no rule: it believes the caller that the artifacts are the ones that were verified.
- * A host may use it to load its own storage again. Whatever came from anywhere else goes through `verifyRepository`.
+ * This verifies no signature and no rule, and it takes the recorded fingerprints as they are and does not compute them
+ * again: that is what makes it fast, at a handful of digests for a log of any length. So the caller MUST know that
+ * every entry, fingerprint included, is the one that was stored when the log was verified, for example by a digest over
+ * all stored rows that it compares before it uses the result, as the Rivet host does with `rows_digest`. A host may use
+ * this to load its own storage again. Whatever came from anywhere else goes through `verifyRepository`.
  *
- * It computes the fingerprint after every artifact and compares it with the recorded one, so a change to what is
- * durable, or to a recorded fingerprint, does not pass wherever in the log it is. Returns undefined, and never throws,
- * when the log and the fingerprints do not fit together: also for a `seq` that is not an integer from 1 or does not
- * increase, for an artifact that refers to one the log lacks, and for entries that are not entries at all.
+ * What it does check costs nothing: every `seq` is an integer from 1 and greater than the one before, no artifact
+ * comes twice or refers to one the log lacks, an artifact has a recorded fingerprint exactly when it changed the
+ * fingerprint, each recorded fingerprint has the members of one and the number of durable artifacts that the state
+ * has by then, the first fingerprint is the one computed for the inception artifact, and the last state fingerprint
+ * is the one that the refs and the recorded digests give. A digest in an earlier fingerprint that was changed is not
+ * found here. Returns undefined, and never throws, when the log and the fingerprints do not fit together, and for
+ * entries that are not entries at all.
  */
 export async function restoreRepository(
   log: Iterable<RecordedEntry> | AsyncIterable<RecordedEntry>,
@@ -647,20 +690,23 @@ export async function restoreRepository(
     let lastSeq = 0;
     for await (const { seq, digest, artifact, fingerprint } of log) {
       if (!Number.isSafeInteger(seq) || seq <= lastSeq || typeof digest !== "string") return undefined;
+      if (fingerprint !== undefined && !isFingerprintValues(fingerprint)) return undefined;
       lastSeq = seq;
-      const before = state?.fingerprints.length ?? 0;
       if (!state) {
         if (artifact?.kind !== "inception") return undefined;
         state = await StateBuilder.begin(digest, artifact, seq);
-      } else {
-        if (state.getEntry(digest) || !hasBase(state, artifact)) return undefined;
-        await state.apply(digest, artifact, seq);
+        // This one is computed, so a log of one artifact is held to its fingerprint too.
+        if (!sameFingerprint(state.fingerprints[0]!.values, fingerprint)) return undefined;
+        continue;
       }
+      if (state.getEntry(digest) || !hasBase(state, artifact)) return undefined;
+      const before = state.fingerprints.length;
+      await state.apply(digest, artifact, seq, fingerprint);
       const changed = state.fingerprints.length !== before;
       if (changed !== (fingerprint !== undefined)) return undefined;
-      if (changed && !sameFingerprint(state.fingerprints.at(-1)!.values, fingerprint)) return undefined;
+      if (fingerprint !== undefined && fingerprint.durableCount !== state.durableOrder.length) return undefined;
     }
-    return state;
+    return state && (await state.hasLastFingerprint()) ? state : undefined;
   } catch {
     // Entries that were changed can be anything, and applying them can fail in any way.
     return undefined;
