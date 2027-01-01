@@ -370,8 +370,11 @@ export class StateBuilder implements RepositoryState {
     return this.headTrees.get(digest);
   }
 
-  /** Applies one verified artifact (§7.10) and updates the durable order and the fingerprint. */
-  async apply(digest: string, artifact: Artifact, seq: number): Promise<void> {
+  /**
+   * Applies one verified artifact (§7.10) and updates the durable order and the fingerprint. With `recorded`, the
+   * fingerprint after the artifact is taken from there and not computed.
+   */
+  async apply(digest: string, artifact: Artifact, seq: number, recorded?: FingerprintValues): Promise<void> {
     const entry: VerifiedEntry = { seq, position: this.log.length, digest, artifact };
     this.log.push(entry);
     this.entries.set(digest, entry);
@@ -427,7 +430,7 @@ export class StateBuilder implements RepositoryState {
         break;
       }
     }
-    if (durable.length > 0) await this.extendFingerprint(entry, durable, refsChanged);
+    if (durable.length > 0) await this.extendFingerprint(entry, durable, refsChanged, recorded);
   }
 
   private moveHead(ref: string, digest: string, artifact: ContentArtifact): void {
@@ -521,26 +524,46 @@ export class StateBuilder implements RepositoryState {
     return [...inLogOrder([...stages]), ...inLogOrder(approvals.map(({ digest: approval }) => approval)), digest, ...inLogOrder(complete)];
   }
 
-  private async extendFingerprint(entry: VerifiedEntry, durable: readonly string[], refsChanged: boolean): Promise<void> {
+  private async extendFingerprint(
+    entry: VerifiedEntry,
+    durable: readonly string[],
+    refsChanged: boolean,
+    recorded?: FingerprintValues,
+  ): Promise<void> {
     const { kind } = entry.artifact;
-    for (const digest of durable) {
+    for (const [index, digest] of durable.entries()) {
       this.durableOrder.push(digest);
       this.durableAt.set(digest, entry.position);
-      this.durableRuns.push(await extendRunningDigest(this.durableRuns.at(-1)!, digest));
-      if (this.entries.get(digest)!.artifact.kind === "record") {
+      this.durableRuns.push(
+        recorded && index === durable.length - 1
+          ? recorded.durableOrderDigest
+          : await extendRunningDigest(this.durableRuns.at(-1)!, digest),
+      );
+      if (!recorded && this.entries.get(digest)!.artifact.kind === "record") {
         this.recordsRun = await extendRunningDigest(this.recordsRun, digest);
       }
+    }
+    if (recorded) {
+      this.governanceRun = recorded.governanceDigest;
+      this.recordsRun = recorded.recordsDigest;
+      this.refsDigest = recorded.refsDigest;
+      this.fingerprints.push({ seq: entry.seq, values: recorded });
+      return;
     }
     if (kind === "policy" || kind === "delegation" || kind === "revocation") {
       this.governanceRun = await extendRunningDigest(this.governanceRun, entry.digest);
     }
     if (refsChanged) this.refsDigest = await computeRefsDigest(this.repoId, this.refs);
+    this.fingerprints.push({ seq: entry.seq, values: await this.fingerprintValues(this.refsDigest) });
+  }
+
+  private async fingerprintValues(refsDigest: string): Promise<FingerprintValues> {
     const parts = {
       durableCount: this.durableOrder.length,
       durableOrderDigest: this.durableRuns.at(-1)!,
       governanceDigest: this.governanceRun,
       recordsDigest: this.recordsRun,
-      refsDigest: this.refsDigest,
+      refsDigest,
     };
     const stateFingerprint = await prefixedDigest({
       type: "bedstone.state",
@@ -548,7 +571,15 @@ export class StateBuilder implements RepositoryState {
       repoId: this.repoId,
       ...parts,
     });
-    this.fingerprints.push({ seq: entry.seq, values: { stateFingerprint, ...parts } });
+    return { stateFingerprint, ...parts };
+  }
+
+  /** Whether the last fingerprint is the one that the refs and the durable order of this state have. */
+  async hasLastFingerprint(): Promise<boolean> {
+    const { values } = this.fingerprints.at(-1)!;
+    const refsDigest = await computeRefsDigest(this.repoId, this.refs);
+    const { stateFingerprint, durableCount } = await this.fingerprintValues(refsDigest);
+    return stateFingerprint === values.stateFingerprint && durableCount === values.durableCount && refsDigest === values.refsDigest;
   }
 }
 
@@ -601,6 +632,35 @@ export function stateFingerprintAt(state: RepositoryState, seq: number): Result<
  */
 export async function stateAt(state: RepositoryState, seq: number): Promise<RepositoryState | undefined> {
   return replay(state.log.filter((entry) => entry.seq <= seq));
+}
+
+/** An entry of a stored log, with the fingerprint that was recorded after it if it changed the fingerprint (§14.4). */
+export interface RecordedEntry {
+  readonly seq: number;
+  readonly digest: string;
+  readonly artifact: Artifact;
+  readonly fingerprint?: FingerprintValues;
+}
+
+/**
+ * Builds the state of a log that `verifyRepository` accepted earlier, from the log and the fingerprints it led to.
+ *
+ * This verifies no signature and no rule: it believes the caller that nothing changed since, and only checks that the
+ * last fingerprint belongs to the result. A host may use it to load its own storage again. Whatever came from anywhere
+ * else goes through `verifyRepository`. Returns undefined when the log and the fingerprints do not fit together.
+ */
+export async function restoreRepository(
+  log: Iterable<RecordedEntry> | AsyncIterable<RecordedEntry>,
+): Promise<RepositoryState | undefined> {
+  let state: StateBuilder | undefined;
+  for await (const { seq, digest, artifact, fingerprint } of log) {
+    const recorded = state?.fingerprints.length ?? 0;
+    if (state) await state.apply(digest, artifact, seq, fingerprint);
+    else if (artifact.kind === "inception") state = await StateBuilder.begin(digest, artifact, seq);
+    else return undefined;
+    if (state.fingerprints.length - recorded !== (fingerprint ? 1 : 0)) return undefined;
+  }
+  return state && (await state.hasLastFingerprint()) ? state : undefined;
 }
 
 /** Applies entries that were already verified, in this order. Returns undefined for no entries. */

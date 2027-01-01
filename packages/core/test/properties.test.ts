@@ -99,6 +99,43 @@ describe("fingerprints", () => {
   });
 });
 
+describe("restoring a stored log", () => {
+  const recordedOf = (state: core.RepositoryState): core.RecordedEntry[] => {
+    const values = new Map(state.fingerprints.map((at) => [at.seq, at.values]));
+    return state.log.map(({ seq, digest, artifact }) => ({ seq, digest, artifact, ...(values.has(seq) ? { fingerprint: values.get(seq)! } : {}) }));
+  };
+
+  it.each(SEEDS)("gives the state that verification gives, now and after more artifacts (seed %i)", async (seed) => {
+    const log = await grow(seed, 40);
+    await log.push("revocation", { keyIds: ["auditor"], reason: "lost" });
+    const restored = await core.restoreRepository(recordedOf(await kit.stateOf(log)));
+    expect(restored).toStrictEqual(await kit.stateOf(log));
+    await log.record();
+    await log.commit({ files: { "README.md": "after\n" } });
+    for (const { seq, artifact } of log.entries.slice(-2)) {
+      await core.appendArtifact(restored, must(await core.verifyCandidate(restored, artifact)), seq);
+    }
+    expect(restored).toStrictEqual(await kit.stateOf(log));
+  });
+
+  it("refuses a log and fingerprints that do not fit together", async () => {
+    const entries = recordedOf(await kit.stateOf(await grow(3, 30)));
+    const last = entries.findLastIndex(({ fingerprint }) => fingerprint);
+    const edit = (change: Partial<core.FingerprintValues>) =>
+      entries.map((entry, at) => (at === last ? { ...entry, fingerprint: { ...entry.fingerprint!, ...change } } : entry));
+    const { fingerprint: _, ...bare } = entries[last]!;
+    expect(await core.restoreRepository(entries)).toBeDefined();
+    for (const broken of [
+      [],
+      entries.slice(1),
+      entries.with(last, bare),
+      edit({ refsDigest: `sha256:${"0".repeat(64)}` }),
+      edit({ stateFingerprint: `sha256:${"0".repeat(64)}` }),
+      edit({ durableCount: entries[last]!.fingerprint!.durableCount + 1 }),
+    ]) expect(await core.restoreRepository(broken)).toBeUndefined();
+  });
+});
+
 describe("decision order", () => {
   it("gives every arrival order of the same decisions one result", async () => {
     const pick = random(7);
