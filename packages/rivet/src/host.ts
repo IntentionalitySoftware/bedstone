@@ -178,10 +178,20 @@ function submissionWithin(claims: TokenClaims, state: RepositoryState, artifact:
   if (artifact.kind !== "stage" && artifact.kind !== "commit" && artifact.kind !== "promote") return false;
   if (!listed(artifact.kind === "stage" ? artifact.targetRef : artifact.ref)) return false;
   if (pathPrefixes === undefined) return true;
+  if (artifact.refMode !== "tree") return false;
+  // A digest on another ref is as unknown to the token as one that the repository does not hold.
+  const base = state.getEntry(artifact.kind === "stage" ? artifact.baseCommit : artifact.parents[0]!)?.artifact;
+  const isListedTree =
+    base?.kind === "inception"
+      ? listed("main")
+      : (base?.kind === "commit" || base?.kind === "promote") && base.refMode === "tree" && listed(base.ref);
+  const source = artifact.kind === "promote" ? state.getEntry(artifact.sourceStages[0]!)?.artifact : undefined;
+  if (!isListedTree || (artifact.kind === "promote" && !(source?.kind === "stage" && source.refMode === "tree" && source.targetRef === artifact.ref))) {
+    return false;
+  }
   const before = baseTreeOf(state, artifact);
   const after = artifact.kind === "promote" ? treeAt(state, artifact.sourceStages[0]) : treeOfCandidate(state, artifact);
   return (
-    artifact.refMode === "tree" &&
     before !== undefined &&
     after !== undefined &&
     changedPaths(before, after).every((path) => pathPrefixes.some((prefix) => prefixCovers(prefix, path)))
@@ -625,7 +635,9 @@ export class BedstoneHost {
       if (this.repository.isErased) {
         await this.blobs.deleteLeftovers();
       } else if (this.repository.repoId !== undefined) {
-        await this.repository.collect(this.now());
+        const collected = await this.repository.collect(this.now());
+        // The stages that were due stay, and `schedule` finds them overdue and asks for another run.
+        if (!collected.ok) console.error(`Bedstone could not collect stages: ${collected.error.code}: ${collected.error.message}`);
         await this.checkpoint();
         await this.outbox.deliver(this.now);
         await this.outbox.prune(this.now());
@@ -639,8 +651,11 @@ export class BedstoneHost {
 
   private async schedule(): Promise<void> {
     const nowMs = this.now();
-    // A stage that has expired and is still here waits for one that integrates it, and that one is not due yet.
-    const expiries = [...(this.repository.current?.open.values() ?? [])].map(({ expiresAt }) => expiresAt).filter((at) => at > nowMs);
+    // A stage that another open stage integrates waits for that one, so the first to be collected is never such a stage.
+    // One that is overdue stays in the list: it expired while maintenance ran, or could not be collected, and is tried again.
+    const { state, open } = this.repository.current ?? {};
+    const integrated = new Set([...(open?.keys() ?? [])].flatMap((digest) => [...state!.stages.get(digest)!.lineage]));
+    const expiries = [...(open ?? [])].flatMap(([digest, { expiresAt }]) => (integrated.has(digest) ? [] : [expiresAt]));
     const orphanAt = await this.blobs.nextOrphanAt();
     const due = [
       ...expiries,
@@ -653,9 +668,17 @@ export class BedstoneHost {
     if (due.length === 0) return;
     const first = due.reduce((a, b) => Math.min(a, b));
     const at = first <= nowMs ? nowMs + RETRY_MS : first;
-    if (this.maintenanceAt !== undefined && this.maintenanceAt <= at) return;
+    const previous = this.maintenanceAt;
+    if (previous !== undefined && previous <= at) return;
+    // Set before the call, so that a later time that is asked for meanwhile does not replace this one.
     this.maintenanceAt = at;
-    await this.ports.scheduleMaintenance(at - nowMs);
+    try {
+      await this.ports.scheduleMaintenance(at - nowMs);
+    } catch (error) {
+      // Nothing was scheduled, and the next call has to ask again.
+      if (this.maintenanceAt === at) this.maintenanceAt = previous;
+      throw error;
+    }
   }
 
   flush(): Promise<void> {

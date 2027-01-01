@@ -201,6 +201,80 @@ describe("access tokens", () => {
     }
   });
 
+  it("tells a token confined to paths nothing about what another ref holds", async (t) => {
+    const shared = { "docs/a.md": "a\n", "src/b.ts": "b\n" };
+    const onMain = { ...shared, "docs/main-only.md": "m\n" };
+    const repo = await createRepo(await startHarness(t), { refModes: { events: "log" }, files: shared });
+    const { log } = repo;
+    const inception = log.heads.main;
+    await log.commit({ files: onMain });
+    await log.commit({ ref: "side", files: shared });
+    await log.commit({ ref: "events" });
+    const staged = await log.stage({ delta: { set: { "docs/staged.md": "s\n" } } });
+    const collected = await log.stage({ ref: "side", delta: { set: { "docs/gone.md": "g\n" } }, ttlMs: MINUTE_MS });
+    await sync(repo);
+    const inside = repo.as(await repo.mint({ scopes: ALL_SCOPES, refs: ["side"], pathPrefixes: ["docs"] }));
+    const both = repo.as(await repo.mint({ scopes: ALL_SCOPES, refs: ["main", "side"], pathPrefixes: ["docs"] }));
+
+    type Made = { artifact: any; digest: string };
+    type Edit = (unsigned: any) => any;
+    const unknown = "f".repeat(64);
+    const based = (baseCommit?: string): Edit => (unsigned) => {
+      const { baseCommit: _, ...rest } = unsigned;
+      return baseCommit === undefined ? rest : { ...rest, baseCommit };
+    };
+    const stage = async (body: object, edit?: Edit): Promise<Made> =>
+      log.make("stage", await log.stageBody({ ref: "side", ...body }), { by: "builder", edit });
+    const commit = async (body: object, edit?: Edit): Promise<Made> => log.make("commit", await log.commitBody({ ref: "side", ...body }), { edit });
+    const promote = async (of: string, body: object, edit?: Edit): Promise<Made> => log.make("promote", await log.promoteBody(of, body), { edit });
+    const probe = { delta: { set: { "docs/probe.md": "p\n" } } };
+    const only = { files: { "docs/only.md": "o\n" } };
+
+    // What is asked of a digest that nobody holds, and then of one that another ref holds.
+    const outside: readonly (readonly [string, Made, Made])[] = [
+      ["a delta", await stage({ ...probe, base: log.heads.main }, based(unknown)), await stage({ ...probe, base: log.heads.main })],
+      ["a tree in full", await stage({ files: onMain }, based(unknown)), await stage({ files: onMain, base: log.heads.main })],
+      ["the inception", await stage({ files: shared }, based(unknown)), await stage({ files: shared, base: inception })],
+      ["a log ref", await stage(only, based(unknown)), await stage({ ...only, base: log.heads.events })],
+      ["an open stage", await stage(only, based(unknown)), await stage({ ...only, base: staged })],
+      ["no base", await stage(only, based(unknown)), await stage(only, based())],
+      ["a commit", await commit({ files: onMain }, (unsigned) => ({ ...unsigned, parents: [unknown] })), await commit({ files: onMain, parents: [log.heads.main] })],
+      ["a commit without a parent", await commit(only, (unsigned) => ({ ...unsigned, parents: [unknown] })), await commit(only, (unsigned) => ({ ...unsigned, parents: [] }))],
+      [
+        "a promotion",
+        await promote(staged, { ref: "side", parents: [log.heads.side] }, (unsigned) => ({ ...unsigned, sourceStages: [unknown] })),
+        await promote(staged, { ref: "side", parents: [log.heads.side] }),
+      ],
+      [
+        "a promotion from another ref",
+        await promote(collected, {}, (unsigned) => ({ ...unsigned, parents: [unknown] })),
+        await promote(collected, { parents: [log.heads.main] }),
+      ],
+    ];
+    const landing = await promote(collected, {});
+    const allowed = await stage(probe);
+    const branch = await stage({ files: onMain, base: log.heads.main, summary: "A branch from a listed ref" });
+    const fromInception = await stage({ files: shared, base: inception, summary: "A branch from the inception" });
+
+    for (const [name, absent, held] of outside) {
+      const refused = await push(repo, absent, inside);
+      expect([name, refused.ok, codeOf(refused)]).toEqual([name, false, "Forbidden"]);
+      expect([name, await push(repo, held, inside)]).toEqual([name, refused]);
+    }
+
+    // A stage that was collected is one that the repository does not hold.
+    repo.clock.advance(HOUR_MS);
+    expect(must(await repo.admin.gcStages())).toMatchObject({ collectedStages: 1 });
+    expect(codeOf(await push(repo, landing))).toBe("StageCollected");
+    expect(await push(repo, landing, inside)).toEqual(await push(repo, outside[0]![1], inside));
+
+    // What is inside is still taken: a change to the ref itself, and a branch from a ref that the token lists.
+    expect(codeOf(await push(repo, allowed, inside))).toBe("ok");
+    expect(codeOf(await push(repo, branch, inside))).toBe("Forbidden");
+    expect(codeOf(await push(repo, branch, both))).toBe("ok");
+    expect(codeOf(await push(repo, fromInception, both))).toBe("ok");
+  });
+
   it("RIVET-07: a token for one actor key cannot create or use a repository under another", async (t) => {
     const harness = await startHarness(t);
     const a = await createRepo(harness);

@@ -3,10 +3,13 @@ import {
   appendArtifact,
   buildCheckpoint,
   canonicalizeJcs,
+  CORE_VERSION,
   compareCodeUnits,
   computeStateFingerprint,
   err,
+  isInWindow,
   isKeyRevoked,
+  isProfileAllowed,
   namedBlobs,
   ok,
   restoreRepository,
@@ -119,8 +122,11 @@ export interface Submission {
 }
 
 const PAGE = 200;
-/** What verified a stored log. Another version verifies it again, because it may have fixed a rule. */
-export const VERIFIER = "@bedstone/rivet@0.3.0";
+/**
+ * What verified a stored log. Another version verifies it again, because it may have fixed a rule. The rules are those
+ * of core, and the core that is installed may be a later one than this package was released with.
+ */
+export const VERIFIER = `@bedstone/rivet@0.3.0 @bedstone/core@${CORE_VERSION}`;
 const newReading = (): LogReading => ({ ingestedAt: new Map(), rows: createHash("sha256") });
 
 function countRow({ ingestedAt, rows }: LogReading, { seq, digest, manifest, ingested_at, fingerprint }: LogRow): void {
@@ -191,6 +197,14 @@ export class Repository {
   /** Advances with every change of the state. */
   private revision = 0;
   private latest: SignedCheckpoint | undefined;
+  /**
+   * When this host signed its latest checkpoint, by its own clock. The next one is due an interval after that, and not
+   * after the time in the checkpoint, which is later when the policy was signed by a clock that ran ahead. It is kept in
+   * memory: after a wake the time in the checkpoint stands in for it.
+   */
+  private issued: { readonly digest: string; readonly at: number } | undefined;
+  /** The form of the signatures that each signer of this host makes, once it has made one. */
+  private readonly signatureForms = new Map<string, { readonly type: string; readonly hasCompanion: boolean }>();
   /** Why the stored log cannot be used, until it has been rebuilt. */
   private damage: Refusal | undefined;
 
@@ -680,21 +694,38 @@ export class Repository {
     if (!this.loaded || !this.signersFor(this.loaded.state, nowMs)) return undefined;
     const { stateFingerprint } = computeStateFingerprint(this.loaded.state);
     if (!this.latest) return 0;
-    const { checkpoint } = this.latest;
-    return checkpoint.fingerprint.stateFingerprint === stateFingerprint
-      ? undefined
-      : checkpoint.signedAt + this.budgets.checkpointIntervalMs;
+    const { checkpoint, digest } = this.latest;
+    if (checkpoint.fingerprint.stateFingerprint === stateFingerprint) return undefined;
+    return (this.issued?.digest === digest ? this.issued.at : checkpoint.signedAt) + this.budgets.checkpointIntervalMs;
   }
 
-  /** The keys on this host that can meet the checkpoint quorum of the active policy, or undefined if they cannot. */
+  /** A checkpoint is never signed before the policy it is signed under (§15.2). */
+  private checkpointTime(state: RepositoryState, nowMs: number): number {
+    return Math.max(nowMs, state.getEntry(state.activePolicyDigest)!.artifact.signedAt);
+  }
+
+  /**
+   * The keys on this host that can meet the checkpoint quorum of the active policy, or undefined if they cannot. A key
+   * counts when a verifier would take its signature on a checkpoint that is signed now (§15.2): it is registered and not
+   * revoked, valid at the time of the checkpoint, of a profile that the policy allows for checkpoints, and the signer
+   * that the host holds for it signs in the form that the key requires, as far as the host has seen it sign.
+   */
   private signersFor(state: RepositoryState, nowMs: number): readonly string[] | undefined {
-    const { keys, checkpointPolicy } = state.activePolicy;
-    const { keyIds = [], k = 1 } = checkpointPolicy ?? {};
+    const policy = state.activePolicy;
+    const { keyIds = [], k = 1 } = policy.checkpointPolicy ?? {};
+    const signedAt = this.checkpointTime(state, nowMs);
     const held = keyIds
       .filter((keyId) => {
-        const key = keys[keyId]!;
-        const { notBefore = 0, notAfter = Number.MAX_SAFE_INTEGER } = key;
-        return Object.hasOwn(this.checkpointSigners, keyId) && notBefore <= nowMs && nowMs <= notAfter && !isKeyRevoked(state, key);
+        const key = Object.hasOwn(policy.keys, keyId) ? policy.keys[keyId] : undefined;
+        const form = this.signatureForms.get(keyId);
+        return (
+          key !== undefined &&
+          Object.hasOwn(this.checkpointSigners, keyId) &&
+          (form === undefined || (form.type === key.type && form.hasCompanion === (key.companion !== undefined))) &&
+          isProfileAllowed(policy, "checkpoint", key) &&
+          !isKeyRevoked(state, key) &&
+          isInWindow(key, signedAt)
+        );
       })
       .slice(0, k);
     return keyIds.length > 0 && held.length === k ? held : undefined;
@@ -705,39 +736,52 @@ export class Repository {
    * and storing the checkpoint. A checkpoint that does not verify, for example under a revoked key, is never stored.
    */
   async signCheckpoint(nowMs: number): Promise<Result<void>> {
-    return this.sql.transaction("bedstone.checkpoint", async (): Promise<Result<void>> => {
-      const { loaded } = this;
-      const keyIds = loaded && this.signersFor(loaded.state, nowMs);
-      const dueAt = this.checkpointDueAt(nowMs);
-      if (!loaded || !keyIds || dueAt === undefined || dueAt > nowMs) return ok(undefined);
-      const { state, lastSeq } = loaded;
-      const previous = this.latest ?? (await this.latestCheckpoint());
-      const unsigned = buildCheckpoint(state, {
-        signedAt: Math.max(nowMs, state.getEntry(state.activePolicyDigest)!.artifact.signedAt),
-        signers: keyIds.map((keyId) => ({ keyId })),
-        ...(previous
-          ? { previous: { checkpointVersion: previous.checkpoint.checkpointVersion, checkpointDigest: previous.digest } }
-          : {}),
-      });
-      if (!unsigned.ok) return unsigned;
-      const signed = await signManifest(unsigned.value, keyIds.map((keyId) => this.checkpointSigners[keyId]!));
-      if (!signed.ok) return signed;
-      const { artifact: checkpoint, digest } = signed.value;
-      const verified = await verifyCheckpoint(state, checkpoint);
-      if (!verified.ok) return verified;
-      const json = jcs(checkpoint);
-      if (json.length > this.budgets.maxManifestBytesByKind.checkpoint) {
-        return refuse("PayloadTooLarge", "The checkpoint exceeds maxManifestBytesByKind.checkpoint");
-      }
-      await this.sql.exec(
-        "INSERT INTO checkpoints (version, at_seq, digest, checkpoint) VALUES (?, ?, ?, ?)",
-        checkpoint.checkpointVersion,
-        lastSeq,
-        digest,
-        json,
-      );
-      this.latest = { checkpoint, digest, atSeq: lastSeq };
-      return ok(undefined);
+    return this.sql.transaction("bedstone.checkpoint", () => this.signDueCheckpoint(nowMs));
+  }
+
+  private async signDueCheckpoint(nowMs: number): Promise<Result<void>> {
+    const { loaded } = this;
+    const keyIds = loaded && this.signersFor(loaded.state, nowMs);
+    const dueAt = this.checkpointDueAt(nowMs);
+    if (!loaded || !keyIds || dueAt === undefined || dueAt > nowMs) return ok(undefined);
+    const { state, lastSeq } = loaded;
+    const previous = this.latest ?? (await this.latestCheckpoint());
+    const unsigned = buildCheckpoint(state, {
+      signedAt: this.checkpointTime(state, nowMs),
+      signers: keyIds.map((keyId) => ({ keyId })),
+      ...(previous
+        ? { previous: { checkpointVersion: previous.checkpoint.checkpointVersion, checkpointDigest: previous.digest } }
+        : {}),
     });
+    if (!unsigned.ok) return unsigned;
+    const signed = await signManifest(unsigned.value, keyIds.map((keyId) => this.checkpointSigners[keyId]!));
+    if (!signed.ok) return signed;
+    const { artifact: checkpoint, digest } = signed.value;
+    // A signer is a function, so only what it signs shows which key it holds. One that holds another type of key than
+    // the policy registers is left out from now on, and the quorum is met with the others if they suffice.
+    let hasLearned = false;
+    for (const [i, keyId] of keyIds.entries()) {
+      if (this.signatureForms.has(keyId)) continue;
+      const { type, companion } = checkpoint.signatures[i]!;
+      this.signatureForms.set(keyId, { type, hasCompanion: companion !== undefined });
+      hasLearned = true;
+    }
+    if (hasLearned && this.signersFor(state, nowMs)?.join() !== keyIds.join()) return this.signDueCheckpoint(nowMs);
+    const verified = await verifyCheckpoint(state, checkpoint);
+    if (!verified.ok) return verified;
+    const json = jcs(checkpoint);
+    if (json.length > this.budgets.maxManifestBytesByKind.checkpoint) {
+      return refuse("PayloadTooLarge", "The checkpoint exceeds maxManifestBytesByKind.checkpoint");
+    }
+    await this.sql.exec(
+      "INSERT INTO checkpoints (version, at_seq, digest, checkpoint) VALUES (?, ?, ?, ?)",
+      checkpoint.checkpointVersion,
+      lastSeq,
+      digest,
+      json,
+    );
+    this.latest = { checkpoint, digest, atSeq: lastSeq };
+    this.issued = { digest, at: nowMs };
+    return ok(undefined);
   }
 }

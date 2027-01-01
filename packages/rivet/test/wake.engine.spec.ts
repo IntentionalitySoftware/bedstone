@@ -71,6 +71,9 @@ describe("waking up", () => {
     const expected = must(await repo.actions.getState());
     for (const change of [
       "UPDATE verified_log SET verifier = '@bedstone/rivet@0.2.9'",
+      // The same release of this package, with a core that is not the one installed.
+      "UPDATE verified_log SET verifier = '@bedstone/rivet@0.3.0 @bedstone/core@0.2.9'",
+      "UPDATE verified_log SET verifier = '@bedstone/rivet@0.3.0'",
       "UPDATE verified_log SET log_id = 'other'",
       "UPDATE verified_log SET last_seq = 2",
       "UPDATE verified_log SET state_fingerprint = 'other'",
@@ -109,8 +112,12 @@ describe("waking up", () => {
     }
   });
 
-  it("knows its own version", () => {
-    const { name, version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-    expect(VERIFIER).toBe(`${name}@${version}`);
+  it("knows its own version, and that of the core whose rules it applies", () => {
+    const versionOf = (path: string): string => {
+      const { name, version } = JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8"));
+      return `${name}@${version}`;
+    };
+    expect(VERIFIER).toBe(`${versionOf("../package.json")} ${versionOf("../../core/package.json")}`);
+    expect(VERIFIER).toContain(`@bedstone/core@${core.CORE_VERSION}`);
   });
 });

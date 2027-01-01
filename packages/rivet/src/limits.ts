@@ -162,7 +162,10 @@ const BANDS = [
 ] as const;
 const SEVERITY: readonly CapacityBand[] = ["normal", "elevated", "constrained", "critical"];
 
-/** How full the database is. A band is left at a lower size than it is entered, so that it does not flap. */
+/**
+ * How full the database is. A band is left at a lower size than it is entered, so that it does not flap. Where only the
+ * recovery reserve is left the band is critical whatever the share, because ordinary writes are refused from there.
+ */
 export function capacityBand(previous: CapacityBand, storageBytes: number, budgets: Budgets): CapacityBand {
   const { operatingStorageBudgetBytes: budget, recoveryReserveBytes: reserve } = budgets;
   if (storageBytes >= budget - reserve) return "critical";
@@ -177,9 +180,13 @@ export function isGovernance(kind: ArtifactKind): boolean {
   return kind === "policy" || kind === "revocation";
 }
 
-/** The database size a write of this kind may reach. The reserve is for governance and promotions (§21.6). */
+/**
+ * The database size a write of this kind may reach. Ordinary writes stop where the recovery reserve begins, and
+ * promotions may use three quarters of it. No budget stops governance: it is taken as long as the database itself takes
+ * it (§21.6).
+ */
 export function storageCeiling(kind: ArtifactKind | "blob", budgets: Budgets): number {
   const { operatingStorageBudgetBytes: budget, recoveryReserveBytes: reserve } = budgets;
-  if (kind !== "blob" && isGovernance(kind)) return budget;
+  if (kind !== "blob" && isGovernance(kind)) return Number.POSITIVE_INFINITY;
   return budget - (kind === "promote" ? Math.ceil(reserve / 4) : reserve);
 }

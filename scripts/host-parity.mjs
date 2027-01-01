@@ -13,7 +13,9 @@ import { join } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 import * as core from "../packages/core/dist/index.js";
+import * as workerLimits from "../packages/cloudflare/dist/resources.js";
 import { serve as serveWorker } from "../packages/cloudflare/scripts/serve.mjs";
+import * as actorLimits from "../packages/rivet/dist/limits.js";
 import { serve as serveActor } from "../packages/rivet/scripts/serve.mjs";
 
 const { values: flags } = parseArgs({ options: { verbose: { type: "boolean", default: false } } });
@@ -78,8 +80,31 @@ async function open(name, host) {
   };
 }
 
+/** What each host makes of how full its database is: the band it reports, and how far each kind of write may fill it. */
+function compareCapacity() {
+  const bands = ["normal", "elevated", "constrained", "critical"];
+  const kinds = [...core.ARTIFACT_KINDS.filter((kind) => kind !== "inception"), "blob"];
+  for (const [budget, reserve] of [[1_000, 0], [1_000, 101], [1_000, 500], [500_000_000, 67_108_864], [8_000_000_000, 67_108_864]]) {
+    const limits = { operatingStorageBudgetBytes: budget, recoveryReserveBytes: reserve };
+    for (const kind of kinds) {
+      check(`the storage ceiling of ${kind}`, actorLimits.storageCeiling(kind, limits), workerLimits.storageCeiling(kind, limits));
+    }
+    for (const previous of bands) {
+      for (let percent = 0; percent <= 105; percent++) {
+        const size = Math.floor((budget * percent) / 100);
+        check(
+          `the band at ${percent}% of ${budget} after ${previous}`,
+          actorLimits.capacityBand(previous, size, limits),
+          workerLimits.capacityBand(previous, size, limits),
+        );
+      }
+    }
+  }
+}
+
 const hosts = [];
 try {
+  compareCapacity();
   const template = join(root, "template");
   mkdirSync(join(template, "site/docs"), { recursive: true });
   writeFileSync(join(template, "site/index.html"), "<h1>Hello</h1>\n");
@@ -101,6 +126,25 @@ try {
     check(`bedstone ${args.join(" ")}`, printed[1], printed[0]);
     return printed[0];
   }
+  /** What both hosts say they can do. How many bytes a database has is its own matter, and so are the budgets of a host. */
+  async function resources(when) {
+    const [a, b] = [await worker.http("GET", "/resources"), await actor.http("GET", "/resources")];
+    const told = ({ status, body }) => ({
+      status,
+      members: Object.keys(body.value ?? body).sort(),
+      crypto: body.value?.crypto,
+      usage: { ...body.value?.usage, storageBytes: 0 },
+    });
+    check(`GET /resources ${when}`, told(b), told(a));
+    return told(a);
+  }
+  check("the usage before the repository exists", (await resources("before the repository exists")).usage, {
+    storageBytes: 0,
+    openStages: 0,
+    pendingOutboxEvents: 0,
+    capacityBand: "normal",
+  });
+
   let clock = Date.now() - 120_000;
   const write = async (...args) => (await both([...args, "--signed-at", String((clock += 1000))])).digest;
   const keyFile = (id) => `.bedstone/keys/${id}.json`;
@@ -163,6 +207,7 @@ try {
     check(`the action ${name}`, JSON.parse(JSON.stringify(result)), answered);
   };
 
+  check("the open stages in the usage", (await resources("with an open stage")).usage.openStages, 1);
   const state = await request("GET", "/state");
   await action("getState", undefined, state);
   await action("getRefs", undefined, await request("GET", "/refs"));

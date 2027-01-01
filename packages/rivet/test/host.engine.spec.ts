@@ -3,9 +3,10 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { FsBlobStore } from "../src/fs-blob-store.js";
 import { createBedstoneActor, ResourceLimitsConfigError, type BedstoneEvent, type ResourceLimits } from "../src/index.js";
+import { capacityBand, storageCeiling, type Budgets, type CapacityBand } from "../src/limits.js";
 import {
   ControlledBlobStore,
   codeOf,
@@ -69,6 +70,28 @@ describe("budgets", () => {
     expect(usage).toMatchObject({ openStages: 0, pendingOutboxEvents: 0, capacityBand: "normal" });
   });
 
+  it("moves between capacity bands with hysteresis, and is critical where only the reserve is left", () => {
+    const at = (previous: CapacityBand, share: number, reserve = 0): string =>
+      capacityBand(previous, share * 1_000, { operatingStorageBudgetBytes: 1_000, recoveryReserveBytes: reserve } as Budgets);
+    expect([at("normal", 0.69), at("normal", 0.7), at("elevated", 0.66), at("elevated", 0.64)]).toEqual(["normal", "elevated", "elevated", "normal"]);
+    expect([at("elevated", 0.86), at("constrained", 0.81), at("constrained", 0.96), at("critical", 0.91), at("critical", 0.89)]).toEqual([
+      "constrained", "constrained", "critical", "critical", "constrained",
+    ]);
+    expect([at("normal", 0.49, 500), at("normal", 0.5, 500), at("critical", 0.5, 500), at("critical", 0.49, 500)]).toEqual([
+      "normal", "critical", "critical", "normal",
+    ]);
+    expect([at("normal", 0.87, 128), at("normal", 0.88, 128), at("critical", 0.87, 128)]).toEqual(["constrained", "critical", "constrained"]);
+  });
+
+  it("keeps the reserve for promotions and containment, and holds containment to no budget", () => {
+    const budgets = { operatingStorageBudgetBytes: 1_000, recoveryReserveBytes: 101 } as Budgets;
+    const kinds = ["stage", "commit", "approval", "record", "delegation", "blob", "promote", "policy", "revocation"] as const;
+    expect(kinds.map((kind) => [kind, storageCeiling(kind, budgets)])).toEqual([
+      ["stage", 899], ["commit", 899], ["approval", 899], ["record", 899], ["delegation", 899], ["blob", 899],
+      ["promote", 974], ["policy", Number.POSITIVE_INFINITY], ["revocation", Number.POSITIVE_INFINITY],
+    ]);
+  });
+
   it("answers 413 and 429 with typed errors", async (t) => {
     const limits = { maxBlobRequestBytes: 10_000, maxTreeFiles: 3, signerMaxWritesPerWindow: 2, maxManifestBytesByKind: { record: 1_000 } };
     const repo = await createRepo(await startHarness(t, { resourceLimits: limits }));
@@ -120,6 +143,7 @@ describe("budgets", () => {
     const repo = await createRepo(roomy);
     const { log } = repo;
     const stage = await log.stage();
+    const second = await log.stage({ summary: "Another" });
     await sync(repo);
     const { storageBytes } = must(await repo.actions.getResources()).usage;
     await roomy.registry.shutdown();
@@ -134,6 +158,18 @@ describe("budgets", () => {
     await sync(full);
     must(await push(full, await makeRevocation(repo)));
     expect((await request(full, "/bundle")).status).toBe(200);
+
+    // No budget stops containment: a policy and a revocation are taken while the database itself has room (§21.6).
+    await harness.registry.shutdown();
+    const small = await startHarness(t, { resourceLimits: { operatingStorageBudgetBytes: Math.floor(storageBytes / 2) } });
+    const spent = { ...repo, actions: small.client.bedstone.getOrCreate([repo.key], { params: { token: repo.token } }) } as Repo;
+    expect(must(await spent.actions.getResources()).usage.capacityBand).toBe("critical");
+    expect(codeOf(await push(spent, await log.make("promote", await log.promoteBody(second))))).toBe("CapacityExceeded");
+    expect(codeOf(await push(spent, await log.make("delegation", await log.delegationBody())))).toBe("CapacityExceeded");
+    const policy = await log.make("policy", await log.policyBody({ reason: "Containment" }));
+    must(await push(spent, policy));
+    log.add(policy);
+    must(await push(spent, await makeRevocation(repo, "witness")));
   });
 
   it("answers 507 and changes nothing when SQLite is full, then recovers", async (t) => {
@@ -210,6 +246,87 @@ describe("collection", () => {
     expect(await count(repo, "artifacts")).toBe(2);
     await waitFor("the scheduled cleanup", async () => (await count(repo, "artifacts")) === 1);
     expect(await execSql(repo, "SELECT reason FROM gc_stage_tombstones")).toEqual([{ reason: "expired" }]);
+  });
+
+  it("asks for another run when a stage expired while maintenance ran, or could not be collected", async (t) => {
+    let advance = (_ms: number): void => {};
+    const harness = await startHarness(t, {}, {
+      /** Runs maintenance with a scheduler that only notes the delays it is asked for. */
+      maintain: async (c: any, trouble?: "expires meanwhile" | "collect fails") => {
+        const { host } = c.vars;
+        const { scheduleMaintenance } = host.ports;
+        const delays: number[] = [];
+        host.ports.scheduleMaintenance = async (delayMs: number) => void delays.push(delayMs);
+        if (trouble === "expires meanwhile") {
+          host.outbox.prune = async (nowMs: number) => {
+            advance(2 * MINUTE_MS);
+            delete host.outbox.prune;
+            return host.outbox.prune(nowMs);
+          };
+        }
+        if (trouble === "collect fails") {
+          host.repository.collect = async () => ({ ok: false, error: { code: "CorruptProjection", message: "The database is away" } });
+        }
+        try {
+          await host.maintain();
+          return delays;
+        } finally {
+          delete host.repository.collect;
+          host.ports.scheduleMaintenance = scheduleMaintenance;
+        }
+      },
+    });
+    advance = harness.clock.advance;
+    const repo = await createRepo(harness);
+    const stage = await repo.log.stage({ ttlMs: MINUTE_MS });
+    await sync(repo);
+    const maintain = (repo.actions as any).maintain as (trouble?: string) => Promise<number[]>;
+
+    // The stage was not due when stages were collected, and is overdue when the next run is planned.
+    expect(await maintain("expires meanwhile")).toEqual([MINUTE_MS]);
+    expect(await collected(repo)).toEqual([]);
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(await maintain("collect fails")).toEqual([MINUTE_MS]);
+      expect(errors).toHaveBeenCalledWith("Bedstone could not collect stages: CorruptProjection: The database is away");
+    } finally {
+      errors.mockRestore();
+    }
+    expect(await collected(repo)).toEqual([]);
+    await maintain();
+    expect(await collected(repo)).toEqual([stage]);
+  });
+
+  it("asks the scheduler again after it failed once", async (t) => {
+    const harness = await startHarness(t, {}, {
+      scheduleThrice: async (c: any) => {
+        const { host } = c.vars;
+        const { scheduleMaintenance } = host.ports;
+        const delays: number[] = [];
+        host.ports.scheduleMaintenance = async (delayMs: number) => {
+          delays.push(delayMs);
+          if (delays.length === 1) throw new Error("The engine is away");
+        };
+        try {
+          const first = await host.maintain().then(() => "scheduled", (error: Error) => error.message);
+          await host.schedule();
+          await host.schedule();
+          return { first, delays };
+        } finally {
+          host.ports.scheduleMaintenance = scheduleMaintenance;
+          host.maintenanceAt = undefined;
+          await host.schedule();
+        }
+      },
+    });
+    const repo = await createRepo(harness);
+    await repo.log.stage({ ttlMs: HOUR_MS });
+    await sync(repo);
+    const { first, delays } = await (repo.actions as any).scheduleThrice();
+    // The second call asks for the time that the first did not get, and the third has nothing left to ask for.
+    expect(first).toBe("The engine is away");
+    expect(delays).toHaveLength(2);
+    expect(delays[1]).toBe(delays[0]);
   });
 
   it("gives a delta that applies after a collection to a replica that still has the stage", async (t) => {
@@ -360,6 +477,58 @@ describe("checkpoints", () => {
     must(await push(repo, await makeRevocation(repo, "witness")));
     const { checkpoint, atSeq } = must(await actions.getCheckpoint());
     expect([checkpoint.checkpointVersion, atSeq, checkpoint.signers]).toEqual([4, 5, [{ keyId: "auditor" }]]);
+  });
+});
+
+describe("the keys that sign a checkpoint", () => {
+  it("are those that a verifier takes at the time of the checkpoint, an interval after the host last signed", async (t) => {
+    const signer = async (id: string, profile?: string) => {
+      const key = await kit.key(id, profile);
+      return async (digest: string) => core.ok(await key.signEntry(digest));
+    };
+    const checkpointSigners = {
+      ahead: await signer("ahead"),
+      plain: await signer("plain"),
+      lattice: await signer("lattice", "ml-dsa-65"),
+      // The host was given a key of another type than the policy registers under this name.
+      mistaken: await signer("mistaken", "ml-dsa-65"),
+      spare: await signer("spare"),
+    };
+    const harness = await startHarness(t, { checkpointSigners, resourceLimits: { checkpointIntervalMs: MINUTE_MS } });
+    const latest = async (repo: Repo) => {
+      const { checkpoint } = must(await repo.actions.getCheckpoint());
+      const { state } = must(await core.verifyBundle(must(await repo.actions.exportBundle()), { expectedId: repo.repoId }));
+      must(await core.verifyCheckpoint(state, checkpoint));
+      return checkpoint;
+    };
+
+    // The policy was signed by a clock that runs ahead of the host's, and the key is valid from then on. The checkpoint
+    // carries the time of the policy, and that is the time at which the key has to be valid.
+    const ahead = harness.clock.now() + 2 * MINUTE_MS;
+    const skewed = await createRepo(harness, { keys: { ahead: { roles: [], notBefore: ahead } } });
+    await skewed.log.setPolicy({ checkpointPolicy: { keyIds: ["ahead"] }, reason: "Signed by a clock that runs ahead" }, { at: ahead });
+    await sync(skewed);
+    expect(await latest(skewed)).toMatchObject({ checkpointVersion: 1, signedAt: ahead, signers: [{ keyId: "ahead" }] });
+    // The next one is due an interval after the host signed this one, and not an interval after the time in it.
+    await skewed.log.commit({}, { at: ahead });
+    await sync(skewed);
+    expect(must(await skewed.actions.getCheckpoint()).checkpoint.checkpointVersion).toBe(1);
+    harness.clock.advance(MINUTE_MS);
+    await skewed.log.commit({}, { at: ahead });
+    await sync(skewed);
+    expect((await latest(skewed)).checkpointVersion).toBe(2);
+
+    // A key of a profile that the policy does not allow for checkpoints is passed over, and the next one signs.
+    const strict = await createRepo(harness, {
+      keys: { plain: { roles: [] }, lattice: { profile: "ml-dsa-65", roles: [] } },
+      allowedKeyTypesByKind: { checkpoint: ["ml-dsa-65"] },
+      checkpointPolicy: { keyIds: ["plain", "lattice"] },
+    });
+    expect((await latest(strict)).signers).toEqual([{ keyId: "lattice" }]);
+
+    // So is a signer that does not sign in the form that its key requires.
+    const mixed = await createRepo(harness, { keys: { mistaken: { roles: [] }, spare: { roles: [] } }, checkpointPolicy: { keyIds: ["mistaken", "spare"] } });
+    expect((await latest(mixed)).signers).toEqual([{ keyId: "spare" }]);
   });
 });
 
