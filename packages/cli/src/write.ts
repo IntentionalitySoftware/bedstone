@@ -20,7 +20,7 @@ import { writeFileAtomic } from "./files.js";
 import { loadSigningKey, readKeyFile, type SigningKey } from "./keys.js";
 import { openRepo, renderValue, resolveDigest, type Repo } from "./repo.js";
 import { fail, type CliResult, type Output } from "./result.js";
-import { appendToStore, blobsOf, keysDirectory, readConfig, saveBlobs, storePaths } from "./store.js";
+import { LOCK_LOST, appendToStore, blobsOf, currentStore, keysDirectory, readConfig, saveBlobs, storePaths, withStoreLock } from "./store.js";
 
 /** The options of every command that signs an artifact. */
 export const SIGNING = {
@@ -49,14 +49,13 @@ export interface DraftFile {
   readonly manifest: Unsigned<Artifact>;
 }
 
+const MIRROR = "This store mirrors the log of a host, which assigns its sequence numbers. Write with --remote, then run `bedstone sync`.";
+
 /** Opens the repository that a command adds an artifact to. */
 export async function openForWrite(context: Context): Promise<CliResult<Repo>> {
   if (context.globals.bundle !== undefined) return fail("A bundle is read-only: use --dir or --remote");
   const repo = await openRepo(context);
-  if (repo.ok && repo.value.store?.mirror) {
-    return fail("This store mirrors the log of a host, which assigns its sequence numbers. Write with --remote, then run `bedstone sync`.");
-  }
-  return repo;
+  return repo.ok && repo.value.store?.mirror ? fail(MIRROR) : repo;
 }
 
 export async function loadKeys(context: Context, specs: readonly string[]): Promise<CliResult<readonly SigningKey[]>> {
@@ -180,12 +179,31 @@ export async function append(
   const named = blobsOf(artifact, blobs);
   let seq: number | undefined;
   if (store) {
-    seq = store.lastSeq + 1;
     const saved = await saveBlobs(store.paths, named);
     if (!saved.ok) return saved;
-    const appended = await appendToStore(store, { seq, digest, artifact: verified.value.artifact });
+    // Another process may have written since this one read the log, so the position is assigned under the lock.
+    const appended = await withStoreLock(store.paths, async (lock) => {
+      const current = await currentStore(store);
+      if (!current.ok) return current;
+      let accepted = verified.value;
+      if (current.value !== store) {
+        if (current.value.mirror) return fail(MIRROR);
+        const again = await verifyCandidate(current.value.state, artifact, { nowMs, blobs: overlay(blobs, current.value.blobs) });
+        if (!again.ok) {
+          const message = `${again.error.message} (another process changed the store while this command ran: run it again)`;
+          return { ok: false, error: { ...again.error, message } };
+        }
+        accepted = again.value;
+      }
+      const next = current.value.lastSeq + 1;
+      if (!(await lock.held())) return fail(LOCK_LOST);
+      const written = await appendToStore(current.value, { seq: next, digest, artifact: accepted.artifact });
+      if (!written.ok) return written;
+      await appendArtifact(current.value.state, accepted, next);
+      return ok(next);
+    });
     if (!appended.ok) return appended;
-    await appendArtifact(state, verified.value, seq);
+    seq = appended.value;
   } else {
     const uploaded = await host!.putBlobs(newBlobs(repo, named));
     if (!uploaded.ok) return uploaded;

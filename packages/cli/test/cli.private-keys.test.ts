@@ -47,6 +47,19 @@ describe("a private key", () => {
     await work.json(["diff", "--work-tree", "site", "ref:main"]);
   });
 
+  it("is also refused in the form that a host takes its checkpoint key in", async () => {
+    await work.json(["keygen", "witness", "--out", "witness.json"]);
+    const { type, privateKey } = JSON.parse(await readFile(work.path("witness.json"), "utf8")) as { type: string; privateKey: string };
+    const hostKey = await work.write("deploy/checkpoint-key.json", JSON.stringify({ keyId: "witness", type, privateKey }));
+    const listed = await work.write("deploy/keys.json", JSON.stringify([{ keyId: "witness", type, privateKey }]));
+    for (const args of [["commit", "--file", hostKey], ["stage", "--from", "deploy"], ["record", "--topic", "t", "--attach", listed], ["record", "--topic", "t", "--payload", hostKey]]) {
+      expect((await work.failure(args)).message).toMatch(/^Refusing to add .*holds a Bedstone private key.*--allow-private-keys/);
+    }
+    // Members with these names are not a key unless they come together.
+    await work.json(["commit", "--file", await work.write("form.json", JSON.stringify({ keyId: "witness", privateKey: "kept elsewhere" }))]);
+    await work.json(["commit", "--file", hostKey, "--allow-private-keys"]);
+  });
+
   it("has a file of its own for every key ID, and is only replaced by a key of the same ID", async () => {
     const ids = ["a:b", "a@b", "a+b", "a_b"];
     for (const id of ids) await work.json(["keygen", id]);

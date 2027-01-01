@@ -19,16 +19,23 @@ import {
 } from "@bedstone/core";
 import { command } from "../args.js";
 import type { Context } from "../context.js";
-import { readInput, writeFileAtomic } from "../files.js";
+import { readInput, readRegularFile, writeFileAtomic } from "../files.js";
 import { answer, openHost, openReader, openRepo, readPin, renderValue, verifyFullBundle, writePin, type Repo } from "../repo.js";
 import { fail, type CliResult, type Output } from "../result.js";
-import { ensureStoreDirectories, inspectStore, saveBlobs, storePaths, writeStore, type OpenStore } from "../store.js";
+import { LOCK_LOST, currentStore, ensureStoreDirectories, inspectStore, saveBlobs, storePaths, withStoreLock, writeStore, type OpenStore } from "../store.js";
 
-/** The checkpoints that go into a bundle: the latest, and with a version the ones after it (§16.6). */
-function selectCheckpoints(checkpoints: readonly PlacedCheckpoint[], after: number | undefined): readonly PlacedCheckpoint[] {
-  return after === undefined
-    ? checkpoints.slice(-1)
-    : checkpoints.filter(({ checkpoint }) => checkpoint.checkpointVersion > after);
+/** The checkpoints with a version after `after`, in order. */
+function checkpointsAfter(checkpoints: readonly PlacedCheckpoint[], after: number): readonly PlacedCheckpoint[] {
+  return checkpoints.filter(({ checkpoint }) => checkpoint.checkpointVersion > after);
+}
+
+/**
+ * The checkpoints that go into a bundle: the latest, and with a version the ones after it (§16.6). A delta takes none
+ * when the latest describes a position before its cursor, because a bundle may not end with such a checkpoint (§16.3).
+ */
+function selectCheckpoints(checkpoints: readonly PlacedCheckpoint[], after: number | undefined, sinceSeq = 0): readonly PlacedCheckpoint[] {
+  const chain = after === undefined ? checkpoints.slice(-1) : checkpointsAfter(checkpoints, after);
+  return (chain.at(-1)?.atSeq ?? 0) >= sinceSeq ? chain : [];
 }
 
 interface ExportOptions {
@@ -37,7 +44,7 @@ interface ExportOptions {
   readonly withBlobs: boolean;
 }
 
-async function encodeRepo(repo: Repo, { sinceSeq, checkpointsAfter, withBlobs }: ExportOptions): Promise<CliResult<Uint8Array>> {
+async function encodeRepo(repo: Repo, { sinceSeq, checkpointsAfter: after, withBlobs }: ExportOptions): Promise<CliResult<Uint8Array>> {
   const { state, logId, lastSeq, blobs, checkpoints } = repo;
   const base = sinceSeq ? stateFingerprintAt(state, sinceSeq) : undefined;
   if (base && !base.ok) return base;
@@ -46,13 +53,13 @@ async function encodeRepo(repo: Repo, { sinceSeq, checkpointsAfter, withBlobs }:
     toSeq: lastSeq,
     ...(base ? { sinceSeq, baseStateFingerprint: base.value.stateFingerprint } : {}),
     blobs: withBlobs ? blobs : "none",
-    checkpoints: selectCheckpoints(checkpoints, checkpointsAfter),
+    checkpoints: selectCheckpoints(checkpoints, after, base ? sinceSeq : 0),
   });
   return encoded.ok ? ok(utf8Encode(encoded.value)) : encoded;
 }
 
 /** Downloads a bundle as the host wrote it. A full one is verified before anyone gets to rely on it. */
-async function downloadBundle(context: Context, { sinceSeq, checkpointsAfter, withBlobs }: ExportOptions): Promise<CliResult<Uint8Array>> {
+async function downloadBundle(context: Context, { sinceSeq, checkpointsAfter: after, withBlobs }: ExportOptions): Promise<CliResult<Uint8Array>> {
   const host = openHost(context);
   if (!host.ok) return host;
   let cursor = {};
@@ -62,7 +69,7 @@ async function downloadBundle(context: Context, { sinceSeq, checkpointsAfter, wi
     const { fingerprint, logId } = at.value as unknown as { fingerprint: StateFingerprint; logId: string };
     cursor = { sinceSeq, logId, baseStateFingerprint: fingerprint.stateFingerprint };
   }
-  const bytes = await host.value.getBytes("/bundle", { ...cursor, checkpointsAfter, ...(withBlobs ? {} : { blobs: "none" }) });
+  const bytes = await host.value.getBytes("/bundle", { ...cursor, checkpointsAfter: after, ...(withBlobs ? {} : { blobs: "none" }) });
   if (!bytes.ok) return bytes;
   const { expectedId } = context.globals;
   if (!sinceSeq) {
@@ -199,6 +206,18 @@ interface Evidence {
   readonly expectedHeadFingerprint?: string;
 }
 
+/**
+ * The checkpoints of a store that still describe the positions they are placed at, in a log that replaces the one of
+ * the store. Under another numbering a position means something else, so none of them is kept.
+ */
+function stillPlaced(store: OpenStore | undefined, state: OpenStore["state"], { logId, seq }: SyncResult["cursor"]): readonly PlacedCheckpoint[] {
+  if (!store || store.logId !== logId) return [];
+  return store.checkpoints.filter(({ atSeq, checkpoint }) => {
+    const at = atSeq <= seq ? stateFingerprintAt(state, atSeq) : undefined;
+    return at?.ok === true && at.value.stateFingerprint === checkpoint.fingerprint.stateFingerprint;
+  });
+}
+
 /** Builds the store from a full bundle. An existing one is replaced only by a log of the same repository. */
 async function syncFull(context: Context, store: OpenStore | undefined, bytes: Uint8Array, evidence: Evidence): Promise<CliResult<SyncResult>> {
   const pin = store?.pinnedCheckpoint;
@@ -213,12 +232,10 @@ async function syncFull(context: Context, store: OpenStore | undefined, bytes: U
   if (missing !== undefined) {
     return { ok: false, error: { code: "HeadMismatch", message: `The bundle lacks ${missing}, which is part of the history this store holds` } };
   }
-  const paths = storePaths(context.globals.dir);
-  const ready = await ensureStoreDirectories(paths);
-  if (!ready.ok) return ready;
   const held = new Set(store?.state.entries.keys());
   const { logId, toSeq, checkpoint } = result;
-  const committed = await commit(paths, state, { logId, seq: toSeq }, bundle, [], checkpoint?.nextPin ?? pin);
+  const cursor = { logId, seq: toSeq };
+  const committed = await commit(context, store, state, cursor, bundle, stillPlaced(store, state, cursor), checkpoint?.nextPin ?? pin);
   if (!committed.ok) return committed;
   const { repoId, fingerprint, attestedThroughSeq } = result;
   return ok({
@@ -231,35 +248,49 @@ async function syncFull(context: Context, store: OpenStore | undefined, bytes: U
   });
 }
 
-/** Saves what a verified bundle brought. Blobs go first, so the log never names one that is missing. */
+const CHANGED = "Another process changed the store while this command ran. Run the command again.";
+
+/**
+ * Saves what a verified bundle brought, unless another process changed the store since `store` was read. Blobs go
+ * first, so the log never names one that is missing.
+ */
 async function commit(
-  paths: OpenStore["paths"],
+  context: Context,
+  store: OpenStore | undefined,
   state: OpenStore["state"],
   cursor: SyncResult["cursor"],
   bundle: DecodedBundle,
   earlier: readonly PlacedCheckpoint[],
   pin: CheckpointPin | undefined,
 ): Promise<CliResult<void>> {
+  const paths = storePaths(context.globals.dir);
+  const ready = await ensureStoreDirectories(paths);
+  if (!ready.ok) return ready;
   const saved = await saveBlobs(paths, bundle.blobs);
   if (!saved.ok) return saved;
   const versions = new Map([...earlier, ...bundle.checkpoints].map(({ atSeq, checkpoint }) => [checkpoint.checkpointVersion, { atSeq, checkpoint }]));
   const checkpoints = [...versions.values()].sort((a, b) => a.checkpoint.checkpointVersion - b.checkpoint.checkpointVersion);
-  return writeStore(paths, state, {
-    logId: cursor.logId,
-    lastSeq: cursor.seq,
-    mirror: true,
-    checkpoints,
-    ...(pin ? { pinnedCheckpoint: pin } : {}),
+  return withStoreLock(paths, async (lock) => {
+    const current = store ? await currentStore(store) : await readRegularFile(paths.log, "log");
+    if (!current.ok) return current;
+    if (current.value !== store || !(await lock.held())) return fail(current.value !== store ? CHANGED : LOCK_LOST);
+    return writeStore(paths, state, {
+      logId: cursor.logId,
+      lastSeq: cursor.seq,
+      mirror: true,
+      checkpoints,
+      ...(pin ? { pinnedCheckpoint: pin } : {}),
+    });
   });
 }
 
-async function syncDelta(store: OpenStore, bundle: DecodedBundle, evidence: Evidence): Promise<CliResult<SyncResult>> {
-  const { state, logId, lastSeq, pinnedCheckpoint, blobs, paths } = store;
+async function syncDelta(context: Context, store: OpenStore, bundle: DecodedBundle, evidence: Evidence): Promise<CliResult<SyncResult>> {
+  const { state, logId, lastSeq, pinnedCheckpoint, blobs } = store;
   const replica = { state, cursor: { logId, seq: lastSeq }, ...(pinnedCheckpoint ? { pinnedCheckpoint } : {}) };
   const applied = await applyDelta(replica, bundle, { ...evidence, ...(bundle.header.blobs === "all" ? { blobs } : {}) });
   if (!applied.ok) return applied;
   const { result, replica: next } = applied.value;
-  const committed = await commit(paths, next.state, next.cursor, bundle, store.checkpoints, next.pinnedCheckpoint);
+  const committed = await commit(context, store, next.state, next.cursor, bundle, store.checkpoints, next.pinnedCheckpoint);
   return committed.ok ? ok(result) : committed;
 }
 
@@ -277,6 +308,12 @@ export const sync = command({
     // `--full` also repairs a store whose header is damaged. Its log verified, so the new one still has to continue it.
     if (inspected.value?.damage && !values.full) return inspected.value.damage;
     const store = inspected.value?.store;
+    // A store that numbers its own log is where its artifacts are written. A copy of another log would take its place.
+    if (store && !store.mirror) {
+      return fail(
+        `The store "${store.paths.root}" numbers its own log, and sync would replace it with a read-only copy of another. Sync into a directory of its own: --dir ./replica`,
+      );
+    }
     const fingerprint = values["expect-fingerprint"];
     const evidence: Evidence = { requireCheckpoint: values["require-checkpoint"], ...(fingerprint !== undefined ? { expectedHeadFingerprint: fingerprint } : {}) };
     const wantsFull = values.full || !store;
@@ -291,7 +328,9 @@ export const sync = command({
       const cursor = wantsFull
         ? {}
         : { sinceSeq: store.lastSeq, logId: store.logId, baseStateFingerprint: computeStateFingerprint(store.state).stateFingerprint };
-      bytes = await host.value.getBytes("/bundle", { ...cursor, checkpointsAfter: pinned });
+      // A full bundle asks for the pinned checkpoint again, because a log that was numbered anew places it elsewhere.
+      const after = pinned !== undefined && wantsFull ? pinned - 1 : pinned;
+      bytes = await host.value.getBytes("/bundle", { ...cursor, checkpointsAfter: after });
     }
     if (!bytes.ok) return explainStale(bytes);
     const decoded = await decodeBundle(bytes.value);
@@ -299,7 +338,7 @@ export const sync = command({
     const isDelta = decoded.value.header.mode === "delta";
     if (isDelta && !store) return fail("A delta needs a store to add to: sync a full bundle first");
     if (!isDelta && !wantsFull) return fail("This is a full bundle, which replaces the store: pass --full");
-    const synced = isDelta ? await syncDelta(store!, decoded.value, evidence) : await syncFull(context, store, bytes.value, evidence);
+    const synced = isDelta ? await syncDelta(context, store!, decoded.value, evidence) : await syncFull(context, store, bytes.value, evidence);
     if (!synced.ok) return explainStale(synced);
     const { repoId, cursor, appliedCount, attestedThroughSeq } = synced.value;
     return ok({
@@ -326,6 +365,12 @@ interface ServedCheckpoint {
   readonly atSeq: number;
 }
 
+/** One page of `GET /checkpoints` (§21.1), which a store and a bundle answer in the same form. */
+interface CheckpointPage {
+  readonly checkpoints: readonly ServedCheckpoint[];
+  readonly nextAfterVersion?: number;
+}
+
 async function serveCheckpoint({ atSeq, checkpoint }: PlacedCheckpoint): Promise<CliResult<ServedCheckpoint>> {
   const digest = await digestSigned(checkpoint);
   return digest.ok ? ok({ checkpoint, digest: digest.value, atSeq }) : digest;
@@ -338,7 +383,8 @@ export const checkpoint = command({
   async run(context, { "after-version": afterVersion, limit }, positionals): Promise<CliResult<Output>> {
     if (positionals.length > 0) return fail("checkpoint takes no arguments, only options");
     if (limit !== undefined && (afterVersion === undefined || limit < 1 || limit > 1000)) return fail("--limit takes 1 to 1000, with --after-version");
-    const reader = await openReader(context);
+    // A verified copy of a host's log brings the checkpoints that the page is cut from.
+    const reader = await openReader(context, afterVersion !== undefined ? { checkpointsAfter: afterVersion } : {});
     if (!reader.ok) return reader;
     if (afterVersion === undefined) {
       return answer<ServedCheckpoint>(reader.value, { path: "/checkpoint" }, ({ checkpoints }) => {
@@ -346,14 +392,16 @@ export const checkpoint = command({
         return latest ? serveCheckpoint(latest) : { ok: false, error: { code: "NotFound", message: "There is no checkpoint" } };
       });
     }
-    return answer<readonly ServedCheckpoint[]>(reader.value, { path: "/checkpoints", query: { afterVersion, limit } }, async ({ checkpoints }) => {
+    return answer<CheckpointPage>(reader.value, { path: "/checkpoints", query: { afterVersion, limit } }, async ({ checkpoints }) => {
+      const later = checkpointsAfter(checkpoints, afterVersion);
       const served: ServedCheckpoint[] = [];
-      for (const placed of selectCheckpoints(checkpoints, afterVersion).slice(0, limit ?? 100)) {
+      for (const placed of later.slice(0, limit ?? 100)) {
         const one = await serveCheckpoint(placed);
         if (!one.ok) return one;
         served.push(one.value);
       }
-      return ok(served);
+      const last = served.at(-1);
+      return ok({ checkpoints: served, ...(last && later.length > served.length ? { nextAfterVersion: last.checkpoint.checkpointVersion } : {}) });
     });
   },
 });

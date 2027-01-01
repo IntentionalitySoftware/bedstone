@@ -1,4 +1,6 @@
-import { chmod, lstat, mkdir, open } from "node:fs/promises";
+import { constants } from "node:fs";
+import { chmod, lstat, mkdir, open, readFile, stat, unlink, utimes } from "node:fs/promises";
+import { hostname } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
   bytesToHex,
@@ -31,6 +33,8 @@ export interface StorePaths {
   readonly blobs: string;
   readonly keys: string;
   readonly config: string;
+  /** Held by the one process that changes the log (see `withStoreLock`). */
+  readonly lock: string;
 }
 
 /** `dir` is the directory that holds `.bedstone`, or `.bedstone` itself. */
@@ -43,6 +47,7 @@ export function storePaths(dir: string): StorePaths {
     blobs: join(root, "blobs"),
     keys: join(root, "keys"),
     config: join(root, "config.json"),
+    lock: join(root, "lock"),
   };
 }
 
@@ -68,6 +73,8 @@ export interface OpenStore extends Pick<StoreHeader, "logId" | "lastSeq" | "mirr
   readonly blobs: BlobSource;
   /** The size of the log file when it was read. */
   readonly logBytes: number;
+  /** The SHA-256 of the log file when it was read, which tells whether another process changed it since. */
+  readonly logSha256: string;
 }
 
 /** Blobs in a directory, by digest. */
@@ -196,10 +203,12 @@ export async function inspectStore(dir: string, expectedId?: string): Promise<Cl
     lastSeq: Math.max(header.lastSeq, last),
     blobs: new BlobDirectory(paths.blobs),
     logBytes: file.value.bytes.length,
+    logSha256: await sha256Hex(file.value.bytes),
     ...(pinnedCheckpoint ? { pinnedCheckpoint } : {}),
   };
   if (intact) return ok({ store });
-  const message = `The log "${paths.log}" does not match its header. Run \`bedstone sync --full\`.`;
+  const repair = mirror ? " Run `bedstone sync --full`." : "";
+  const message = `The log "${paths.log}" does not match its header.${repair}`;
   return ok({ store, damage: { ok: false, error: { code: "CorruptProjection", message } } });
 }
 
@@ -225,7 +234,167 @@ export async function writeStore(
   return written.ok ? ok(undefined) : written;
 }
 
-/** Adds one verified artifact to the end of the log, unless another process changed the file. */
+/** How long a writer waits for the one that holds the lock before it gives up. */
+const LOCK_WAIT_MS = 15_000;
+/** The holder renews its lock this often. A lock that nobody renewed for `LOCK_STALE_MS` was left behind. */
+const LOCK_RENEW_MS = 5_000;
+const LOCK_STALE_MS = 30_000;
+/** Removing a lock that was left behind takes far less than this. */
+const BREAK_STALE_MS = 5_000;
+
+interface LockOwner {
+  readonly pid: number;
+  readonly host: string;
+  readonly token: string;
+}
+
+interface SeenLock {
+  readonly text: string;
+  readonly owner?: LockOwner;
+  readonly mtimeMs: number;
+}
+
+export interface StoreLock {
+  /** Whether this process still holds the lock. It does not when it stopped renewing it and another one took it over. */
+  held(): Promise<boolean>;
+}
+
+const pause = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
+
+async function seeLock(path: string): Promise<SeenLock | undefined> {
+  try {
+    const [text, { mtimeMs }] = [await readFile(path, "utf8"), await stat(path)];
+    let owner: LockOwner | undefined;
+    try {
+      const { pid, host, token } = JSON.parse(text) as Partial<LockOwner>;
+      if (Number.isSafeInteger(pid) && typeof host === "string" && typeof token === "string") owner = { pid: pid!, host, token };
+    } catch {
+      // The holder has created the file and not written it yet.
+    }
+    return { text, mtimeMs, ...(owner ? { owner } : {}) };
+  } catch {
+    return undefined;
+  }
+}
+
+function isRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (cause) {
+    return errnoOf(cause) === "EPERM";
+  }
+}
+
+/** Whether the holder of a lock is gone: its process ended on this machine, or it stopped renewing the lock. */
+function wasLeftBehind({ owner, mtimeMs }: SeenLock): boolean {
+  if (owner && owner.host === hostname() && !isRunning(owner.pid)) return true;
+  return Date.now() - mtimeMs > LOCK_STALE_MS;
+}
+
+const EXCLUSIVE = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+
+async function createExclusive(path: string, content: string): Promise<void> {
+  const handle = await open(path, EXCLUSIVE, 0o644);
+  try {
+    await handle.writeFile(content);
+  } catch (cause) {
+    await unlink(path).catch(() => undefined);
+    throw cause;
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Removes a lock that was left behind. Only one process at a time decides that, so that none of them removes the
+ * lock which another one took right after.
+ */
+async function breakLock(path: string, seen: SeenLock): Promise<boolean> {
+  const breaking = `${path}.break`;
+  try {
+    await createExclusive(breaking, "");
+  } catch {
+    const info = await stat(breaking).catch(() => undefined);
+    if (info && Date.now() - info.mtimeMs > BREAK_STALE_MS) await unlink(breaking).catch(() => undefined);
+    return false;
+  }
+  try {
+    const now = await seeLock(path);
+    if (!now) return true;
+    if (now.text !== seen.text || !wasLeftBehind(now)) return false;
+    await unlink(path);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await unlink(breaking).catch(() => undefined);
+  }
+}
+
+async function acquireLock(paths: StorePaths, waitMs: number): Promise<CliResult<LockOwner>> {
+  const owner: LockOwner = { pid: process.pid, host: hostname(), token: newLogId() };
+  const deadline = Date.now() + waitMs;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await createExclusive(paths.lock, `${JSON.stringify(owner)}\n`);
+      return ok(owner);
+    } catch (cause) {
+      if (errnoOf(cause) !== "EEXIST") return fail(`Cannot lock the store "${paths.root}": ${reasonOf(cause)}`);
+    }
+    const seen = await seeLock(paths.lock);
+    if (!seen || (wasLeftBehind(seen) && (await breakLock(paths.lock, seen)))) continue;
+    const left = deadline - Date.now();
+    if (left <= 0) {
+      const who = seen.owner ? `Process ${seen.owner.pid}${seen.owner.host === owner.host ? "" : ` on ${seen.owner.host}`}` : "Another process";
+      return fail(`${who} is writing to the store "${paths.root}". Run the command again.`);
+    }
+    await pause(Math.min(left, 5 + Math.random() * 15 * Math.min(attempt, 8)));
+  }
+}
+
+/**
+ * Runs `change` as the only process that changes the log of a store. Whoever changes the log reads it again inside,
+ * because the copy it read before may be behind what another process wrote since.
+ */
+export async function withStoreLock<T>(
+  paths: StorePaths,
+  change: (lock: StoreLock) => Promise<CliResult<T>>,
+  { waitMs = LOCK_WAIT_MS }: { readonly waitMs?: number } = {},
+): Promise<CliResult<T>> {
+  const acquired = await acquireLock(paths, waitMs);
+  if (!acquired.ok) return acquired;
+  const { token } = acquired.value;
+  const held = async (): Promise<boolean> => (await seeLock(paths.lock))?.owner?.token === token;
+  const renewal = setInterval(() => {
+    const now = new Date();
+    void utimes(paths.lock, now, now).catch(() => undefined);
+  }, LOCK_RENEW_MS);
+  renewal.unref();
+  try {
+    return await change({ held });
+  } finally {
+    clearInterval(renewal);
+    if (await held()) await unlink(paths.lock).catch(() => undefined);
+  }
+}
+
+export const LOCK_LOST = "This process lost the lock of the store to another one. Run the command again.";
+
+/**
+ * The store as it is now, for a process that holds its lock: the same one when no other process changed the log since
+ * it was read, and otherwise a newly verified one of the same repository.
+ */
+export async function currentStore(store: OpenStore): Promise<CliResult<OpenStore>> {
+  const file = await readRegularFile(store.paths.log, "log");
+  if (!file.ok) return file;
+  if (file.value && file.value.bytes.length === store.logBytes && (await sha256Hex(file.value.bytes)) === store.logSha256) return ok(store);
+  const reopened = await openStore(dirname(store.paths.root), store.state.repoId);
+  if (!reopened.ok) return reopened;
+  return reopened.value ? ok(reopened.value) : fail(`The store "${store.paths.root}" is gone`);
+}
+
+/** Adds one verified artifact to the end of the log, unless another process changed the file. Call it under `withStoreLock`. */
 export async function appendToStore(store: OpenStore, entry: Pick<VerifiedEntry, "seq" | "digest" | "artifact">): Promise<CliResult<void>> {
   const line = artifactLine(entry);
   try {

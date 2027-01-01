@@ -30,6 +30,7 @@ const ROUTES: Readonly<Record<string, Shape>> = {
   "/artifacts/*": { seq: "integer", digest: "string", manifest: { kind: "string", "logLength?": "integer" } },
   "/blame": { lines: [{ origin: { digest: "string" }, authorKeyIds: ["string"] }], truncated: "boolean" },
   "/checkpoint": { checkpoint: "object", digest: "string", atSeq: "integer" },
+  "/checkpoints": { checkpoints: [{ checkpoint: "object", digest: "string", atSeq: "integer" }], "nextAfterVersion?": "integer" },
   "/diff": { from: "string", to: "string" },
   "/explain": {
     subject: { kind: "string", digest: "string", authorKeyIds: ["string"] },

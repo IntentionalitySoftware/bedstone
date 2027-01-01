@@ -10,11 +10,14 @@ const PEM = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/;
 /** A Bedstone key file has less than 20 KB. */
 const MAX_KEY_FILE_BYTES = 1_048_576;
 
-/** Whether a JSON value is a Bedstone key file, or holds one. */
+/**
+ * Whether a JSON value is a Bedstone key file, or holds one. A key file has `type`, `publicKey`, and `privateKey`.
+ * The key that a host signs checkpoints with has `keyId`, `type`, and `privateKey`.
+ */
 function holdsStoredKey(value: unknown): boolean {
   if (typeof value !== "object" || value === null) return false;
-  const { type, publicKey, privateKey } = value as Readonly<Record<string, unknown>>;
-  if (typeof privateKey === "string" && typeof publicKey === "string" && typeof type === "string") return true;
+  const { type, publicKey, keyId, privateKey } = value as Readonly<Record<string, unknown>>;
+  if (typeof privateKey === "string" && typeof type === "string" && (typeof publicKey === "string" || typeof keyId === "string")) return true;
   return Object.values(value).some(holdsStoredKey);
 }
 

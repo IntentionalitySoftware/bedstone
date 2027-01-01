@@ -65,14 +65,19 @@ export function openHost({ globals, io }: Context): CliResult<RemoteHost> {
   return globals.remote ? RemoteHost.open(globals.remote, io) : fail("This command needs --remote <url>");
 }
 
+export interface OpenOptions {
+  /** Asks a host for every checkpoint after this version with its log, and not only for the latest (§16.6). */
+  readonly checkpointsAfter?: number;
+}
+
 /** A verified copy of the log that the options name. The blobs of a remote one are fetched when they are read. */
-export async function openRepo(context: Context): Promise<CliResult<Repo>> {
+export async function openRepo(context: Context, { checkpointsAfter }: OpenOptions = {}): Promise<CliResult<Repo>> {
   const { bundle, remote, dir, expectedId } = context.globals;
   if (bundle !== undefined) return openBundle(context, bundle);
   if (remote) {
     const host = openHost(context);
     if (!host.ok) return host;
-    const bytes = await host.value.getBytes("/bundle", { blobs: "none" });
+    const bytes = await host.value.getBytes("/bundle", { blobs: "none", checkpointsAfter });
     if (!bytes.ok) return bytes;
     const verified = await verifyFullBundle(bytes.value, { expectedId });
     return verified.ok ? ok(repoOfBundle("remote", verified.value, host.value)) : verified;
@@ -91,13 +96,13 @@ export type Reader = { readonly repo: Repo; readonly host?: undefined } | { read
  * Opens what a read command reads. A host is asked for its own answer unless the caller wants
  * evidence: `--verify-remote`, or `--expected-id`, which a host could simply claim to match.
  */
-export async function openReader(context: Context): Promise<CliResult<Reader>> {
+export async function openReader(context: Context, options: OpenOptions = {}): Promise<CliResult<Reader>> {
   const { remote, verifyRemote, expectedId } = context.globals;
   if (remote && !verifyRemote && expectedId === undefined) {
     const host = openHost(context);
     return host.ok ? ok({ host: host.value }) : host;
   }
-  const repo = await openRepo(context);
+  const repo = await openRepo(context, options);
   return repo.ok ? ok({ repo: repo.value }) : repo;
 }
 

@@ -16,7 +16,7 @@ import { chooseKey, generateKeyFile, keyFileName, loadSigningKey, readKeyFile, s
 import { ALLOW_PRIVATE_KEYS } from "../private-keys.js";
 import { openHost } from "../repo.js";
 import { fail } from "../result.js";
-import { blobsOf, ensureStoreDirectories, newLogId, openStore, saveBlobs, storePaths, writeConfig, writeStore } from "../store.js";
+import { LOCK_LOST, blobsOf, ensureStoreDirectories, newLogId, openStore, saveBlobs, storePaths, withStoreLock, writeConfig, writeStore } from "../store.js";
 import { scanDirectory } from "../tree.js";
 import { post } from "../write.js";
 import { KEY_CHOICE, KEY_CHOICE_USAGE, renderKey, summarizeKey } from "./keygen.js";
@@ -118,13 +118,18 @@ export const init = command({
     const verified = await verifyCandidate(undefined, artifact, { nowMs: io.now(), blobs });
     if (!verified.ok) return verified;
 
+    const { digest } = verified.value;
+    const repoId = `bedstone:${digest}`;
+    // Nothing is kept or sent for a repository other than the one the caller expects.
+    if (globals.expectedId !== undefined && globals.expectedId !== repoId) {
+      return { ok: false, error: { code: "DigestMismatch", message: "This is not the expected repository", expected: globals.expectedId, actual: repoId } };
+    }
     let keyFile: string | undefined;
     if (values.key === undefined) {
       const saved = await saveKeyFile(join(paths.keys, keyFileName(key.value.id)), file.value, false);
       if (!saved.ok) return saved;
       keyFile = saved.value;
     }
-    const { digest } = verified.value;
     const logId = newLogId();
     if (host) {
       const uploaded = await host.value.putBlobs(blobsOf(artifact, blobs));
@@ -134,14 +139,18 @@ export const init = command({
       const saved = await saveBlobs(paths, blobs);
       if (!saved.ok) return saved;
       const state = await appendArtifact(undefined, verified.value, 1);
-      const created = await writeStore(paths, state, { logId, lastSeq: 1, mirror: false, checkpoints: [] });
+      const created = await withStoreLock(paths, async (lock) => {
+        const raced = await openStore(globals.dir);
+        if (!raced.ok) return raced;
+        if (raced.value) return fail(`There already is a repository in "${paths.root}"`);
+        return (await lock.held()) ? writeStore(paths, state, { logId, lastSeq: 1, mirror: false, checkpoints: [] }) : fail(LOCK_LOST);
+      });
       if (!created.ok) return created;
     }
     if (values.key === undefined || !/[/]|\.json$/.test(values.key)) {
       const configured = await writeConfig(paths, { defaultKeyId: key.value.id });
       if (!configured.ok) return configured;
     }
-    const repoId = `bedstone:${digest}`;
     const summary = keyFile !== undefined ? await summarizeKey(file.value, keyFile, io.now()) : undefined;
     if (summary && !summary.ok) return summary;
     return ok({

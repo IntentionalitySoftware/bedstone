@@ -1,5 +1,6 @@
 import { readFile, stat } from "node:fs/promises";
 import { beforeEach, describe, expect, it } from "vitest";
+import { applyDelta, decodeBundle, encodeBundle, stateAt, verifyBundle, verifyRepository, type Result } from "@bedstone/core";
 import type { KeyFile } from "../src/index.js";
 import { TestHost } from "./support/host.js";
 import { Workspace, type Appended } from "./support/workspace.js";
@@ -160,6 +161,145 @@ describe("sync", () => {
     await work.json(["init", ...remote]);
     expect((await syncFailure("--expected-id", `bedstone:${"1".repeat(64)}`)).code).toBe("DigestMismatch");
     await expect(stat(work.path("mirror"))).rejects.toThrow();
+  });
+});
+
+function must<T>(result: Result<T>): T {
+  if (!result.ok) throw new Error(result.error.message);
+  return result.value;
+}
+
+describe("sync into a store that numbers its own log", () => {
+  it("is refused before anything is fetched or written, so that the store keeps its stages and stays writable", async () => {
+    await work.json(["init"]);
+    await work.json(["export", "--out", "before.ndjson"]);
+    const staged = await work.json<Appended>(["stage", "--file", await work.write("a.txt", "a\n")]);
+    await work.json(["export", "--since-seq", "2", "--out", "own-delta.ndjson"]);
+    // A host that holds the same repository, to sync from.
+    await work.json(["sync", "--dir", "replica", "--bundle", "before.ndjson"]);
+    host.intercept = () => new Response("never read");
+    const origin = (): Promise<string> => readFile(work.path(".bedstone/log.ndjson"), "utf8");
+    const before = await origin();
+
+    host.forget();
+    for (const from of [["--full", "--bundle", "before.ndjson"], ["--bundle", "before.ndjson"], ["--bundle", "own-delta.ndjson"], remote, ["--full", ...remote]]) {
+      const refused = await work.failure(["sync", ...from]);
+      expect([from, refused.code]).toEqual([from, "CliError"]);
+      expect(refused.message).toContain("numbers its own log");
+      expect(refused.message).toContain("--dir ./replica");
+      expect(await origin()).toBe(before);
+    }
+    expect(host.requests).toEqual([]);
+
+    expect(await work.json(["stages"])).toMatchObject({ stages: [{ digest: staged.digest }] });
+    expect(await work.json<Appended>(["stage", "--file", await work.write("b.txt", "b\n")])).toMatchObject({ seq: 3 });
+    // The copy in a directory of its own is what sync is for.
+    await work.json(["export", "--out", "after.ndjson"]);
+    expect(await work.json<Synced>(["sync", "--dir", "replica", "--full", "--bundle", "after.ndjson"])).toMatchObject({ cursor: { seq: 3 }, appliedCount: 2 });
+    expect((await work.failure(["stage", "--dir", "replica", "--file", "a.txt", "--key", ".bedstone/keys/founder.json"])).message).toContain("--remote");
+  });
+});
+
+describe("sync --full into a copy", () => {
+  interface Served {
+    readonly atSeq: number;
+    readonly checkpoint: { readonly checkpointVersion: number };
+  }
+  interface Page {
+    readonly checkpoints: readonly Served[];
+  }
+  const mirror = ["--dir", "mirror"];
+  const held = async (): Promise<readonly (readonly [number, number])[]> =>
+    (await work.json<Page>(["checkpoint", "--after-version", "0", ...mirror])).checkpoints.map(({ atSeq, checkpoint }) => [checkpoint.checkpointVersion, atSeq]);
+
+  async function witnessed(): Promise<void> {
+    const { keyFile } = await work.json<{ keyFile: string }>(["keygen", "witness"]);
+    await start(JSON.parse(await readFile(keyFile, "utf8")) as KeyFile);
+    await work.json(["init", ...remote]);
+    await work.json(["policy", "admit", "witness", "--roles", "observer", ...remote]);
+    await work.json(["policy", "set", "--checkpoint-keys", "witness", ...remote]);
+    await sync("--require-checkpoint");
+    await note("one");
+    await sync("--require-checkpoint");
+  }
+
+  it("keeps the checkpoints of the same numbering, so that the copy still proves what it proved", async () => {
+    await witnessed();
+    expect(await held()).toEqual([[1, 3], [2, 4]]);
+    const latest = await work.json<Served>(["checkpoint", ...mirror]);
+    const pin = JSON.parse((await storedLog()).split("\n")[0]!).pinnedCheckpoint as { checkpointVersion: number };
+    expect(pin.checkpointVersion).toBe(2);
+
+    // A bundle of the same log that carries no checkpoint, because it was asked for those after the pin.
+    await work.json(["export", "--checkpoints-after", "2", "--out", "bare.ndjson", ...remote]);
+    expect(await readFile(work.path("bare.ndjson"), "utf8")).not.toContain('"type":"checkpoint"');
+    await work.json(["sync", ...mirror, "--full", "--bundle", "bare.ndjson"]);
+    expect(await held()).toEqual([[1, 3], [2, 4]]);
+    expect(await work.json(["checkpoint", ...mirror])).toEqual(latest);
+    expect(await work.json(["verify", "mirror", "--require-checkpoint"])).toMatchObject({ attestedThroughSeq: 4, checkpoint: { checkpointVersion: 2 } });
+    expect(JSON.parse((await storedLog()).split("\n")[0]!).pinnedCheckpoint).toEqual(pin);
+
+    // From the host, a full refresh asks for the pinned checkpoint again and keeps the earlier one.
+    host.forget();
+    expect(await sync("--full", "--require-checkpoint")).toMatchObject({ cursor: { seq: 4 }, appliedCount: 0, attestedThroughSeq: 4 });
+    expect(host.requests[0]!.url.searchParams.get("checkpointsAfter")).toBe("1");
+    expect(await held()).toEqual([[1, 3], [2, 4]]);
+    expect(await work.json(["checkpoint", ...mirror])).toEqual(latest);
+    await work.json(["verify", "mirror", "--require-checkpoint"]);
+  });
+
+  it("does not place a checkpoint by the old numbering in a log that was numbered anew", async () => {
+    await witnessed();
+    await work.json(["export", "--checkpoints-after", "1", "--out", "log.ndjson", ...remote]);
+    const bytes = await readFile(work.path("log.ndjson"));
+    const decoded = must(await decodeBundle(bytes));
+    const moved = must(await verifyRepository(decoded.artifacts.map(({ artifact, seq }) => ({ artifact, seq: seq + 10 }))));
+    const renumbered = { logId: "cd".repeat(16), toSeq: decoded.header.toSeq + 10, blobs: decoded.blobs };
+    const [latest] = decoded.checkpoints.slice(-1);
+
+    // The new numbering with no checkpoint: the pin stays, and no checkpoint claims a position it does not describe.
+    await work.write("bare.ndjson", must(await encodeBundle(moved, renumbered)));
+    expect(await work.json<Synced>(["sync", ...mirror, "--full", "--bundle", "bare.ndjson"])).toMatchObject({ cursor: { logId: "cd".repeat(16), seq: 14 } });
+    expect(await held()).toEqual([]);
+    expect((await work.failure(["checkpoint", ...mirror])).code).toBe("NotFound");
+    expect((await work.failure(["verify", "mirror"])).code).toBe("CheckpointRequired");
+    expect(JSON.parse((await storedLog()).split("\n")[0]!).pinnedCheckpoint).toMatchObject({ checkpointVersion: 2 });
+
+    // The new numbering with the pinned checkpoint where that numbering places it.
+    await work.write("placed.ndjson", must(await encodeBundle(moved, { ...renumbered, checkpoints: [{ atSeq: latest!.atSeq + 10, checkpoint: latest!.checkpoint }] })));
+    expect(await work.json<Synced>(["sync", ...mirror, "--full", "--bundle", "placed.ndjson", "--require-checkpoint"])).toMatchObject({ attestedThroughSeq: 14 });
+    expect(await held()).toEqual([[2, 14]]);
+    await work.json(["verify", "mirror", "--require-checkpoint"]);
+  });
+});
+
+describe("export --since-seq", () => {
+  const FIXTURE = new URL("../../../conformance/v0.3/fixtures/checkpoint-v1-to-v2-valid.ndjson", import.meta.url);
+
+  it("leaves out a checkpoint from before the cursor, so that the delta decodes and applies", async () => {
+    const fixture = await readFile(FIXTURE);
+    await work.write("full.ndjson", fixture);
+    const { state, bundle } = must(await verifyBundle(fixture));
+    const { logId, toSeq } = bundle.header;
+    expect([toSeq, bundle.checkpoints.at(-1)!.atSeq]).toEqual([4, 2]);
+
+    for (const [sinceSeq, checkpointCount] of [[1, 1], [2, 1], [3, 0], [4, 0]] as const) {
+      for (const after of [[], ["--checkpoints-after", "0"]]) {
+        const out = `delta-${sinceSeq}-${after.length}.ndjson`;
+        await work.json(["export", "--bundle", "full.ndjson", "--since-seq", String(sinceSeq), ...after, "--out", out]);
+        const delta = must(await decodeBundle(await readFile(work.path(out))));
+        expect(delta.header).toMatchObject({ mode: "delta", fromSeq: sinceSeq, toSeq: 4 });
+        expect(delta.checkpoints.length > 0 ? 1 : 0, out).toBe(checkpointCount);
+        const replica = { state: (await stateAt(state, sinceSeq))!, cursor: { logId, seq: sinceSeq } };
+        const applied = must(await applyDelta(replica, delta, { blobs: bundle.blobs }));
+        expect(applied.result).toMatchObject({ cursor: { logId, seq: 4 }, attestedThroughSeq: checkpointCount === 1 ? 2 : 0 });
+      }
+    }
+
+    // The same through the store that `sync` keeps.
+    await work.json(["sync", "--dir", "mirror", "--bundle", "full.ndjson"]);
+    await work.json(["export", "--dir", "mirror", "--since-seq", "3", "--out", "from-store.ndjson"]);
+    expect(await readFile(work.path("from-store.ndjson"), "utf8")).toBe(await readFile(work.path("delta-3-0.ndjson"), "utf8"));
   });
 });
 

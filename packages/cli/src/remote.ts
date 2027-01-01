@@ -19,13 +19,14 @@ import { isAnswerTo } from "./shapes.js";
 export interface RemoteConfig {
   readonly url: string;
   readonly token?: string;
-  /** The longest wait for an answer, and then for each further part of it. */
+  /** The longest wait for an answer, which includes sending the request and so the upload of a blob, and then for each further part of it. */
   readonly timeoutMs?: number;
   /** The most bytes one answer may have. */
   readonly maxResponseBytes?: number;
 }
 
-export const DEFAULT_TIMEOUT_MS = 30_000;
+/** Above the 30 s for which a host lets a request wait for a slot (§21.6), so that its `RateLimited` arrives before the CLI gives up. */
+export const DEFAULT_TIMEOUT_MS = 45_000;
 /** Above what a host holds in memory for one answer by default (§21.6), and above its largest blob. */
 const MAX_ANSWER_BYTES = 67_108_864;
 const MAX_BUNDLE_BYTES = 1_073_741_824;

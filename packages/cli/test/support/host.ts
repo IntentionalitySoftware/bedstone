@@ -341,7 +341,9 @@ export class TestHost {
         const query = parameters("afterVersion", "limit");
         const after = query.integer("afterVersion") ?? refuse("InvalidManifest", "Missing afterVersion");
         const later = checkpoints.filter(({ checkpoint }) => checkpoint.checkpointVersion > after);
-        return Promise.all(later.slice(0, query.integer("limit", 1, 1000) ?? 100).map(serve));
+        const page = later.slice(0, query.integer("limit", 1, 1000) ?? 100);
+        const more = later.length > page.length ? { nextAfterVersion: page.at(-1)!.checkpoint.checkpointVersion } : {};
+        return { checkpoints: await Promise.all(page.map(serve)), ...more };
       }
       case "/resources":
         parameters();

@@ -118,13 +118,46 @@ describe("local, bundle, and remote reads print identical JSON", () => {
     }
   });
 
-  it("a verified remote copy gives the same bytes as the host's own answer", async () => {
-    const { work, sources } = showcase;
-    for (const args of [["timeline"], ["diff", d("inception"), d("promote")], ["changes", d("inception"), d("promote")], ["blame", "--ref", "main", "README.md"], ["fingerprint"]]) {
+  it("a verified remote copy gives the same bytes as the host's own answer, for every read command", async () => {
+    const { work, sources, asOfMs, repoId } = showcase;
+    const at = ["--as-of-ms", asOfMs];
+    for (const args of [
+      ["show", d("stage")],
+      ["timeline"],
+      ["timeline", "--order", "desc", "--limit", "3"],
+      ["timeline", "--since-seq", "4", "--limit", "5"],
+      ["files", "--ref", "main"],
+      ["files", d("openStage"), "--prefix", "src/", "--inline", "4096"],
+      ["stages", ...at],
+      ["stages", ...at, "--limit", "1"],
+      ["stages", ...at, "--status", "rejected"],
+      ["gates", d("openStage"), ...at],
+      ["diff", d("inception"), d("promote")],
+      ["diff", "--content", d("inception"), d("promote")],
+      ["changes", d("inception"), d("promote")],
+      ["blame", "--ref", "main", "README.md"],
+      ["log", "--ref", "events"],
+      ["refs"],
+      ["fingerprint"],
+      ["fingerprint", "--at-seq", "3"],
+      ["explain", d("stage"), ...at],
+      ["explain", "--ref", "main", ...at],
+      // This host signs no checkpoints, so the page is the empty one.
+      ["checkpoint", "--after-version", "0"],
+      ["checkpoint", "--after-version", "0", "--limit", "1"],
+    ]) {
       const direct = await work.run([...args, ...sources.remote, "--json"]);
-      const verified = await work.run([...args, ...sources.remote, "--verify-remote", "--json"]);
-      expect(verified.exitCode).toBe(0);
-      expect(verified.stdout).toBe(direct.stdout);
+      expect(direct.exitCode, `${args.join(" ")}\n${direct.stdout}`).toBe(0);
+      // `explain` says whether an expected ID was given, so its answers differ there by design.
+      for (const evidence of args[0] === "explain" ? [["--verify-remote"]] : [["--verify-remote"], ["--expected-id", repoId]]) {
+        const verified = await work.run([...args, ...sources.remote, ...evidence, "--json"]);
+        expect(verified.exitCode, `${args.join(" ")} ${evidence.join(" ")}\n${verified.stdout}`).toBe(0);
+        expect(verified.stdout, `${args.join(" ")} ${evidence.join(" ")}`).toBe(direct.stdout);
+      }
+    }
+    expect((await work.run(["checkpoint", "--after-version", "0", ...sources.remote, "--json"])).stdout).toBe('{"checkpoints":[]}\n');
+    for (const source of Object.values(sources)) {
+      expect((await work.run(["checkpoint", "--after-version", "0", ...source, "--json"])).stdout).toBe('{"checkpoints":[]}\n');
     }
   });
 });

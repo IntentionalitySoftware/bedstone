@@ -135,8 +135,9 @@ describe("checkpoints", () => {
 
     const latest = await work.json<{ digest: string; atSeq: number }>(["checkpoint", ...remote]);
     expect(latest).toMatchObject({ atSeq: 4, checkpoint: { checkpointVersion: 2 } });
-    const all = await work.json<{ atSeq: number }[]>(["checkpoint", "--after-version", "0", ...remote]);
-    expect(all.map(({ atSeq }) => atSeq)).toEqual([3, 4]);
+    const all = await work.json<Page>(["checkpoint", "--after-version", "0", ...remote]);
+    expect(all.checkpoints.map(({ atSeq }) => atSeq)).toEqual([3, 4]);
+    expect(all.nextAfterVersion).toBeUndefined();
 
     await work.json(["export", "--out", "log.ndjson", ...remote]);
     await work.json(["verify", "log.ndjson", "--pin-file", "pin.json"]);
@@ -148,6 +149,58 @@ describe("checkpoints", () => {
       });
     }
     expect(await work.json(["explain", "--ref", "main", ...remote])).toMatchObject({ basis: { checkpoint: "verified", freshness: "unpinned" } });
+  });
+});
+
+interface Page {
+  readonly checkpoints: readonly { readonly atSeq: number; readonly digest: string; readonly checkpoint: { readonly checkpointVersion: number } }[];
+  readonly nextAfterVersion?: number;
+}
+
+describe("checkpoint --after-version", () => {
+  it("prints the same page object from a store, a bundle, a host, and a verified copy of the host's log", async () => {
+    const key = await work.json<{ keyFile: string }>(["keygen", "witness"]);
+    const checkpointKey = JSON.parse(await readFile(key.keyFile, "utf8")) as KeyFile;
+    const host = new TestHost({ now: () => work.now, checkpointKey });
+    work.fetch = host.fetch;
+    const remote = ["--remote", host.url()];
+    const { repoId } = await work.json<{ repoId: string }>(["init", ...remote]);
+    await work.json(["policy", "admit", "witness", "--roles", "observer", ...remote]);
+    await work.json(["policy", "set", "--checkpoint-keys", "witness", ...remote]);
+    for (const body of ["A", "B", "C"]) await work.json(["record", "--topic", "note", "--payload", JSON.stringify({ body }), ...remote]);
+    await work.json(["export", "--checkpoints-after", "0", "--out", "all.ndjson", ...remote]);
+    await work.json(["sync", "--dir", "mirror", "--bundle", "all.ndjson"]);
+
+    const sources = [remote, [...remote, "--verify-remote"], [...remote, "--expected-id", repoId], ["--bundle", "all.ndjson"], ["--dir", "mirror"]];
+    const pages: readonly (readonly string[])[] = [
+      ["--after-version", "0"],
+      ["--after-version", "0", "--limit", "1"],
+      ["--after-version", "1", "--limit", "2"],
+      ["--after-version", "2", "--limit", "2"],
+      ["--after-version", "4"],
+      ["--after-version", "99"],
+    ];
+    for (const page of pages) {
+      const [first, ...others] = await Promise.all(sources.map(async (source) => (await work.run(["checkpoint", ...page, ...source, "--json"])).stdout));
+      expect(first, page.join(" ")).toMatch(/^\{"checkpoints":\[/);
+      for (const other of others) expect(other, page.join(" ")).toBe(first);
+    }
+
+    // The pages lead through every checkpoint, and the last one names no next page.
+    const versions: number[] = [];
+    for (let after: number | undefined = 0; after !== undefined; ) {
+      const page: Page = await work.json<Page>(["checkpoint", "--after-version", String(after), "--limit", "3", "--dir", "mirror"]);
+      versions.push(...page.checkpoints.map(({ checkpoint }) => checkpoint.checkpointVersion));
+      after = page.nextAfterVersion;
+    }
+    expect(versions).toEqual([1, 2, 3, 4]);
+    expect(await work.json(["checkpoint", "--after-version", "0", "--limit", "1", "--dir", "mirror"])).toMatchObject({ nextAfterVersion: 1 });
+    expect(await work.json(["checkpoint", "--after-version", "99", ...remote])).toEqual({ checkpoints: [] });
+    expect(await work.text(["checkpoint", "--after-version", "3", "--dir", "mirror"])).toBe(await work.text(["checkpoint", "--after-version", "3", ...remote]));
+
+    // An answer in the old form, a bare list, is not what the route answers with.
+    host.intercept = ({ url }) => (url.includes("/checkpoints") ? Response.json({ ok: true, value: [] }) : undefined);
+    expect((await work.failure(["checkpoint", "--after-version", "0", ...remote])).message).toContain("Unexpected response");
   });
 });
 
