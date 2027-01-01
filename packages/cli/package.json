@@ -1,7 +1,7 @@
 {
   "name": "@bedstone/cli",
-  "version": "0.2.0",
-  "description": "Offline-first Unix CLI for Bedstone cryptographic artifact repositories with --json output, local Ed25519 signing, delegation certificates, scoped approvals, and zero-network bundle verification.",
+  "version": "0.3.0",
+  "description": "Command line for Bedstone: signed, verifiable artifact repositories with post-quantum keys, approval gates, delegations, offline verification, and canonical JSON output.",
   "license": "MIT",
   "homepage": "https://bedstone.dev",
   "repository": {
@@ -17,7 +17,8 @@
     "cli",
     "artifact-repository",
     "cryptography",
-    "ed25519",
+    "post-quantum",
+    "ml-dsa",
     "offline-verification",
     "dag",
     "ndjson"

@@ -1,496 +1,217 @@
-import { constants as fsConstants } from "node:fs";
-import { lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { unlink } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import {
   base64UrlToBytes,
   bytesToBase64Url,
+  createSigner,
   err,
-  generateEd25519KeyPair,
+  generateKeyPair,
   ok,
-  validateDelegationCertificate,
-  validateSignature,
-  validateSignerPublicKey,
-  type ArtifactSignature,
-  type BedstoneError,
-  type DelegationCertificate,
-  type Ed25519PublicKeyJwk,
-  type KeyAlgorithm,
-  type Result,
-  type SignerPublicKey,
+  type KeyMaterial,
+  type Signer,
+  type SoftwareKeyType,
 } from "@bedstone/core";
+import type { CliIo } from "./context.js";
+import { parseJsonObject, readInput, readRegularFile, writeFileAtomic } from "./files.js";
+import { fail, type CliResult } from "./result.js";
 
-export interface LocalEd25519KeyFile {
-  readonly format: 1;
+export const SOFTWARE_KEY_TYPES = ["ml-dsa-65", "ecdsa-p384", "ecdsa-p256", "ed25519"] as const satisfies readonly SoftwareKeyType[];
+export const DEFAULT_KEY_TYPE: SoftwareKeyType = "ml-dsa-65";
+
+interface StoredKey<T extends SoftwareKeyType> {
+  readonly type: T;
+  readonly publicKey: string;
+  /** PKCS #8 in base64url. */
+  readonly privateKey: string;
+}
+
+/** A signing key on disk. It never leaves the machine: no bundle, artifact, or request holds one. */
+export interface KeyFile extends StoredKey<SoftwareKeyType> {
+  readonly version: "0.3";
   readonly id: string;
-  readonly algorithm: "ed25519";
-  readonly public_key: string;
-  readonly public_key_jwk?: Ed25519PublicKeyJwk;
-  readonly private_key_pkcs8: string;
+  readonly companion?: StoredKey<"ml-dsa-65">;
 }
 
-export interface LoadedEd25519Key {
+export interface SigningKey {
   readonly id: string;
-  readonly publicKeyBase64Url: string;
-  readonly publicKeyJwk: Ed25519PublicKeyJwk;
-  readonly publicKey: CryptoKey;
-  readonly privateKey: CryptoKey;
-  readonly path?: string;
+  readonly material: KeyMaterial;
+  readonly sign: Signer;
 }
 
-const KEY_ID_SAFE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:@-]{0,127}$/;
+const KEY_ID = /^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$/;
 
-export function isValidKeyId(keyId: string): boolean {
-  return KEY_ID_SAFE_RE.test(keyId) && !keyId.includes("..");
+export function isKeyId(id: string): boolean {
+  return KEY_ID.test(id);
 }
 
-export function sanitizeKeyFileName(keyId: string): string {
-  return keyId.replace(/[^a-zA-Z0-9._-]/g, "_") + ".json";
+export function keyFileName(id: string): string {
+  return `${id.replace(/[^A-Za-z0-9._-]/g, "_")}.json`;
 }
 
-export async function createLocalEd25519Key(
-  keyId: string,
-): Promise<Result<{ key: LoadedEd25519Key; file: LocalEd25519KeyFile }, BedstoneError>> {
-  if (!isValidKeyId(keyId)) {
-    return err({
-      code: "InvalidManifest",
-      message: `Invalid key ID "${keyId}" (must start with alphanumeric and contain only [a-zA-Z0-9._:@-])`,
-    });
+export function isSoftwareKeyType(type: string): type is SoftwareKeyType {
+  return (SOFTWARE_KEY_TYPES as readonly string[]).includes(type);
+}
+
+/** What to generate: a standalone key, or a classical key with an ML-DSA-65 companion. */
+export interface KeyChoice {
+  readonly type: SoftwareKeyType;
+  readonly hybrid: boolean;
+}
+
+/**
+ * Reads `--type`, `--hybrid-with <classical type>`, and `--companion ml-dsa-65`. The last two say
+ * the same thing from either side of the pair.
+ */
+export function chooseKey(type?: string, hybridWith?: string, companion?: string): CliResult<KeyChoice> {
+  for (const named of [type, hybridWith, companion]) {
+    if (named === "webauthn-es256") {
+      return fail("A webauthn-es256 key is created in its authenticator. Register its public key with `bedstone policy admit --public-key`.");
+    }
+    if (named !== undefined && !isSoftwareKeyType(named)) {
+      return fail(`Unknown key type "${named}" (use one of ${SOFTWARE_KEY_TYPES.join(", ")})`);
+    }
   }
-  const pair = await generateEd25519KeyPair();
-  const pkcs8 = new Uint8Array(
-    await globalThis.crypto.subtle.exportKey("pkcs8", pair.privateKey),
+  if (hybridWith !== undefined) {
+    if (hybridWith === "ml-dsa-65" || (type ?? "ml-dsa-65") !== "ml-dsa-65" || companion !== undefined) {
+      return fail("--hybrid-with names the classical half of a pair whose other half is ml-dsa-65");
+    }
+    return ok({ type: hybridWith as SoftwareKeyType, hybrid: true });
+  }
+  if (companion !== undefined) {
+    if (companion !== "ml-dsa-65" || type === undefined || type === "ml-dsa-65") {
+      return fail("--companion ml-dsa-65 needs a classical --type");
+    }
+    return ok({ type: type as SoftwareKeyType, hybrid: true });
+  }
+  return ok({ type: (type as SoftwareKeyType | undefined) ?? DEFAULT_KEY_TYPE, hybrid: false });
+}
+
+async function generateStoredKey<T extends SoftwareKeyType>(type: T): Promise<CliResult<StoredKey<T>>> {
+  const pair = await generateKeyPair(type);
+  if (!pair.ok) return pair;
+  const pkcs8 = await globalThis.crypto.subtle.exportKey("pkcs8", pair.value.privateKey);
+  return ok({ type, publicKey: pair.value.publicKey, privateKey: bytesToBase64Url(new Uint8Array(pkcs8)) });
+}
+
+export async function generateKeyFile(id: string, { type, hybrid }: KeyChoice): Promise<CliResult<KeyFile>> {
+  if (!isKeyId(id)) return fail(`"${id}" is not a key ID`);
+  const primary = await generateStoredKey(type);
+  if (!primary.ok) return primary;
+  const companion = hybrid ? await generateStoredKey("ml-dsa-65") : undefined;
+  if (companion && !companion.ok) return companion;
+  return ok({ version: "0.3", id, ...primary.value, ...(companion ? { companion: companion.value } : {}) });
+}
+
+export function materialOf({ type, publicKey, companion }: KeyFile): KeyMaterial {
+  return { type, publicKey, ...(companion ? { companion: { type: companion.type, publicKey: companion.publicKey } } : {}) };
+}
+
+export function saveKeyFile(path: string, file: KeyFile, overwrite: boolean): Promise<CliResult<string>> {
+  return writeFileAtomic(path, `${JSON.stringify(file, null, 2)}\n`, { label: "key file", mode: 0o600, overwrite });
+}
+
+/**
+ * Saves a generated key before the artifact that names it is written, so that no log ever names a
+ * key whose private half is lost, and removes it again when the artifact is refused. It stays when a
+ * host may have accepted the artifact.
+ */
+export async function withSavedKey<T>(path: string, file: KeyFile, run: () => Promise<CliResult<T>>): Promise<CliResult<T>> {
+  const saved = await saveKeyFile(path, file, false);
+  if (!saved.ok) return saved;
+  const result = await run();
+  const accepted = result.ok || (result.error.code === "CliError" && result.error.outcome === "unknown");
+  if (!accepted) await unlink(saved.value).catch(() => undefined);
+  return result;
+}
+
+const IMPORT_PARAMS: Readonly<Record<SoftwareKeyType, AlgorithmIdentifier | EcKeyImportParams>> = {
+  "ml-dsa-65": { name: "ML-DSA-65" },
+  "ecdsa-p384": { name: "ECDSA", namedCurve: "P-384" },
+  "ecdsa-p256": { name: "ECDSA", namedCurve: "P-256" },
+  ed25519: { name: "Ed25519" },
+};
+
+async function importPrivateKey({ type, privateKey }: StoredKey<SoftwareKeyType>, label: string): Promise<CliResult<CryptoKey>> {
+  const pkcs8 = base64UrlToBytes(privateKey);
+  if (!pkcs8.ok) return fail(`The private key of ${label} is not base64url`);
+  try {
+    return ok(
+      await globalThis.crypto.subtle.importKey("pkcs8", pkcs8.value as BufferSource, IMPORT_PARAMS[type], false, ["sign"]),
+    );
+  } catch (cause) {
+    if ((cause as { name?: unknown } | null)?.name === "NotSupportedError") {
+      return err({ code: "UnsupportedAlgorithm", message: `This runtime cannot sign with ${type}`, keyType: type, operation: "sign" });
+    }
+    return fail(`The private key of ${label} is not a valid ${type} key`);
+  }
+}
+
+function isStoredKey(value: unknown): value is StoredKey<SoftwareKeyType> {
+  const key = value as Partial<StoredKey<SoftwareKeyType>> | null;
+  return (
+    typeof key === "object" &&
+    key !== null &&
+    typeof key.type === "string" &&
+    isSoftwareKeyType(key.type) &&
+    typeof key.publicKey === "string" &&
+    typeof key.privateKey === "string"
   );
-  const file: LocalEd25519KeyFile = {
-    format: 1,
-    id: keyId,
-    algorithm: "ed25519",
-    public_key: pair.publicKeyBase64Url,
-    public_key_jwk: pair.publicKeyJwk,
-    private_key_pkcs8: bytesToBase64Url(pkcs8),
-  };
+}
+
+function parseKeyFile(bytes: Uint8Array, label: string): CliResult<KeyFile> {
+  const parsed = parseJsonObject(bytes, label);
+  if (!parsed.ok) return parsed;
+  const file = parsed.value as unknown as KeyFile;
+  const valid =
+    file.version === "0.3" &&
+    typeof file.id === "string" &&
+    isStoredKey(file) &&
+    (file.companion === undefined || (isStoredKey(file.companion) && file.companion.type === "ml-dsa-65"));
+  return valid ? ok(file) : fail(`The ${label} is not a Bedstone v0.3 key file`);
+}
+
+/** Finds a key by its ID in the store's key directory, or by the path of its file. */
+export async function readKeyFile(spec: string, keysDir: string, cwd: string): Promise<CliResult<KeyFile>> {
+  const isPath = spec.includes("/") || spec.endsWith(".json");
+  const candidates = isPath ? [resolve(cwd, spec)] : [join(keysDir, keyFileName(spec)), resolve(cwd, keyFileName(spec))];
+  for (const path of candidates) {
+    const label = `key file "${path}"`;
+    const file = await readRegularFile(path, "key file");
+    if (!file.ok) return file;
+    if (!file.value) continue;
+    const key = parseKeyFile(file.value.bytes, label);
+    if (key.ok && !isPath && key.value.id !== spec) return fail(`The ${label} holds the key "${key.value.id}", not "${spec}"`);
+    return key;
+  }
+  return fail(`There is no signing key "${spec}" (looked at ${candidates.join(", ")})`);
+}
+
+export async function loadSigningKey(file: KeyFile): Promise<CliResult<SigningKey>> {
+  const primary = await importPrivateKey(file, `"${file.id}"`);
+  if (!primary.ok) return primary;
+  const companion = file.companion ? await importPrivateKey(file.companion, `the companion of "${file.id}"`) : undefined;
+  if (companion && !companion.ok) return companion;
+  const sign = createSigner({ type: file.type, privateKey: primary.value }, companion && { privateKey: companion.value });
+  return ok({ id: file.id, material: materialOf(file), sign });
+}
+
+export interface PublicKeyInput extends KeyMaterial {
+  readonly credentialId?: string;
+}
+
+/** Reads `{ type, publicKey, companion?, credentialId? }` from inline JSON or a file. A key file is one too. */
+export async function readPublicKey(io: CliIo, input: string): Promise<CliResult<PublicKeyInput>> {
+  const label = "public key";
+  const bytes = input.trimStart().startsWith("{") ? ok(new TextEncoder().encode(input)) : await readInput(io, input, label);
+  if (!bytes.ok) return bytes;
+  const parsed = parseJsonObject(bytes.value, label);
+  if (!parsed.ok) return parsed;
+  const { type, publicKey, companion, credentialId } = parsed.value as unknown as PublicKeyInput;
+  if (typeof type !== "string" || typeof publicKey !== "string") return fail("A public key is { type, publicKey, companion?, credentialId? }");
   return ok({
-    key: {
-      id: keyId,
-      publicKeyBase64Url: pair.publicKeyBase64Url,
-      publicKeyJwk: pair.publicKeyJwk,
-      publicKey: pair.publicKey,
-      privateKey: pair.privateKey,
-    },
-    file,
+    type,
+    publicKey,
+    ...(companion ? { companion: { type: companion.type, publicKey: companion.publicKey } } : {}),
+    ...(credentialId !== undefined ? { credentialId } : {}),
   });
-}
-
-export async function saveLocalEd25519Key(
-  keyPath: string,
-  file: LocalEd25519KeyFile,
-  options?: { readonly force?: boolean },
-): Promise<Result<string, BedstoneError>> {
-  const abs = resolve(keyPath);
-  try {
-    const existing = await lstat(abs);
-    if (existing.isSymbolicLink()) {
-      return err({
-        code: "InvalidManifest",
-        message: `Refusing to write key file to symlink "${abs}"`,
-      });
-    }
-    if (existing.isDirectory()) {
-      return err({
-        code: "InvalidManifest",
-        message: `Refusing to write key file to directory "${abs}"`,
-      });
-    }
-    if (!options?.force) {
-      return err({
-        code: "InvalidManifest",
-        message: `Key file already exists at "${abs}" (pass --force to overwrite)`,
-      });
-    }
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException | null)?.code;
-    if (code !== "ENOENT") {
-      return err({
-        code: "InvalidManifest",
-        message: `Unable to inspect key output path "${abs}": ${e instanceof Error ? e.message : String(e)}`,
-      });
-    }
-  }
-  await mkdir(dirname(abs), { recursive: true, mode: 0o700 });
-  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-  const flags =
-    fsConstants.O_WRONLY |
-    fsConstants.O_CREAT |
-    (options?.force ? fsConstants.O_TRUNC : fsConstants.O_EXCL) |
-    noFollow;
-  let handle: Awaited<ReturnType<typeof open>>;
-  try {
-    handle = await open(abs, flags, 0o600);
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException | null)?.code;
-    if (code === "ELOOP") {
-      return err({
-        code: "InvalidManifest",
-        message: `Refusing to write key file to symlink "${abs}"`,
-      });
-    }
-    if (code === "EEXIST") {
-      return err({
-        code: "InvalidManifest",
-        message: `Key file already exists at "${abs}" (pass --force to overwrite)`,
-      });
-    }
-    if (code === "EISDIR") {
-      return err({
-        code: "InvalidManifest",
-        message: `Refusing to write key file to directory "${abs}"`,
-      });
-    }
-    return err({
-      code: "InvalidManifest",
-      message: `Unable to open key file "${abs}": ${e instanceof Error ? e.message : String(e)}`,
-    });
-  }
-  try {
-    await handle.writeFile(JSON.stringify(file, null, 2) + "\n", "utf8");
-    try {
-      await handle.chmod(0o600);
-    } catch {
-      // best-effort on platforms without POSIX chmod
-    }
-  } finally {
-    await handle.close();
-  }
-  return ok(abs);
-}
-
-async function parseKeyFileBytes(
-  raw: string,
-  filePath: string,
-): Promise<Result<LoadedEd25519Key, BedstoneError>> {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return err({
-      code: "InvalidManifest",
-      message: `Invalid JSON in key file "${filePath}"`,
-    });
-  }
-  if (
-    parsed === null ||
-    typeof parsed !== "object" ||
-    Array.isArray(parsed)
-  ) {
-    return err({
-      code: "InvalidManifest",
-      message: `Key file "${filePath}" must contain a JSON object`,
-    });
-  }
-  const obj = parsed as Record<string, unknown>;
-  if (
-    obj["format"] !== 1 ||
-    obj["algorithm"] !== "ed25519" ||
-    typeof obj["id"] !== "string" ||
-    obj["id"].length === 0 ||
-    typeof obj["public_key"] !== "string" ||
-    typeof obj["private_key_pkcs8"] !== "string"
-  ) {
-    return err({
-      code: "InvalidManifest",
-      message: `Invalid Ed25519 key file schema in "${filePath}"`,
-    });
-  }
-  const pubBytesRes = base64UrlToBytes(obj["public_key"]);
-  if (!pubBytesRes.ok) {
-    return pubBytesRes;
-  }
-  const privBytesRes = base64UrlToBytes(obj["private_key_pkcs8"]);
-  if (!privBytesRes.ok) {
-    return privBytesRes;
-  }
-  try {
-    const publicKey = await globalThis.crypto.subtle.importKey(
-      "raw",
-      pubBytesRes.value.buffer.slice(
-        pubBytesRes.value.byteOffset,
-        pubBytesRes.value.byteOffset + pubBytesRes.value.byteLength,
-      ) as ArrayBuffer,
-      "Ed25519",
-      true,
-      ["verify"],
-    );
-    const privateKey = await globalThis.crypto.subtle.importKey(
-      "pkcs8",
-      privBytesRes.value.buffer.slice(
-        privBytesRes.value.byteOffset,
-        privBytesRes.value.byteOffset + privBytesRes.value.byteLength,
-      ) as ArrayBuffer,
-      "Ed25519",
-      true,
-      ["sign"],
-    );
-    return ok({
-      id: obj["id"],
-      publicKeyBase64Url: obj["public_key"],
-      publicKeyJwk: { kty: "OKP", crv: "Ed25519", x: obj["public_key"] },
-      publicKey,
-      privateKey,
-      path: filePath,
-    });
-  } catch {
-    return err({
-      code: "InvalidManifest",
-      message: `Failed to import Ed25519 key material from "${filePath}"`,
-    });
-  }
-}
-
-export async function loadLocalEd25519Key(
-  spec: string,
-  keysDir: string | null,
-  cwd: string,
-): Promise<Result<LoadedEd25519Key, BedstoneError>> {
-  const candidates: string[] = [];
-  if (isAbsolute(spec)) {
-    candidates.push(spec);
-  } else {
-    if (spec.includes("/") || spec.endsWith(".json")) {
-      candidates.push(resolve(cwd, spec));
-    }
-    if (keysDir !== null) {
-      candidates.push(join(keysDir, sanitizeKeyFileName(spec)));
-      if (!spec.endsWith(".json")) {
-        candidates.push(join(keysDir, `${spec}.json`));
-      } else {
-        candidates.push(join(keysDir, spec));
-      }
-    }
-    if (!spec.includes("/") && !spec.endsWith(".json")) {
-      candidates.push(resolve(cwd, `${spec}.json`));
-    }
-  }
-
-  for (const candidate of candidates) {
-    try {
-      const raw = await readFile(candidate, "utf8");
-      return await parseKeyFileBytes(raw, candidate);
-    } catch {
-      // try next candidate
-    }
-  }
-
-  return err({
-    code: "InvalidManifest",
-    message: `Ed25519 signing key "${spec}" not found`,
-  });
-}
-
-export async function parsePublicKeyInput(
-  raw: string,
-  algorithm: KeyAlgorithm,
-  cwd: string,
-): Promise<Result<SignerPublicKey, BedstoneError>> {
-  const trimmed = raw.trim();
-  if (trimmed.startsWith("{")) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch {
-      return err({
-        code: "InvalidManifest",
-        message: "Invalid JSON in --public-key JWK",
-      });
-    }
-    return validateSignerPublicKey(algorithm, parsed, "public_key");
-  }
-  if (trimmed.endsWith(".json") || trimmed.includes("/")) {
-    try {
-      const content = await readFile(resolve(cwd, trimmed), "utf8");
-      const parsed = JSON.parse(content) as unknown;
-      if (
-        parsed !== null &&
-        typeof parsed === "object" &&
-        !Array.isArray(parsed) &&
-        "public_key" in (parsed as Record<string, unknown>)
-      ) {
-        return validateSignerPublicKey(
-          algorithm,
-          (parsed as Record<string, unknown>)["public_key"],
-          "public_key",
-        );
-      }
-      return validateSignerPublicKey(algorithm, parsed, "public_key");
-    } catch {
-      // fall through to base64url validation
-    }
-  }
-  return validateSignerPublicKey(algorithm, trimmed, "public_key");
-}
-
-export async function loadSignatureFiles(
-  paths: readonly string[],
-  cwd: string,
-): Promise<Result<ArtifactSignature[], BedstoneError>> {
-  const signatures: ArtifactSignature[] = [];
-  for (const rawPath of paths) {
-    const abs = resolve(cwd, rawPath);
-    let content: string;
-    try {
-      content = await readFile(abs, "utf8");
-    } catch {
-      return err({
-        code: "InvalidManifest",
-        message: `Unable to read signature file "${abs}"`,
-      });
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(content);
-    } catch {
-      return err({
-        code: "InvalidManifest",
-        message: `Invalid JSON in signature file "${abs}"`,
-      });
-    }
-    const items = Array.isArray(parsed) ? parsed : [parsed];
-    for (let i = 0; i < items.length; i++) {
-      const val = validateSignature(items[i], `signatures[${i}]`);
-      if (!val.ok) {
-        return val;
-      }
-      signatures.push(val.value);
-    }
-  }
-  return ok(signatures);
-}
-
-export async function loadDelegationCertFile(
-  certPath: string,
-  cwd: string,
-): Promise<Result<DelegationCertificate, BedstoneError>> {
-  const abs = resolve(cwd, certPath);
-  let content: string;
-  try {
-    content = await readFile(abs, "utf8");
-  } catch {
-    return err({
-      code: "InvalidManifest",
-      message: `Unable to read delegation certificate file "${abs}"`,
-    });
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(content);
-  } catch {
-    return err({
-      code: "InvalidManifest",
-      message: `Invalid JSON in delegation certificate file "${abs}"`,
-    });
-  }
-  return validateDelegationCertificate(parsed, "delegation");
-}
-
-export async function writeFileAtomicNoFollow(
-  outPath: string,
-  content: string,
-  options?: { readonly mode?: number; readonly label?: string },
-): Promise<Result<string, BedstoneError>> {
-  const abs = resolve(outPath);
-  const label = options?.label ?? "file";
-  const mode = options?.mode ?? 0o644;
-  try {
-    const existing = await lstat(abs);
-    if (existing.isSymbolicLink()) {
-      return err({
-        code: "InvalidManifest",
-        message: `Refusing to write ${label} to symlink "${abs}"`,
-      });
-    }
-    if (existing.isDirectory()) {
-      return err({
-        code: "InvalidManifest",
-        message: `Refusing to write ${label} to directory "${abs}"`,
-      });
-    }
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException | null)?.code;
-    if (code !== "ENOENT") {
-      return err({
-        code: "InvalidManifest",
-        message: `Unable to inspect ${label} output path "${abs}": ${e instanceof Error ? e.message : String(e)}`,
-      });
-    }
-  }
-
-  const parentDir = dirname(abs);
-  await mkdir(parentDir, { recursive: true });
-  const randBytes = new Uint8Array(8);
-  globalThis.crypto.getRandomValues(randBytes);
-  const suffix = bytesToBase64Url(randBytes);
-  const tmpPath = join(parentDir, `.bedstone-tmp-${process.pid}-${suffix}`);
-  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-
-  let handle: Awaited<ReturnType<typeof open>>;
-  try {
-    handle = await open(
-      tmpPath,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow,
-      mode,
-    );
-  } catch (e) {
-    return err({
-      code: "InvalidManifest",
-      message: `Unable to create temporary ${label} "${tmpPath}": ${e instanceof Error ? e.message : String(e)}`,
-    });
-  }
-
-  try {
-    await handle.writeFile(content, "utf8");
-    try {
-      await handle.chmod(mode);
-    } catch {
-      // best-effort on platforms without POSIX chmod
-    }
-  } catch (e) {
-    await handle.close().catch(() => {});
-    await unlink(tmpPath).catch(() => {});
-    return err({
-      code: "InvalidManifest",
-      message: `Failed writing ${label} "${abs}": ${e instanceof Error ? e.message : String(e)}`,
-    });
-  }
-  await handle.close();
-
-  // Re-verify target is not a symlink or directory immediately before atomic rename
-  try {
-    const latest = await lstat(abs);
-    if (latest.isSymbolicLink() || latest.isDirectory()) {
-      await unlink(tmpPath).catch(() => {});
-      return err({
-        code: "InvalidManifest",
-        message: `Refusing to overwrite ${latest.isSymbolicLink() ? "symlink" : "directory"} "${abs}"`,
-      });
-    }
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException | null)?.code;
-    if (code !== "ENOENT") {
-      await unlink(tmpPath).catch(() => {});
-      return err({
-        code: "InvalidManifest",
-        message: `Unable to verify ${label} output path "${abs}": ${e instanceof Error ? e.message : String(e)}`,
-      });
-    }
-  }
-
-  try {
-    await rename(tmpPath, abs);
-  } catch (e) {
-    await unlink(tmpPath).catch(() => {});
-    return err({
-      code: "InvalidManifest",
-      message: `Failed to finalize ${label} "${abs}": ${e instanceof Error ? e.message : String(e)}`,
-    });
-  }
-
-  return ok(abs);
 }

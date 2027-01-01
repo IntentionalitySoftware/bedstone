@@ -1,368 +1,213 @@
 import { resolve } from "node:path";
-import type { BedstoneError } from "@bedstone/core";
-import { runAlertsCommand } from "./commands/alerts.js";
-import { runApproveCommand } from "./commands/approve.js";
-import type { CommandResult, GlobalOptions } from "./commands/common.js";
-import { runDelegateCommand } from "./commands/delegate.js";
-import { runDiffCommand } from "./commands/diff.js";
-import { runExplainCommand } from "./commands/explain.js";
-import { runExportCommand } from "./commands/export.js";
-import { runFilesCommand } from "./commands/files.js";
-import { runInitCommand } from "./commands/init.js";
-import { runInspectCommand } from "./commands/inspect.js";
-import { runKeygenCommand } from "./commands/keygen.js";
-import { runLogCommand } from "./commands/log.js";
-import { runNotesCommand } from "./commands/notes.js";
-import { runPolicyCommand } from "./commands/policy.js";
-import { runPromoteCommand } from "./commands/promote.js";
-import { runStageCommand } from "./commands/stage.js";
-import { runTicketsCommand } from "./commands/tickets.js";
-import { runVerifyCommand } from "./commands/verify.js";
-import {
-  createProcessIo,
-  formatBedstoneErrorHuman,
-  type CliIo,
-  type CliRunResult,
-} from "./io.js";
-import { escapeTerminalText } from "./terminal.js";
+import { canonicalizeJcs } from "@bedstone/core";
+import { parseOptions, type Command, type OptionSpec } from "./args.js";
+import { checkpoint, exportBundle, sync, verify } from "./commands/bundle.js";
+import { commit, integrate, stage } from "./commands/content.js";
+import { approve, promote, reject } from "./commands/decisions.js";
+import { explain } from "./commands/explain.js";
+import { delegateIssue, delegateList, delegateRevoke, revoke } from "./commands/governance.js";
+import { erase, health, repos, resources, telemetry } from "./commands/host.js";
+import { init } from "./commands/init.js";
+import { keygen } from "./commands/keygen.js";
+import { policyAdmit, policyApply, policyCheckSource, policyGate, policyRemove, policySet, policyShow } from "./commands/policy.js";
+import { blame, changes, diff, files, fingerprint, gates, inspect, log, refs, show, stages, timeline } from "./commands/read.js";
+import { record } from "./commands/record.js";
+import { search } from "./commands/search.js";
+import { sign, submit } from "./commands/signing.js";
+import { createProcessIo, type CliIo, type CliRunResult, type Context, type Globals } from "./context.js";
+import { Failed, reasonOf, type Failure, type Output } from "./result.js";
+import { escapeTerminalLine } from "./terminal.js";
 
-export const CLI_VERSION = "0.2.0";
+export const CLI_VERSION = "0.3.0";
 
-const HELP_TEXT = `bedstone v${CLI_VERSION} — Offline-first cryptographic artifact repository CLI
+const GROUPS: Readonly<Record<string, Readonly<Record<string, Command>>>> = {
+  "Keys and governance": {
+    keygen,
+    init,
+    "policy show": policyShow,
+    "policy admit": policyAdmit,
+    "policy remove": policyRemove,
+    "policy gate": policyGate,
+    "policy set": policySet,
+    "policy apply": policyApply,
+    "policy check-source": policyCheckSource,
+    "delegate issue": delegateIssue,
+    "delegate list": delegateList,
+    "delegate revoke": delegateRevoke,
+    revoke,
+  },
+  Writing: { stage, commit, approve, reject, promote, integrate, record, sign, submit },
+  Reading: { show, explain, timeline, files, stages, gates, diff, changes, blame, search, log, refs, inspect, fingerprint },
+  "Bundles and sync": { export: exportBundle, sync, verify, checkpoint },
+  Hosts: { health, resources, telemetry, repos, erase },
+};
+const COMMANDS: ReadonlyMap<string, Command> = new Map(Object.values(GROUPS).flatMap((group) => Object.entries(group)));
 
-Usage:
-  bedstone <command> [options]
+/** Other names for some commands: the noun of the artifact they write or read. */
+const ALIASES: Readonly<Record<string, string>> = {
+  artifact: "show",
+  bundle: "export",
+  delegation: "delegate",
+  revocation: "revoke",
+  "policy-match": "policy check-source",
+};
 
-Commands:
-  init       Initialize a new Bedstone repository with founding Ed25519 key & inception artifact
-  verify     Offline cryptographic verification of a bundle file, '-' stdin, or local repo (zero network)
-  explain    Deterministic provenance, diff, gate, and next-action explanation for a digest or ref
-  inspect    Inspect repository identity, refs/heads, active policy, and projection counts
-  log        List verified artifact DAG entries (--kind, --ref, --limit, --reverse)
-  diff       Deterministic tree diff between refs, commits, stage digests, or working directory
-  files      List prefix-filtered files on a ref (with optional --inline batch hydration)
-  tickets    List/show tickets and append signed ticket_delta artifacts (list|show|add|update)
-  notes      List/show notes and append signed note artifacts (list|show|add)
-  alerts     List/show alerts and append signed alert artifacts (list|show|add --resolves)
-  stage      Stage proposed file tree changes using a staging or delegated Ed25519 key (or stage status <digest>)
-  approve    Record a signed scoped/unscoped approval or rejection for a stage_digest
-  promote    Promote a verified stage_digest onto a target ref with CAS, gates & promoter quorum
-  export     Export a deterministic canonical NDJSON + blob bundle (never exports private keys)
-  keygen     Generate a local Ed25519 signing keypair (mode 0600)
-  policy     Inspect or update signer policy (show|admit|revoke|quorum|gates|checkpoint)
-  delegate   Issue 1-hop attenuated delegation certificates (issue)
+const GLOBALS = {
+  json: "flag",
+  dir: "text",
+  bundle: "text",
+  remote: "text",
+  token: "text",
+  "expected-id": "text",
+  "verify-remote": "flag",
+  help: "flag",
+  version: "flag",
+} as const satisfies OptionSpec;
 
-Global Options:
-  --json             Machine-readable JSON output on every command (including errors)
-  --dir <path>       Local repository directory (default: current working directory)
-  --bundle <path>    Read from a bundle file (or '-' stdin) for read-only commands
-  --remote <url>       Optional remote BedstoneDO HTTP endpoint (offline by default)
-  --token <bearer>     Optional Bearer capability token for --remote (or BEDSTONE_TOKEN env)
-  --expected-id <id>   Pin expected bedstone:<sha256> repository identity (fails closed on mismatch)
-  -h, --help           Show this help text
-  -V, --version      Show CLI version`;
+const GLOBAL_HELP = [
+  "Global options:",
+  "  --json                 Print the result as canonical JSON, and errors as { ok: false, error }",
+  "  --dir <path>           The directory that holds .bedstone (default: the working directory)",
+  "  --bundle <file>        Read from a bundle instead of the store (- for standard input)",
+  "  --remote <url>         Use a host: the base URL of one repository, such as https://host/repos/<repo>",
+  "  --token <token>        Access token for --remote (better: the BEDSTONE_TOKEN variable)",
+  "  --verify-remote        Compute reads from a verified copy of the remote log",
+  "  --expected-id <id>     Fail unless the repository is bedstone:<sha256>. Implies --verify-remote.",
+  "  -h, --help             Show help. Works after a command too.",
+  "  -V, --version          Show the version",
+  "",
+  "A digest can be shortened to a unique prefix of at least 4 characters. ref:<name> stands for the head of a ref.",
+];
 
-function splitLeadingGlobals(
-  argv: readonly string[],
-  io: CliIo,
-): {
-  command?: string;
-  rest: string[];
-  globals: GlobalOptions;
-  wantHelp: boolean;
-  wantVersion: boolean;
-  parseError?: BedstoneError;
-} {
-  let json = argv.includes("--json");
-  let dir = resolve(io.cwd);
-  let bundle: string | undefined;
-  let remoteUrl: string | undefined;
-  let token: string | undefined = io.env["BEDSTONE_TOKEN"];
-  let expectedBedstoneId: string | undefined;
-  let wantHelp = false;
-  let wantVersion = false;
-
-  const buildGlobals = (): GlobalOptions => ({
-    json,
-    dir,
-    ...(bundle !== undefined ? { bundle } : {}),
-    ...(expectedBedstoneId !== undefined ? { expectedBedstoneId } : {}),
-    ...(remoteUrl !== undefined
-      ? {
-          remote: {
-            url: remoteUrl,
-            ...(token ? { token } : {}),
-            ...(expectedBedstoneId !== undefined ? { expectedBedstoneId } : {}),
-          },
-        }
-      : {}),
-  });
-
-  let i = 0;
-  while (i < argv.length) {
-    const arg = argv[i]!;
-    if (!arg.startsWith("-")) {
-      return {
-        command: arg,
-        rest: argv.slice(i + 1),
-        globals: buildGlobals(),
-        wantHelp,
-        wantVersion,
-      };
-    }
-    if (arg === "--json") {
-      json = true;
-      i++;
-    } else if (arg === "--help" || arg === "-h") {
-      wantHelp = true;
-      i++;
-    } else if (arg === "--version" || arg === "-V") {
-      wantVersion = true;
-      i++;
-    } else if (arg === "--dir" && i + 1 < argv.length) {
-      dir = resolve(io.cwd, argv[i + 1]!);
-      i += 2;
-    } else if (arg.startsWith("--dir=")) {
-      dir = resolve(io.cwd, arg.slice("--dir=".length));
-      i++;
-    } else if (arg === "--bundle" && i + 1 < argv.length) {
-      bundle = argv[i + 1]!;
-      i += 2;
-    } else if (arg.startsWith("--bundle=")) {
-      bundle = arg.slice("--bundle=".length);
-      i++;
-    } else if (arg === "--remote" && i + 1 < argv.length) {
-      remoteUrl = argv[i + 1]!;
-      i += 2;
-    } else if (arg.startsWith("--remote=")) {
-      remoteUrl = arg.slice("--remote=".length);
-      i++;
-    } else if (arg === "--token" && i + 1 < argv.length) {
-      token = argv[i + 1]!;
-      i += 2;
-    } else if (arg.startsWith("--token=")) {
-      token = arg.slice("--token=".length);
-      i++;
-    } else if (arg === "--expected-id" && i + 1 < argv.length) {
-      expectedBedstoneId = argv[i + 1]!;
-      i += 2;
-    } else if (arg.startsWith("--expected-id=")) {
-      expectedBedstoneId = arg.slice("--expected-id=".length);
-      i++;
-    } else {
-      return {
-        rest: [],
-        globals: { json, dir },
-        wantHelp: false,
-        wantVersion: false,
-        parseError: {
-          code: "InvalidManifest",
-          message: `Unknown option "${arg}"`,
-        },
-      };
-    }
-  }
-
-  return {
-    rest: [],
-    globals: buildGlobals(),
-    wantHelp,
-    wantVersion,
-  };
+function helpLines(): readonly string[] {
+  const width = Math.max(...[...COMMANDS.keys()].map((name) => name.length));
+  return [
+    `bedstone ${CLI_VERSION}: signed, verifiable artifact repositories`,
+    "",
+    "Usage: bedstone <command> [options]",
+    ...Object.entries(GROUPS).flatMap(([title, group]) => [
+      "",
+      `${title}:`,
+      ...Object.entries(group).map(([name, { summary }]) => `  ${name.padEnd(width)}  ${summary}`),
+    ]),
+    "",
+    ...GLOBAL_HELP,
+  ];
 }
 
-/**
- * Programmatic entrypoint for @bedstone/cli.
- * Captures stdout/stderr deterministically and returns { exitCode, stdout, stderr, json? }.
- */
-export async function runCli(
-  argv: readonly string[],
-  ioOverrides?: Partial<CliIo>,
-): Promise<CliRunResult> {
-  let capturedStdout = "";
-  let capturedStderr = "";
+function commandHelp({ summary, usage }: Command): readonly string[] {
+  return [summary, "", ...`Usage: bedstone ${usage}`.split("\n"), "", ...GLOBAL_HELP];
+}
 
-  const baseIo = createProcessIo(ioOverrides);
-  const io: CliIo = {
-    ...baseIo,
-    writeStdout(chunk: string) {
-      capturedStdout += chunk;
-      if (ioOverrides?.writeStdout || !ioOverrides) {
-        baseIo.writeStdout(chunk);
-      }
-    },
-    writeStderr(chunk: string) {
-      capturedStderr += chunk;
-      if (ioOverrides?.writeStderr || !ioOverrides) {
-        baseIo.writeStderr(chunk);
-      }
-    },
+interface Invocation {
+  readonly name: string;
+  readonly command: Command | undefined;
+  /** Every argument except the name of the command. */
+  readonly args: readonly string[];
+}
+
+/** Finds the command among the arguments. Global options may come before it. */
+function findCommand(argv: readonly string[]): Invocation {
+  let at = 0;
+  while (at < argv.length && argv[at]!.startsWith("-")) {
+    const name = argv[at]!.slice(2);
+    at += Object.hasOwn(GLOBALS, name) && GLOBALS[name as keyof typeof GLOBALS] === "text" ? 2 : 1;
+  }
+  const first = argv[at];
+  if (first === undefined) return { name: "", command: undefined, args: argv };
+  const canonical = Object.hasOwn(ALIASES, first) ? ALIASES[first]! : first;
+  const second = argv[at + 1];
+  const pair = `${canonical} ${second ?? ""}`;
+  const length = COMMANDS.has(pair) ? 2 : 1;
+  const name = length === 2 ? pair : canonical;
+  return { name, command: COMMANDS.get(name), args: argv.toSpliced(at, length) };
+}
+
+function usageError(message: string): Failure {
+  return { code: "CliError", message };
+}
+
+function unknownCommand(name: string): Failure {
+  const nested = [...COMMANDS.keys()].filter((known) => known.startsWith(`${name} `));
+  return usageError(nested.length > 0 ? `Use one of: ${nested.join(", ")}` : `Unknown command "${name}" (run \`bedstone --help\`)`);
+}
+
+/** Details of an error that help a person, one on each line. */
+function errorLines(error: Failure): readonly string[] {
+  const { code, message, ...details } = error;
+  const text = Object.entries(details).flatMap(([name, value]) => {
+    if (value === undefined || (Array.isArray(value) && value.length === 0)) return [];
+    return [`  ${name}: ${typeof value === "string" ? value : JSON.stringify(value)}`];
+  });
+  return [`Error [${code}]: ${message}`, ...text];
+}
+
+/** Runs one command and returns its exit code with everything it printed. */
+export async function runCli(argv: readonly string[], overrides: Partial<CliIo> = {}): Promise<CliRunResult> {
+  const io = createProcessIo(overrides);
+  const printed = { stdout: "", stderr: "" };
+  const stdout = (chunk: string): void => {
+    printed.stdout += chunk;
+    io.writeStdout(chunk);
+  };
+  // Anything that can hold signed or remote text passes through here, one line at a time.
+  const printLines = (lines: readonly string[], print: (chunk: string) => void): void => {
+    if (lines.length > 0) print(`${lines.map(escapeTerminalLine).join("\n")}\n`);
+  };
+  const stderr = (chunk: string): void => {
+    printed.stderr += chunk;
+    io.writeStderr(chunk);
+  };
+  const finish = (exitCode: number, json?: unknown): CliRunResult => ({ exitCode, ...printed, ...(json !== undefined ? { json } : {}) });
+  const printJson = (value: unknown, exitCode: number): CliRunResult => {
+    const canonical = canonicalizeJcs(value);
+    if (!canonical.ok) throw new Failed(canonical.error);
+    stdout(`${canonical.value}\n`);
+    return finish(exitCode, JSON.parse(canonical.value));
   };
 
-  const emitSuccess = (
-    jsonMode: boolean,
-    data: Record<string, unknown>,
-    human: string,
-    rawStdout?: string,
-  ): CliRunResult => {
-    if (jsonMode) {
-      const payload = { ok: true, ...data };
-      io.writeStdout(JSON.stringify(payload, null, 2) + "\n");
-      return {
-        exitCode: 0,
-        stdout: capturedStdout,
-        stderr: capturedStderr,
-        json: payload,
-      };
-    }
-    if (rawStdout !== undefined) {
-      io.writeStdout(rawStdout);
-    } else {
-      io.writeStdout(escapeTerminalText(human) + "\n");
-    }
-    return {
-      exitCode: 0,
-      stdout: capturedStdout,
-      stderr: capturedStderr,
-    };
+  let json = argv.includes("--json");
+  const succeed = ({ value, lines, raw, exitCode = 0 }: Output): CliRunResult => {
+    if (raw !== undefined) stdout(raw);
+    else if (json) return printJson(value, exitCode);
+    else printLines(lines, stdout);
+    return finish(exitCode);
+  };
+  const refuse = (error: Failure): CliRunResult => {
+    if (json) return printJson({ ok: false, error }, 1);
+    printLines(errorLines(error), stderr);
+    return finish(1);
   };
 
-  const emitError = (jsonMode: boolean, error: BedstoneError): CliRunResult => {
-    if (jsonMode) {
-      const payload = { ok: false, error };
-      io.writeStdout(JSON.stringify(payload, null, 2) + "\n");
-      return {
-        exitCode: 1,
-        stdout: capturedStdout,
-        stderr: capturedStderr,
-        json: payload,
-      };
-    }
-    io.writeStderr(formatBedstoneErrorHuman(error) + "\n");
-    return {
-      exitCode: 1,
-      stdout: capturedStdout,
-      stderr: capturedStderr,
-    };
-  };
-
-  const split = splitLeadingGlobals(argv, io);
-  const jsonMode = split.globals.json;
-
-  if (split.parseError) {
-    return emitError(jsonMode, split.parseError);
-  }
-
-  if (split.wantVersion) {
-    return emitSuccess(jsonMode, { version: CLI_VERSION }, CLI_VERSION);
-  }
-
-  if (split.wantHelp || !split.command || split.command === "help") {
-    return emitSuccess(
-      jsonMode,
-      {
-        version: CLI_VERSION,
-        commands: [
-          "init",
-          "verify",
-          "explain",
-          "inspect",
-          "log",
-          "diff",
-          "files",
-          "tickets",
-          "notes",
-          "alerts",
-          "stage",
-          "approve",
-          "promote",
-          "export",
-          "keygen",
-          "policy",
-          "delegate",
-        ],
-      },
-      HELP_TEXT,
-    );
-  }
-
-  if (split.rest.includes("--help") || split.rest.includes("-h")) {
-    return emitSuccess(
-      jsonMode,
-      { version: CLI_VERSION, command: split.command },
-      HELP_TEXT,
-    );
-  }
-
-  let res: CommandResult;
+  const { name, command, args } = findCommand(argv);
   try {
-    switch (split.command) {
-      case "init":
-        res = await runInitCommand(split.rest, split.globals, io);
-        break;
-      case "verify":
-        res = await runVerifyCommand(split.rest, split.globals, io);
-        break;
-      case "explain":
-        res = await runExplainCommand(split.rest, split.globals, io);
-        break;
-      case "inspect":
-        res = await runInspectCommand(split.rest, split.globals, io);
-        break;
-      case "log":
-        res = await runLogCommand(split.rest, split.globals, io);
-        break;
-      case "diff":
-        res = await runDiffCommand(split.rest, split.globals, io);
-        break;
-      case "files":
-        res = await runFilesCommand(split.rest, split.globals, io);
-        break;
-      case "tickets":
-        res = await runTicketsCommand(split.rest, split.globals, io);
-        break;
-      case "notes":
-        res = await runNotesCommand(split.rest, split.globals, io);
-        break;
-      case "alerts":
-        res = await runAlertsCommand(split.rest, split.globals, io);
-        break;
-      case "stage":
-        res = await runStageCommand(split.rest, split.globals, io);
-        break;
-      case "approve":
-        res = await runApproveCommand(split.rest, split.globals, io);
-        break;
-      case "promote":
-        res = await runPromoteCommand(split.rest, split.globals, io);
-        break;
-      case "export":
-        res = await runExportCommand(split.rest, split.globals, io);
-        break;
-      case "keygen":
-        res = await runKeygenCommand(split.rest, split.globals, io);
-        break;
-      case "policy":
-        res = await runPolicyCommand(split.rest, split.globals, io);
-        break;
-      case "delegate":
-        res = await runDelegateCommand(split.rest, split.globals, io);
-        break;
-      default:
-        return emitError(jsonMode, {
-          code: "InvalidManifest",
-          message: `Unknown command "${split.command}" (run "bedstone --help" for usage)`,
-        });
+    const parsed = parseOptions(args, { ...command?.options, ...GLOBALS });
+    if (!parsed.ok) return refuse(name !== "" && !command && name !== "help" ? unknownCommand(name) : parsed.error);
+    const { values, positionals } = parsed.value;
+    json = values.json;
+    if (values.version) return succeed({ value: { version: CLI_VERSION }, lines: [CLI_VERSION] });
+    if (command && values.help) {
+      return succeed({ value: { command: name, summary: command.summary, usage: command.usage }, lines: commandHelp(command) });
     }
-  } catch (e) {
-    return emitError(jsonMode, {
-      code: "InvalidManifest",
-      message: e instanceof Error ? e.message : String(e),
-    });
+    if (name === "" || name === "help" || values.help) {
+      return succeed({ value: { version: CLI_VERSION, commands: [...COMMANDS.keys()] }, lines: helpLines() });
+    }
+    if (!command) return refuse(unknownCommand(name));
+    const { bundle, remote, "expected-id": expectedId } = values;
+    if (bundle !== undefined && remote !== undefined) return refuse(usageError("--bundle and --remote exclude each other"));
+    const token = values.token ?? io.env["BEDSTONE_TOKEN"];
+    const globals: Globals = {
+      json,
+      dir: resolve(io.cwd, values.dir ?? "."),
+      verifyRemote: values["verify-remote"],
+      ...(bundle !== undefined ? { bundle } : {}),
+      ...(remote !== undefined ? { remote: { url: remote, ...(token ? { token } : {}) } } : {}),
+      ...(expectedId !== undefined ? { expectedId } : {}),
+    };
+    const context: Context = { io, globals, warn: (line) => printLines([line], stderr) };
+    const result = await command.run(context, values, positionals);
+    return result.ok ? succeed(result.value) : refuse(result.error);
+  } catch (cause) {
+    return refuse(cause instanceof Failed ? cause.error : usageError(reasonOf(cause)));
   }
-
-  if (!res.ok) {
-    return emitError(jsonMode, res.error);
-  }
-  return emitSuccess(jsonMode, res.value.data, res.value.human, res.value.rawStdout);
 }

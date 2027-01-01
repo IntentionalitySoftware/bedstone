@@ -1,405 +1,187 @@
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { runCli, type CliIo } from "../src/index.js";
+import { beforeEach, describe, expect, it } from "vitest";
+import { TestHost } from "./support/host.js";
+import { Workspace, type Appended } from "./support/workspace.js";
 
-const tempDirs: string[] = [];
-
-async function makeTempDir(prefix: string): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
-}
-
-function createOfflineIo(cwd: string, nowMs = 1767000000000): Partial<CliIo> {
-  let tick = nowMs;
-  return {
-    cwd,
-    env: {},
-    now: () => {
-      tick += 1000;
-      return tick;
-    },
-    fetch: (async () => {
-      throw new Error("UNEXPECTED NETWORK CALL");
-    }) as typeof globalThis.fetch,
-  };
-}
-
-afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
-    await rm(dir, { recursive: true, force: true });
-  }
+let work: Workspace;
+beforeEach(async () => {
+  work = await Workspace.create();
 });
 
-describe("@bedstone/cli command edge cases & human output", () => {
-  it("supports --help, --version, unknown command errors, and human-readable output", async () => {
-    const root = await makeTempDir("bedstone-cli-human-");
-    const io = createOfflineIo(root);
+/** Every command of §21.3, and the other commands and names that the CLI adds to them. */
+const COMMANDS = [
+  ...["keygen", "init", "policy show", "policy admit", "policy remove", "policy gate", "policy set", "policy apply", "policy check-source"],
+  ...["revoke", "delegate issue", "delegate list", "delegate revoke", "stage", "approve", "reject", "promote", "commit", "integrate", "record"],
+  ...["sign", "submit", "fingerprint", "timeline", "show", "files", "stages", "gates", "search", "diff", "changes", "blame", "explain", "log"],
+  ...["refs", "inspect", "export", "sync", "verify", "checkpoint", "health", "resources", "telemetry", "repos", "erase"],
+  ...["artifact", "bundle", "delegation issue", "revocation", "policy-match"],
+];
 
-    const help = await runCli(["--help"], io);
-    expect(help.exitCode).toBe(0);
-    expect(help.stdout).toContain("bedstone v");
-    expect(help.stdout).toContain("verify");
-
-    const version = await runCli(["--version", "--json"], io);
-    expect(version.exitCode).toBe(0);
-    expect(JSON.parse(version.stdout)).toEqual({ ok: true, version: "0.2.0" });
-
-    const unknownHuman = await runCli(["bogus-cmd"], io);
-    expect(unknownHuman.exitCode).toBe(1);
-    expect(unknownHuman.stderr).toContain("InvalidManifest");
-
-    const unknownJson = await runCli(["bogus-cmd", "--json"], io);
-    expect(unknownJson.exitCode).toBe(1);
-    expect(JSON.parse(unknownJson.stdout).error.code).toBe("InvalidManifest");
+describe("help and errors", () => {
+  it("prints its version and help for every command", async () => {
+    expect(await work.text(["--version"])).toBe("0.3.0\n");
+    expect(await work.json(["-V"])).toEqual({ version: "0.3.0" });
+    const help = await work.text(["--help"]);
+    for (const name of ["keygen", "policy check-source", "integrate", "sync", "fingerprint"]) expect(help).toContain(`  ${name} `);
+    expect(await work.text([])).toBe(help);
+    for (const name of COMMANDS) expect(await work.text([...name.split(" "), "--help"]), name).toContain("Usage: bedstone ");
   });
 
-  it("handles working directory diff, --remove file staging, expected-id mismatch, double init, and missing stage promote", async () => {
-    const root = await makeTempDir("bedstone-cli-edge-");
-    const repoDir = join(root, "repo");
-    await mkdir(repoDir, { recursive: true });
-    await writeFile(join(repoDir, "keep.txt"), "keep\n", "utf8");
-    await writeFile(join(repoDir, "drop.txt"), "drop\n", "utf8");
+  it("names what is wrong with a command line, as text and as JSON", async () => {
+    const unknown = await work.run(["bogus"]);
+    expect(unknown).toMatchObject({ exitCode: 1, stdout: "" });
+    expect(unknown.stderr).toContain('Error [CliError]: Unknown command "bogus"');
+    expect((await work.failure(["bogus", "--whatever"])).message).toContain("bogus");
+    expect((await work.failure(["policy"])).message).toContain("policy admit");
+    expect((await work.failure(["timeline", "--limit", "many"])).message).toContain("--limit takes an integer");
+    expect((await work.failure(["timeline", "--bundle", "a", "--remote", "b"])).message).toContain("exclude");
+    for (const removed of ["notes", "alerts", "tickets"]) expect((await work.failure([removed, "list"])).code).toBe("CliError");
+  });
 
-    const io = createOfflineIo(root);
+  it("says when there is no repository, when there already is one, and when an argument names nothing", async () => {
+    expect((await work.failure(["refs"])).message).toContain("bedstone init");
+    await work.json(["init"]);
+    expect((await work.failure(["init"])).message).toContain("already");
+    expect((await work.failure(["promote", "0".repeat(64)])).message).toContain("not a stage");
+    expect((await work.failure(["show", "0".repeat(64)])).code).toBe("NotFound");
+    expect((await work.failure(["verify", ".", "--expected-id", `bedstone:${"f".repeat(64)}`])).code).toBe("DigestMismatch");
+  });
 
-    // Human-readable init using repoDir itself as initial-dir
-    const init = await runCli(
-      ["init", "--dir", repoDir, "--initial-dir", repoDir],
-      io,
-    );
-    expect(init.exitCode).toBe(0);
-    expect(init.stdout).toContain("Initialized Bedstone repository bedstone:");
+  it("accepts global options before the command", async () => {
+    await work.json(["init", "--dir", "repo"]);
+    const before = await work.run(["--dir", "repo", "--json", "refs"]);
+    expect(before.stdout).toBe((await work.run(["refs", "--dir", "repo", "--json"])).stdout);
+    expect(before.exitCode).toBe(0);
+  });
+});
 
-    // Double init refused
-    const init2 = await runCli(["init", "--dir", repoDir, "--json"], io);
-    expect(init2.exitCode).toBe(1);
-    expect(JSON.parse(init2.stdout).error.code).toBe("InvalidManifest");
-
-    // Modify working directory and run bedstone diff (defaults to main -> workdir)
-    await writeFile(join(repoDir, "keep.txt"), "keep v2\n", "utf8");
-    await writeFile(join(repoDir, "added.txt"), "new\n", "utf8");
-    const wdDiff = await runCli(["diff", "--dir", repoDir, "--json"], io);
-    expect(wdDiff.exitCode).toBe(0);
-    const wdJson = JSON.parse(wdDiff.stdout);
-    expect(wdJson.diff.stats).toEqual({
-      added: 1,
-      removed: 0,
-      modified: 1,
-      unchanged: 1,
+describe("content from disk", () => {
+  it("compares with a working directory, stages a removal, and lists files with their bytes", async () => {
+    await work.write("keep.txt", "keep\n");
+    await work.write("drop.txt", "drop\n");
+    expect(await work.text(["init", "--initial-dir", "."])).toContain("Created repository bedstone:");
+    await work.write("keep.txt", "keep v2\n");
+    await work.write("added.txt", "new\n");
+    expect(await work.json(["diff", "--work-tree", ".", "ref:main"])).toMatchObject({
+      stats: { added: 1, modified: 1, deleted: 0, unchanged: 1 },
     });
+    const stage = await work.json<Appended>(["stage", "--remove", "drop.txt"]);
+    expect(await work.text(["diff", "ref:main", stage.digest])).toContain("  D drop.txt");
+    expect((await work.failure(["stage", "--remove", "absent.txt"])).message).toContain("absent.txt");
 
-    // Stage explicit removal of drop.txt
-    const stageRem = await runCli(
-      ["stage", "--dir", repoDir, "--remove", "drop.txt", "--stage-id", "rm-drop", "--json"],
-      io,
-    );
-    expect(stageRem.exitCode).toBe(0);
-    const remDigest: string = JSON.parse(stageRem.stdout).stageDigest;
-    expect(JSON.parse(stageRem.stdout).diff.removed[0].path).toBe("drop.txt");
-
-    // Single-argument stage diff: diff <stage_digest>
-    const singleDiff = await runCli(["diff", remDigest, "--dir", repoDir], io);
-    expect(singleDiff.exitCode).toBe(0);
-    expect(singleDiff.stdout).toContain("- drop.txt");
-
-    // Promote unknown stage digest -> BindingMismatch
-    const badPromo = await runCli(
-      ["promote", "0".repeat(64), "--dir", repoDir, "--json"],
-      io,
-    );
-    expect(badPromo.exitCode).toBe(1);
-    expect(JSON.parse(badPromo.stdout).error.code).toBe("BindingMismatch");
-
-    // Verify with wrong --expected-id -> DigestMismatch
-    const wrongId = await runCli(
-      ["verify", repoDir, "--expected-id", "bedstone:" + "f".repeat(64), "--json"],
-      io,
-    );
-    expect(wrongId.exitCode).toBe(1);
-    expect(JSON.parse(wrongId.stdout).error.code).toBe("DigestMismatch");
-
-    // Human-readable verify + inspect + log
-    const vHuman = await runCli(["verify", repoDir], io);
-    expect(vHuman.exitCode).toBe(0);
-    expect(vHuman.stdout).toContain("VERIFIED bedstone:");
-
-    const iHuman = await runCli(["inspect", repoDir], io);
-    expect(iHuman.exitCode).toBe(0);
-    expect(iHuman.stdout).toContain("Repository: bedstone:");
-
-    const lHuman = await runCli(["log", repoDir], io);
-    expect(lHuman.exitCode).toBe(0);
-    expect(lHuman.stdout).toContain("[stage]");
-    expect(lHuman.stdout).toContain("[inception]");
-
-    // Offline files listing with prefix and --inline
-    const fRes = await runCli(["files", "--dir", repoDir, "--prefix", "keep", "--inline", "--json"], io);
-    expect(fRes.exitCode).toBe(0);
-    const fJson = JSON.parse(fRes.stdout);
-    expect(fJson.count).toBe(1);
-    expect(fJson.entries[0].path).toBe("keep.txt");
-    expect(fJson.entries[0].encoding).toBe("utf8");
-    expect(fJson.entries[0].content).toBe("keep\n");
+    const listed = await work.json<{ files: { path: string; bytes: string }[] }>(["files", "--prefix", "keep.txt", "--inline", "100"]);
+    expect(listed.files).toMatchObject([{ path: "keep.txt", bytes: Buffer.from("keep\n").toString("base64url") }]);
+    expect(await work.text(["verify", "."])).toContain("VERIFIED bedstone:");
+    expect(await work.text(["inspect"])).toContain("repoId: bedstone:");
+    expect(await work.text(["timeline"])).toMatch(/ inception .*\n.* stage main by founder/);
   });
 
-  it("wires --remote inspect/log/diff/files/tickets/notes/alerts to lightweight v0.1 endpoints without fetching /bundle, while keeping verify strictly offline", async () => {
-    const root = await makeTempDir("bedstone-cli-remote-v01-");
-    const workdir = join(root, "workdir");
-    await mkdir(workdir, { recursive: true });
-    await writeFile(join(workdir, "SPEC.md"), "# Local modified\n", "utf8");
-    await writeFile(join(workdir, "new.md"), "added\n", "utf8");
-
-    const fakeDigestA = "a".repeat(64);
-    const fakeDigestB = "b".repeat(64);
-    const fakeBedstoneId = `bedstone:${fakeDigestA}`;
-    const calledPaths: string[] = [];
-
-    const mockFetch: typeof globalThis.fetch = (async (input, init) => {
-      const url = new URL(typeof input === "string" ? input : input.toString());
-      const headers = new Headers(init?.headers);
-      expect(headers.get("Authorization")).toBe("Bearer tok-v01");
-      calledPaths.push(`${url.pathname}${url.search}`);
-
-      if (url.pathname === "/repo/bundle") {
-        throw new Error("Should not download /bundle when v0.1 endpoints are available");
-      }
-
-      if (url.pathname === "/repo/refs") {
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            value: {
-              bedstoneId: fakeBedstoneId,
-              inceptionDigest: fakeDigestA,
-              rpId: "bedstone.dev",
-              allowedOrigins: ["https://bedstone.dev"],
-              refs: { main: fakeDigestB },
-              activePolicyDigest: fakeDigestA,
-              artifactCount: 4,
-              filesCountByRef: { main: 2 },
-              openStagesCount: 1,
-              ticketsCount: 1,
-              notesCount: 1,
-              alertsCount: 1,
-              approvalsCount: 0,
-            },
-          }),
-          {
-            status: 200,
-            headers: {
-              "content-type": "application/json",
-              etag: `"${fakeDigestA}:${"c".repeat(64)}"`,
-            },
-          },
-        );
-      }
-
-      if (url.pathname === "/repo/state" && url.searchParams.get("includeTrees") === "false") {
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            value: {
-              bedstoneId: fakeBedstoneId,
-              inceptionDigest: fakeDigestA,
-              rpId: "bedstone.dev",
-              allowedOrigins: ["https://bedstone.dev"],
-              refs: { main: fakeDigestB },
-              activePolicy: {
-                signers: {
-                  founder: {
-                    id: "founder",
-                    algorithm: "ed25519",
-                    public_key: "AAAA",
-                    roles: ["promoter"],
-                  },
-                },
-                promotionQuorum: { k: 1 },
-              },
-              activePolicyDigest: fakeDigestA,
-              policyByRef: {},
-              stages: {},
-              tickets: {
-                "T-1": {
-                  ticketId: "T-1",
-                  title: "Check ergonomics",
-                  status: "open",
-                  fields: {},
-                  linkedDigests: [],
-                  comments: [],
-                  deltas: [fakeDigestB],
-                  createdAt: 1000,
-                  updatedAt: 1000,
-                },
-              },
-              notes: [
-                {
-                  digest: fakeDigestB,
-                  policyRef: fakeDigestA,
-                  title: "Note 1",
-                  body: "Lightweight note",
-                  targetDigests: [],
-                  tags: ["v01"],
-                  authorIds: ["founder"],
-                  signedAt: 1000,
-                },
-              ],
-              alerts: {
-                [fakeDigestB]: {
-                  digest: fakeDigestB,
-                  policyRef: fakeDigestA,
-                  severity: "low",
-                  code: "INFO_CHECK",
-                  message: "All good",
-                  targetDigests: [fakeDigestA],
-                  resolved: false,
-                  authorIds: ["founder"],
-                  signedAt: 1000,
-                },
-              },
-              approvals: [],
-              artifactCount: 4,
-              pendingOutboxCount: 0,
-            },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-
-      if (url.pathname === "/repo/history") {
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            value: {
-              bedstoneId: fakeBedstoneId,
-              totalArtifacts: 4,
-              count: 1,
-              entries: [
-                {
-                  seq: 4,
-                  digest: fakeDigestB,
-                  kind: "promote",
-                  ref: "main",
-                  parents: [fakeDigestA],
-                  policyRef: fakeDigestA,
-                  signedAt: 2000,
-                  summary: "promote v2",
-                  message: "promote v2",
-                  signers: ["founder"],
-                },
-              ],
-              nextCursor: 4,
-            },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-
-      if (url.pathname === "/repo/diff") {
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            value: {
-              bedstoneId: fakeBedstoneId,
-              from: { label: "inception", kind: "artifact", digest: fakeDigestA },
-              to: { label: "main", kind: "ref", digest: fakeDigestB },
-              diff: {
-                added: [{ path: "docs/new.md", kind: "added", after: { sha256: "1".repeat(64), size: 12, mode: "100644" } }],
-                removed: [],
-                modified: [],
-                entries: [{ path: "docs/new.md", kind: "added", after: { sha256: "1".repeat(64), size: 12, mode: "100644" } }],
-                stats: { added: 1, removed: 0, modified: 0, unchanged: 1 },
-              },
-            },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-
-      if (url.pathname === "/repo/files") {
-        const inline = url.searchParams.get("inline") === "true";
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            value: {
-              bedstoneId: fakeBedstoneId,
-              ref: url.searchParams.get("ref") ?? "main",
-              prefix: url.searchParams.get("prefix") ?? "",
-              entries: [
-                {
-                  path: "SPEC.md",
-                  sha256: "2".repeat(64),
-                  size: 10,
-                  mode: "100644",
-                  ...(inline ? { storage: "inline", inline: true, encoding: "utf8", content: "# Remote\n" } : {}),
-                },
-              ],
-              count: 1,
-              inline,
-              inlineBytes: inline ? 9 : 0,
-              truncated: false,
-              nextCursor: null,
-            },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-
-      return new Response("not found", { status: 404 });
-    }) as typeof globalThis.fetch;
-
-    const remoteIo: Partial<CliIo> = {
-      cwd: root,
-      env: {},
-      now: () => 1767000000000,
-      fetch: mockFetch,
+  it("writes a delta when it is smaller, and the full tree for --full-tree or the first content of a ref", async () => {
+    for (let index = 0; index < 20; index++) await work.write(`seed/file-${index}.txt`, `${index}\n`);
+    await work.json(["init", "--initial-dir", "seed"]);
+    await work.write("one.txt", "one\n");
+    const form = async (...args: string[]): Promise<[unknown, boolean, boolean]> => {
+      const { digest, form } = await work.json<Appended>([...args, "--file", "one.txt"]);
+      const { manifest } = await work.json<{ manifest: object }>(["show", digest]);
+      return [form, "tree" in manifest, "treeDelta" in manifest];
     };
-    const remoteArgs = ["--remote", "https://do.bedstone.dev/repo", "--token", "tok-v01", "--json"];
+    expect(await form("stage")).toEqual(["treeDelta", false, true]);
+    expect(await form("stage", "--full-tree")).toEqual(["tree", true, false]);
+    expect(await form("stage", "--ref", "release")).toEqual(["tree", true, false]);
+    await work.json(["policy", "set", "--commit-roles", "draft=contributor"]);
+    expect(await form("commit", "--ref", "draft")).toEqual(["tree", true, false]);
+    await work.write("one.txt", "two\n");
+    expect(await form("commit", "--ref", "draft", "--delta")).toEqual(["treeDelta", false, true]);
+    expect((await work.failure(["stage", "--ref", "release", "--file", "one.txt", "--delta"])).message).toContain("first content");
 
-    const inspectRes = await runCli(["inspect", ...remoteArgs], remoteIo);
-    expect(inspectRes.exitCode).toBe(0);
-    expect(JSON.parse(inspectRes.stdout).counts.files).toBe(2);
+    const head = await work.json<{ files: object[] }>(["files", "--ref", "draft"]);
+    expect(head.files).toHaveLength(21);
+    await work.json(["verify", "."]);
+  });
 
-    const logRes = await runCli(["log", "--ref", "main", "--kind", "promote", "--limit", "1", ...remoteArgs], remoteIo);
-    expect(logRes.exitCode).toBe(0);
-    expect(JSON.parse(logRes.stdout).entries[0].digest).toBe(fakeDigestB);
+  it("appends to a log ref with commits and with a promoted stage", async () => {
+    await work.json(["init"]);
+    await work.json(["policy", "set", "--ref-mode", "events=log", "--commit-roles", "events=contributor"]);
+    await work.write("1.json", "1");
+    await work.write("2.json", "2");
+    await work.json(["commit", "--ref", "events", "--entry", "n=1.json"]);
+    const stage = await work.json<Appended>(["stage", "--ref", "events", "--entry", "2.json"]);
+    await work.json(["promote", stage.digest]);
+    const entries = await work.json<{ index: number; type?: string }[]>(["log", "--ref", "events"]);
+    expect(entries.map(({ index, type }) => [index, type])).toEqual([[0, "n"], [1, undefined]]);
+    expect((await work.failure(["commit", "--ref", "events", "--file", "1.json"])).message).toContain("log ref");
+    expect((await work.failure(["commit", "--entry", "1.json"])).message).toContain("tree ref");
+  });
+});
 
-    const diffRes = await runCli(["diff", fakeDigestA, "main", ...remoteArgs], remoteIo);
-    expect(diffRes.exitCode).toBe(0);
-    expect(JSON.parse(diffRes.stdout).diff.stats.added).toBe(1);
+describe("reads from a host", () => {
+  it("asks the route that answers each command and never downloads the bundle", async () => {
+    const host = new TestHost({ now: () => work.now, token: "tok", search: true });
+    work.fetch = host.fetch;
+    work.env = { BEDSTONE_TOKEN: "tok" };
+    const remote = ["--remote", host.url()];
+    const { digest } = await work.json<Appended>(["init", ...remote]);
+    const at = ["--as-of-ms", "1798700100000"];
+    const expected: readonly (readonly [readonly string[], string])[] = [
+      [["show", digest], `/artifacts/${digest}`],
+      [["refs"], "/refs"],
+      [["files", digest, "--prefix", "a/", "--inline", "10"], `/files?digest=${digest}&prefix=a&inline=10&limit=256`],
+      [["timeline", "--order", "desc", "--before-seq", "9", "--limit", "2"], "/timeline?beforeSeq=9&order=desc&limit=2"],
+      [["diff", digest, digest], `/diff?from=${digest}&to=${digest}`],
+      [["changes", digest, digest, "--max-changes", "3"], `/diff?from=${digest}&to=${digest}&content=true&maxChanges=3`],
+      [["blame", "--ref", "main", ""], "/blame?ref=main&path="],
+      [["explain", digest, ...at], `/explain?digest=${digest}&asOfMs=1798700100000`],
+      [["stages", "--target-ref", "main", ...at], "/stages?targetRef=main&asOfMs=1798700100000&limit=1000"],
+      [["fingerprint", "--at-seq", "1"], "/fingerprint?atSeq=1"],
+      [["search", "a b", "--kinds", "file"], "/search?q=a+b&ref=main&kinds=file&limit=20"],
+      [["resources"], "/resources"],
+      [["telemetry"], "/telemetry"],
+    ];
+    for (const [args, path] of expected) {
+      host.forget();
+      await work.json([...args, ...remote]);
+      expect(host.requests.map(({ url }) => url.href), args[0]).toEqual([`${host.url()}${path}`]);
+    }
+    expect(host.requests.every(({ authorization }) => authorization === "Bearer tok")).toBe(true);
+  });
 
-    const wdDiffRes = await runCli(["diff", "--dir", workdir, ...remoteArgs], remoteIo);
-    expect(wdDiffRes.exitCode).toBe(0);
-    expect(JSON.parse(wdDiffRes.stdout).diff.stats).toEqual({ added: 1, removed: 0, modified: 1, unchanged: 0 });
+  it("reads every page of a file list, by digest after the first page", async () => {
+    const host = new TestHost({ now: () => work.now });
+    work.fetch = host.fetch;
+    for (let index = 0; index < 300; index++) await work.write(`seed/${String(index).padStart(3, "0")}.txt`, String(index));
+    const { digest } = await work.json<Appended>(["init", "--initial-dir", "seed", "--remote", host.url()]);
+    host.forget();
+    const listed = await work.json<{ files: { path: string }[]; ref: string }>(["files", "--ref", "main", "--inline", "10", "--remote", host.url()]);
+    expect(listed.files).toHaveLength(300);
+    expect(listed).toMatchObject({ ref: "main", digest });
+    expect(listed).not.toHaveProperty("nextCursor");
+    expect(host.requests.map(({ url }) => [url.searchParams.get("ref"), url.searchParams.get("digest")])).toEqual([["main", null], [null, digest]]);
+  });
+});
 
-    const filesRes = await runCli(["files", "--prefix", "SPEC", "--inline", ...remoteArgs], remoteIo);
-    expect(filesRes.exitCode).toBe(0);
-    expect(JSON.parse(filesRes.stdout).entries[0].content).toBe("# Remote\n");
+describe("hosts", () => {
+  it("reports health, lists repositories, and erases one only with its full ID", async () => {
+    const host = new TestHost({ now: () => work.now });
+    work.fetch = host.fetch;
+    const first = await work.json<Appended>(["init", "--dir", "one", "--remote", host.url("one")]);
+    const second = await work.json<Appended>(["init", "--dir", "two", "--remote", host.url("two")]);
+    const remote = ["--remote", host.url("one")];
+    const everyType = { "ml-dsa-65": true, "ecdsa-p384": true, "ecdsa-p256": true, ed25519: true, "webauthn-es256": true };
+    for (const source of [[], remote]) {
+      expect(await work.json(["health", ...source])).toEqual({ status: "ok", protocolVersion: "0.3", crypto: { keyTypes: everyType } });
+    }
+    const ids = [first.repoId, second.repoId].sort();
+    const page = await work.json<{ repos: { repoId: string }[]; nextAfterRepoId: string }>(["repos", "--limit", "1", ...remote]);
+    expect(page.repos.map(({ repoId }) => repoId)).toEqual([ids[0]]);
+    const rest = await work.json<{ repos: { repoId: string }[] }>(["repos", "--after-repo-id", page.nextAfterRepoId, ...remote]);
+    expect(rest.repos.map(({ repoId }) => repoId)).toEqual([ids[1]]);
 
-    const ticketsRes = await runCli(["tickets", "list", ...remoteArgs], remoteIo);
-    expect(ticketsRes.exitCode).toBe(0);
-    expect(JSON.parse(ticketsRes.stdout).count).toBe(1);
-
-    const notesRes = await runCli(["notes", "list", ...remoteArgs], remoteIo);
-    expect(notesRes.exitCode).toBe(0);
-    expect(JSON.parse(notesRes.stdout).count).toBe(1);
-
-    const alertsRes = await runCli(["alerts", "list", "--open", ...remoteArgs], remoteIo);
-    expect(alertsRes.exitCode).toBe(0);
-    expect(JSON.parse(alertsRes.stdout).count).toBe(1);
-
-    // verify MUST still refuse --remote with zero network calls
-    const beforeVerifyCount = calledPaths.length;
-    const verifyRes = await runCli(["verify", ...remoteArgs], remoteIo);
-    expect(verifyRes.exitCode).toBe(1);
-    expect(calledPaths.length).toBe(beforeVerifyCount);
-    expect(calledPaths.some((p) => p.includes("/bundle"))).toBe(false);
-    expect(calledPaths.some((p) => p === "/repo/refs")).toBe(true);
-    expect(calledPaths.some((p) => p.startsWith("/repo/history?"))).toBe(true);
-    expect(calledPaths.some((p) => p.startsWith("/repo/diff?"))).toBe(true);
-    expect(calledPaths.some((p) => p.startsWith("/repo/files?"))).toBe(true);
+    host.forget();
+    expect((await work.failure(["erase", ...remote])).message).toContain("--confirm");
+    expect((await work.failure(["erase", "--confirm", first.repoId.slice(0, 20), ...remote])).code).toBe("CliError");
+    expect((await work.failure(["erase", "--confirm", first.repoId, "--expected-id", second.repoId, ...remote])).code).toBe("CliError");
+    expect(host.requests).toEqual([]);
+    expect((await work.failure(["erase", "--confirm", second.repoId, ...remote])).code).toBe("BindingMismatch");
+    expect(await work.json(["erase", "--confirm", first.repoId, ...remote])).toMatchObject({ repoId: first.repoId });
+    expect((await work.failure(["refs", ...remote])).code).toBe("RepositoryErased");
   });
 });

@@ -1,224 +1,72 @@
-import { spawnSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { spawnSync, type SpawnSyncReturns } from "node:child_process";
+import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
+import { T0, Workspace, type Appended } from "./support/workspace.js";
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const BIN_PATH = resolve(__dirname, "../dist/bin.js");
+const BIN = fileURLToPath(new URL("../dist/bin.js", import.meta.url));
+const RUNTIMES = ["node", "bun"] as const;
+type Runtime = (typeof RUNTIMES)[number];
 
-const tempDirs: string[] = [];
-
-async function makeTempDir(prefix: string): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
-}
-
-function runBin(
-  runtime: "node" | "bun",
-  args: string[],
-  options?: { cwd?: string; input?: string },
-) {
-  return spawnSync(runtime, [BIN_PATH, ...args], {
-    cwd: options?.cwd,
-    input: options?.input,
+function spawn(work: Workspace, runtime: Runtime, args: readonly string[], input?: string): SpawnSyncReturns<string> {
+  return spawnSync(runtime, [BIN, ...args], {
+    cwd: work.dir,
     encoding: "utf8",
-    maxBuffer: 10 * 1024 * 1024,
+    env: { ...process.env, NODE_NO_WARNINGS: "1" },
+    maxBuffer: 16 * 1024 * 1024,
+    ...(input !== undefined ? { input } : {}),
   });
 }
 
-afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
-    await rm(dir, { recursive: true, force: true });
-  }
-});
+function succeed<T = Appended>(work: Workspace, runtime: Runtime, args: readonly string[]): T {
+  const result = spawn(work, runtime, [...args, "--json"]);
+  expect(result.status, `${runtime} bedstone ${args.join(" ")}\n${result.stdout}${result.stderr}`).toBe(0);
+  return JSON.parse(result.stdout) as T;
+}
 
-describe("@bedstone/cli subprocess smoke & Node 24 / Bun 1.4.4 parity", () => {
-  it("invokes built dist/bin.js directly in Node 24 and Bun 1.4.4 with byte-identical --json output and digests", async () => {
-    const root = await makeTempDir("bedstone-cli-subproc-");
-    const repoDir = join(root, "repo");
-    const seedDir = join(root, "seed");
-    const stageDir = join(root, "stage");
-    await mkdir(repoDir, { recursive: true });
-    await mkdir(seedDir, { recursive: true });
-    await mkdir(stageDir, { recursive: true });
+describe("the built program, in Node and in Bun", () => {
+  it("writes one log from both runtimes and reads it with the same bytes and exit codes", async () => {
+    const work = await Workspace.create();
+    await work.write("seed/spec.md", "# v0\n");
+    await work.write("next/spec.md", "# v1\n");
+    await work.write("next/extra.txt", "extra\n");
+    let clock = T0;
+    const signedAt = (): readonly string[] => ["--signed-at", String((clock += 1000))];
+    // Each runtime signs with keys that the other one made.
+    succeed(work, "node", ["init", "--initial-dir", "seed", ...signedAt()]);
+    succeed(work, "bun", ["policy", "admit", "agent", "--roles", "stage,contributor", "--generate", "--hybrid-with", "ecdsa-p384", ...signedAt()]);
+    const stage = succeed(work, "node", ["stage", "--from", "next", "--key", "agent", ...signedAt()]);
+    succeed(work, "bun", ["promote", stage.digest, ...signedAt()]);
+    succeed(work, "node", ["record", "--topic", "note", "--payload", '{"body":"é \\u0000"}', "--key", "agent", ...signedAt()]);
+    succeed(work, "node", ["export", "--out", "node.ndjson"]);
+    succeed(work, "bun", ["export", "--out", "bun.ndjson"]);
+    const bundle = await readFile(work.path("node.ndjson"), "utf8");
+    expect(await readFile(work.path("bun.ndjson"), "utf8")).toBe(bundle);
 
-    await writeFile(join(seedDir, "spec.md"), "# SeedSpec v0\n", "utf8");
-    await writeFile(join(stageDir, "spec.md"), "# SeedSpec v1\n", "utf8");
-    await writeFile(join(stageDir, "extra.txt"), "extra file\n", "utf8");
-
-    // Build a full repo via the built Node 24 CLI binary
-    const init = runBin("node", [
-      "init",
-      "--dir",
-      repoDir,
-      "--rp-id",
-      "bedstone.dev",
-      "--key-id",
-      "founder",
-      "--initial-dir",
-      seedDir,
-      "--signed-at",
-      "1767000000000",
-      "--json",
-    ]);
-    expect(init.status).toBe(0);
-    const inceptionDigest = JSON.parse(init.stdout).inceptionDigest as string;
-
-    const admit = runBin("node", [
-      "policy",
-      "admit",
-      "--dir",
-      repoDir,
-      "--key-id",
-      "agent-1",
-      "--roles",
-      "stage,contributor,observer",
-      "--generate",
-      "--key",
-      "founder",
-      "--signed-at",
-      "1767000001000",
-      "--json",
-    ]);
-    expect(admit.status).toBe(0);
-
-    const stage = runBin("node", [
-      "stage",
-      "--dir",
-      repoDir,
-      "--from",
-      stageDir,
-      "--stage-id",
-      "s1",
-      "--summary",
-      "Subprocess stage",
-      "--key",
-      "agent-1",
-      "--signed-at",
-      "1767000002000",
-      "--json",
-    ]);
-    expect(stage.status).toBe(0);
-    const stageDigest = JSON.parse(stage.stdout).stageDigest as string;
-
-    expect(
-      runBin("node", [
-        "tickets",
-        "add",
-        "--dir",
-        repoDir,
-        "--id",
-        "T-1",
-        "--title",
-        "Check parity",
-        "--key",
-        "agent-1",
-        "--signed-at",
-        "1767000003000",
-        "--json",
-      ]).status,
-    ).toBe(0);
-
-    expect(
-      runBin("node", [
-        "notes",
-        "add",
-        "--dir",
-        repoDir,
-        "--body",
-        "Parity tech note",
-        "--key",
-        "agent-1",
-        "--signed-at",
-        "1767000004000",
-        "--json",
-      ]).status,
-    ).toBe(0);
-
-    expect(
-      runBin("node", [
-        "alerts",
-        "add",
-        "--dir",
-        repoDir,
-        "--severity",
-        "low",
-        "--code",
-        "PARITY_CHECK",
-        "--message",
-        "All good",
-        "--key",
-        "agent-1",
-        "--signed-at",
-        "1767000005000",
-        "--json",
-      ]).status,
-    ).toBe(0);
-
-    const promote = runBin("node", [
-      "promote",
-      stageDigest,
-      "--dir",
-      repoDir,
-      "--key",
-      "founder",
-      "--signed-at",
-      "1767000006000",
-      "--json",
-    ]);
-    expect(promote.status).toBe(0);
-
-    const bundlePath = join(root, "exported.ndjson");
-    const exp = runBin("node", [
-      "export",
-      "--dir",
-      repoDir,
-      "--out",
-      bundlePath,
-      "--json",
-    ]);
-    expect(exp.status).toBe(0);
-
-    // Compare Node 24 vs Bun 1.4.4 byte-for-byte across verify, inspect, log, diff, and stdin pipe
-    const commands: string[][] = [
-      ["verify", bundlePath, "--json"],
-      ["inspect", bundlePath, "--json"],
-      ["log", bundlePath, "--json"],
-      ["diff", inceptionDigest, "main", "--bundle", bundlePath, "--json"],
-      ["tickets", "list", "--bundle", bundlePath, "--json"],
-      ["notes", "list", "--bundle", bundlePath, "--json"],
-      ["alerts", "list", "--bundle", bundlePath, "--json"],
-    ];
-
-    for (const cmd of commands) {
-      const nodeRes = runBin("node", cmd);
-      const bunRes = runBin("bun", cmd);
-      expect(nodeRes.status).toBe(0);
-      expect(bunRes.status).toBe(0);
-      expect(bunRes.stdout).toBe(nodeRes.stdout);
-      expect(JSON.parse(nodeRes.stdout).ok).toBe(true);
+    const same = (args: readonly string[], status: number, input?: string): string => {
+      const [node, bun] = RUNTIMES.map((runtime) => spawn(work, runtime, args, input)) as [SpawnSyncReturns<string>, SpawnSyncReturns<string>];
+      expect(node.status, `${args.join(" ")}\n${node.stdout}${node.stderr}`).toBe(status);
+      expect([bun.status, bun.stdout, bun.stderr], args.join(" ")).toEqual([node.status, node.stdout, node.stderr]);
+      return node.stdout;
+    };
+    const from = ["--bundle", "node.ndjson"];
+    for (const args of [
+      ["verify", "node.ndjson"],
+      ["inspect", ...from],
+      ["timeline", ...from],
+      ["fingerprint", ...from],
+      ["files", "--ref", "main", "--inline", "100", ...from],
+      ["changes", stage.digest, "ref:main", ...from],
+      ["blame", "--ref", "main", "spec.md", ...from],
+      ["explain", stage.digest, "--as-of-ms", String(clock), ...from],
+      ["--help"],
+    ]) {
+      same(args, 0);
+      same([...args, "--json"], 0);
     }
-
-    // Stdin pipe: export raw -> verify - --json in both Node 24 and Bun
-    const rawBundle = await readFile(bundlePath, "utf8");
-    const nodePipe = runBin("node", ["verify", "-", "--json"], { input: rawBundle });
-    const bunPipe = runBin("bun", ["verify", "-", "--json"], { input: rawBundle });
-    expect(nodePipe.status).toBe(0);
-    expect(bunPipe.status).toBe(0);
-    expect(bunPipe.stdout).toBe(nodePipe.stdout);
-
-    // Tampered bundle produces identical non-zero exit & DigestMismatch JSON in both Node 24 and Bun
-    const tamperedPath = join(root, "tampered.ndjson");
-    await writeFile(tamperedPath, rawBundle.replace('"type":"artifact"', '"type":"artifact" '), "utf8");
-    const nodeBad = runBin("node", ["verify", tamperedPath, "--json"]);
-    const bunBad = runBin("bun", ["verify", tamperedPath, "--json"]);
-    expect(nodeBad.status).toBe(1);
-    expect(bunBad.status).toBe(1);
-    expect(bunBad.stdout).toBe(nodeBad.stdout);
-    expect(JSON.parse(nodeBad.stdout).error.code).toBe("DigestMismatch");
-  });
+    same(["verify", "-", "--json"], 0, bundle);
+    const spaced = same(["verify", "-", "--json"], 1, bundle.replace('"type":"artifact"', '"type":"artifact" '));
+    expect(JSON.parse(spaced)).toMatchObject({ ok: false });
+    same(["explain", "ref:main", "--unknown"], 1);
+  }, 60_000);
 });

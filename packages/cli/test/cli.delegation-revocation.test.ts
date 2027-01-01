@@ -1,348 +1,135 @@
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { runCli } from "../src/cli.js";
+import { readFile, stat, symlink } from "node:fs/promises";
+import { beforeEach, describe, expect, it } from "vitest";
+import { T0, Workspace, type Appended } from "./support/workspace.js";
 
-const dirs: string[] = [];
-
-async function makeTempDir(prefix: string): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  dirs.push(dir);
-  return dir;
-}
-
-afterEach(async () => {
-  while (dirs.length > 0) {
-    const dir = dirs.pop()!;
-    await rm(dir, { recursive: true, force: true });
-  }
+let work: Workspace;
+beforeEach(async () => {
+  work = await Workspace.create();
+  await work.write("src/hello.ts", "export const x = 1;\n");
+  await work.write("other/other.ts", "export const y = 1;\n");
+  await work.json(["init"]);
 });
 
-describe("@bedstone/cli Phase 2 E2E: delegated issuers & monotonic emergency revocation", () => {
-  it("runs policy admit --delegate-* -> delegate issue -> stage/notes/tickets/alerts --cert -> inspect/log --json -> policy quorum --emergency-revocation-* -> policy revoke (steward) -> offline verify", async () => {
-    const repoDir = await makeTempDir("bedstone-cli-phase2-");
-    const scratchDir = await makeTempDir("bedstone-cli-phase2-scratch-");
-    let clock = 1_750_000_000_000;
-    const io = {
-      cwd: repoDir,
-      env: {},
-      now: () => {
-        clock += 1_000;
-        return clock;
-      },
-    };
+const admitIssuer = (...args: string[]): Promise<Appended> =>
+  work.json<Appended>(["policy", "admit", "issuer", ...(args[0] === "--roles" ? [] : ["--roles", "promoter,contributor"]), "--generate", ...args]);
 
-    // Seed initial working directory files
-    await mkdir(join(repoDir, "src"), { recursive: true });
-    await mkdir(join(repoDir, "src2"), { recursive: true });
-    await writeFile(join(repoDir, "src/hello.ts"), "export const x = 1;\n");
-    await writeFile(join(repoDir, "src2/other.ts"), "export const y = 1;\n");
+interface Listed {
+  readonly delegations: readonly { readonly digest: string; readonly status: string; readonly delegateKeyId: string }[];
+}
 
-    // 1. init
-    const initRes = await runCli(
-      ["init", "--rp-id", "bedstone.test", "--allowed-origin", "https://bedstone.test", "--json"],
-      io,
-    );
-    expect(initRes.exitCode).toBe(0);
-
-    // 2. policy admit issuer with delegation authority
-    const admitIssuer = await runCli(
-      [
-        "policy",
-        "admit",
-        "--key-id",
-        "issuer-1",
-        "--roles",
-        "stage",
-        "--generate",
-        "--delegate-kinds",
-        "stage,note,ticket_delta,alert",
-        "--delegate-max-ttl-ms",
-        "3600000",
-        "--delegate-paths",
-        "src",
-        "--delegate-refs",
-        "main",
-        "--json",
-      ],
-      io,
-    );
-    expect(admitIssuer.exitCode).toBe(0);
-    const admitIssuerJson = admitIssuer.json as {
-      ok: boolean;
-      delegation: { allowedKinds: string[]; maxTtlMs: number; allowedPathPrefixes: string[]; allowedTargetRefs: string[] };
-    };
-    expect(admitIssuerJson.delegation.allowedKinds).toEqual([
-      "stage",
-      "note",
-      "ticket_delta",
-      "alert",
+describe("delegation", () => {
+  it("lets a generated key stage and record within its scope, and attributes what it signs", async () => {
+    await admitIssuer();
+    const issued = await work.json<Appended & { keyFile: string }>([
+      ...["delegate", "issue", "--delegate-id", "worker", "--generate", "--kinds", "stage,record", "--path-prefixes", "src"],
+      ...["--refs", "main", "--topics", "note", "--ttl-ms", "600000", "--claim", "job=build-42", "--claim", "env=ci", "--key", "issuer"],
     ]);
-    expect(admitIssuerJson.delegation.maxTtlMs).toBe(3600000);
-    expect(admitIssuerJson.delegation.allowedPathPrefixes).toEqual(["src"]);
-    expect(admitIssuerJson.delegation.allowedTargetRefs).toEqual(["main"]);
-
-    // 3. policy admit steward-1
-    const admitSteward = await runCli(
-      ["policy", "admit", "--key-id", "steward-1", "--roles", "steward", "--generate", "--json"],
-      io,
-    );
-    expect(admitSteward.exitCode).toBe(0);
-
-    // 4. policy quorum --emergency-revocation-k 1 --emergency-revocation-roles steward
-    const setEmerg = await runCli(
-      [
-        "policy",
-        "quorum",
-        "--emergency-revocation-k",
-        "1",
-        "--emergency-revocation-roles",
-        "steward",
-        "--json",
-      ],
-      io,
-    );
-    expect(setEmerg.exitCode).toBe(0);
-    const setEmergJson = setEmerg.json as {
-      policy: { emergencyRevocation: { k: number; roles: string[] } | null };
-    };
-    expect(setEmergJson.policy.emergencyRevocation).toEqual({
-      k: 1,
-      roles: ["steward"],
-    });
-
-    // 5. Refuse symlink --out on delegate issue
-    const symlinkTarget = join(scratchDir, "real-target.txt");
-    await writeFile(symlinkTarget, "do-not-clobber");
-    const symlinkOut = join(scratchDir, "cert-link.json");
-    await symlink(symlinkTarget, symlinkOut);
-    const symRes = await runCli(
-      [
-        "delegate",
-        "issue",
-        "--issuer",
-        "issuer-1",
-        "--delegate-id",
-        "ephem-sym",
-        "--delegate-key",
-        "keygen",
-        "--kinds",
-        "note",
-        "--ttl-ms",
-        "600000",
-        "--paths",
-        "src",
-        "--refs",
-        "main",
-        "--out",
-        symlinkOut,
-        "--json",
-      ],
-      io,
-    );
-    expect(symRes.exitCode).toBe(1);
-
-    // 6. Issue valid delegation certificate with keygen & claims
-    const certPath = join(scratchDir, "ephem-1.cert.json");
-    const issueRes = await runCli(
-      [
-        "delegate",
-        "issue",
-        "--issuer",
-        "issuer-1",
-        "--issuer-id",
-        "issuer-1",
-        "--delegate-id",
-        "ephem-1",
-        "--delegate-key",
-        "keygen",
-        "--kinds",
-        "stage,note,ticket_delta,alert",
-        "--ttl-ms",
-        "600000",
-        "--paths",
-        "src",
-        "--refs",
-        "main",
-        "--claim",
-        "job=build-42",
-        "--claim",
-        "env=ci",
-        "--out",
-        certPath,
-        "--json",
-      ],
-      io,
-    );
-    expect(issueRes.exitCode).toBe(0);
-    const issueJson = issueRes.json as {
-      certDigest: string;
-      delegateId: string;
-      delegateKeyPath: string;
-      claims: Record<string, string>;
-    };
-    expect(issueJson.delegateId).toBe("ephem-1");
-    expect(issueJson.claims).toEqual({ job: "build-42", env: "ci" });
-
-    // 7. Delegated stage within src/ -> succeeds
-    await writeFile(join(repoDir, "src/hello.ts"), "export const x = 2;\n");
-    const stageOk = await runCli(
-      [
-        "stage",
-        "--file",
-        "src/hello.ts",
-        "--target-ref",
-        "main",
-        "--summary",
-        "Delegated stage edit",
-        "--cert",
-        certPath,
-        "--json",
-      ],
-      io,
-    );
-    expect(stageOk.exitCode).toBe(0);
-    const stageOkJson = stageOk.json as {
-      stageDigest: string;
-      delegation: { issuerId: string; delegateId: string; certDigest: string; claims: Record<string, string> };
-    };
-    expect(stageOkJson.delegation).toEqual({
-      issuerId: "issuer-1",
-      delegateId: "ephem-1",
-      certDigest: issueJson.certDigest,
+    expect(issued).toMatchObject({ delegateKeyId: "worker", delegateProfile: "ml-dsa-65" });
+    expect((await stat(issued.keyFile)).mode & 0o777).toBe(0o600);
+    const { manifest } = await work.json<{ manifest: object }>(["show", issued.digest]);
+    expect(manifest).toMatchObject({
+      issuerKeyId: "issuer",
+      allowedKinds: ["stage", "record"],
+      allowedRefs: ["main"],
+      allowedPathPrefixes: ["src"],
+      allowedTopics: ["note"],
       claims: { job: "build-42", env: "ci" },
     });
 
-    // 8. Delegated stage touching sibling prefix src2/ -> rejected with InsufficientRole
-    await writeFile(join(repoDir, "src2/other.ts"), "export const y = 999;\n");
-    const stageSiblingFail = await runCli(
-      [
-        "stage",
-        "--file",
-        "src2/other.ts",
-        "--target-ref",
-        "main",
-        "--cert",
-        certPath,
-        "--json",
-      ],
-      io,
-    );
-    expect(stageSiblingFail.exitCode).toBe(1);
-    expect(
-      (stageSiblingFail.json as { error: { code: string } }).error.code,
-    ).toBe("InsufficientRole");
-
-    // 9. Delegated note, ticket_delta, alert via --cert
-    const noteRes = await runCli(
-      ["notes", "add", "--body", "Delegated CI note", "--cert", certPath, "--json"],
-      io,
-    );
-    expect(noteRes.exitCode).toBe(0);
-    expect(
-      (noteRes.json as { delegation: { issuerId: string } }).delegation.issuerId,
-    ).toBe("issuer-1");
-
-    const ticketRes = await runCli(
-      [
-        "tickets",
-        "add",
-        "T-42",
-        "--title",
-        "Delegated issue",
-        "--comment",
-        "Filed by ephem-1",
-        "--cert",
-        certPath,
-        "--json",
-      ],
-      io,
-    );
-    expect(ticketRes.exitCode).toBe(0);
-    expect(
-      (ticketRes.json as { ticket: { delegation: { delegateId: string } } }).ticket.delegation
-        .delegateId,
-    ).toBe("ephem-1");
-
-    const alertRes = await runCli(
-      [
-        "alerts",
-        "add",
-        "--severity",
-        "medium",
-        "--code",
-        "CHECK_WARN",
-        "--message",
-        "Delegated warning",
-        "--cert",
-        certPath,
-        "--json",
-      ],
-      io,
-    );
-    expect(alertRes.exitCode).toBe(0);
-    expect(
-      (alertRes.json as { alert: { delegation: { issuerId: string } } }).alert.delegation
-        .issuerId,
-    ).toBe("issuer-1");
-
-    // 10. Inspect & log --json surface delegation attribution and emergencyRevocation
-    const inspectRes = await runCli(["inspect", "--json"], io);
-    expect(inspectRes.exitCode).toBe(0);
-    const inspectJson = inspectRes.json as {
-      activePolicy: { emergencyRevocation: { k: number; roles: string[] } };
-      counts: { delegatedArtifacts: number };
-      delegations: Array<{ issuerId: string; delegateId: string; kind: string }>;
-    };
-    expect(inspectJson.activePolicy.emergencyRevocation).toEqual({
-      k: 1,
-      roles: ["steward"],
+    const under = ["--key", "worker", "--delegation", issued.digest.slice(0, 10)];
+    await work.write("src/hello.ts", "export const x = 2;\n");
+    const stage = await work.json<Appended>(["stage", "--file", "src/hello.ts", ...under]);
+    expect(await work.json(["explain", stage.digest])).toMatchObject({
+      subject: { authorKeyIds: ["worker"], delegation: { issuerKeyId: "issuer", delegateKeyId: "worker", claims: { job: "build-42", env: "ci" } } },
     });
-    expect(inspectJson.counts.delegatedArtifacts).toBe(4);
-    expect(inspectJson.delegations).toHaveLength(4);
+    await work.json(["record", "--topic", "note", "--payload", '{"body":"CI note"}', ...under]);
+    for (const outside of [
+      ["stage", "--file", "other/other.ts"],
+      ["stage", "--file", "src/hello.ts", "--ref", "release"],
+      ["record", "--topic", "alert"],
+    ]) {
+      expect((await work.failure([...outside, ...under])).code, outside.join(" ")).toBe("DelegationScopeExceeded");
+    }
+    expect((await work.failure(["stage", "--file", "src/hello.ts", "--key", "worker"])).code).toBe("InsufficientRole");
 
-    const logRes = await runCli(["log", "--json"], io);
-    expect(logRes.exitCode).toBe(0);
-    const logJson = logRes.json as {
-      entries: Array<{ kind: string; delegation?: { issuerId: string; delegateId: string } }>;
-    };
-    const delegatedLogEntries = logJson.entries.filter((e) => e.delegation !== undefined);
-    expect(delegatedLogEntries).toHaveLength(4);
+    const list = await work.json<Listed>(["delegate", "list"]);
+    expect(list.delegations).toMatchObject([{ digest: issued.digest, status: "active", delegateKeyId: "worker" }]);
+    const later = await work.json<Listed>(["delegation", "list", "--status", "expired", "--as-of-ms", String(work.now + 3_600_000)]);
+    expect(later.delegations).toHaveLength(1);
+    expect((await work.json<Listed>(["delegate", "list", "--issuer", "founder"])).delegations).toEqual([]);
 
-    // 11. Anti-lockout guard: steward-1 CANNOT revoke founder (promoter)
-    const revFounder = await runCli(
-      ["policy", "revoke", "founder", "--key", "steward-1", "--json"],
-      io,
-    );
-    expect(revFounder.exitCode).toBe(1);
-    expect((revFounder.json as { error: { code: string } }).error.code).toBe(
-      "InsufficientRole",
-    );
+    await work.json(["delegate", "revoke", issued.digest, "--key", "issuer"]);
+    expect((await work.failure(["stage", "--file", "src/hello.ts", ...under])).code).toBe("DelegationRevoked");
+    await work.json(["verify", "."]);
+  });
 
-    // 12. Steward-1 CAN emergency-revoke issuer-1 on default --ref policy!
-    const revIssuer = await runCli(
-      ["policy", "revoke", "issuer-1", "--key", "steward-1", "--json"],
-      io,
-    );
-    expect(revIssuer.exitCode).toBe(0);
+  it("takes the public half of a key made elsewhere, and never the private half", async () => {
+    await admitIssuer();
+    const key = await work.json<{ profile: string }>(["keygen", "worker", "--hybrid-with", "ecdsa-p384", "--out", "elsewhere/worker.json"]);
+    const issued = await work.json<Appended>(["delegate", "issue", "--delegate-id", "worker", "--delegate-key", "elsewhere/worker.json", "--key", "issuer"]);
+    expect(issued["delegateProfile"]).toBe(key.profile);
+    const { privateKey } = JSON.parse(await readFile(work.path("elsewhere/worker.json"), "utf8")) as { privateKey: string };
+    expect(await readFile(work.path(".bedstone/log.ndjson"), "utf8")).not.toContain(privateKey);
+    await work.json(["stage", "--file", "src/hello.ts", "--key", "elsewhere/worker.json", "--delegation", issued.digest]);
+  });
 
-    // 13. Post-revocation delegated note fails immediately with KeyRevoked
-    const postRevNote = await runCli(
-      ["notes", "add", "--body", "Post revocation", "--cert", certPath, "--json"],
-      io,
-    );
-    expect(postRevNote.exitCode).toBe(1);
-    expect((postRevNote.json as { error: { code: string } }).error.code).toBe(
-      "KeyRevoked",
-    );
+  it("refuses a delegate that is a policy key, a lifetime over the limit, and a window that is over", async () => {
+    await admitIssuer("--not-after", String(T0 + 120_000));
+    await work.json(["policy", "set", "--max-delegation-ttl-ms", "60000"]);
+    const issue = (id: string, ...args: string[]): readonly string[] => [
+      ...["delegate", "issue", "--delegate-id", id, "--generate", "--key", "issuer"],
+      ...args,
+    ];
+    expect((await work.failure(issue("founder", "--out", "f.json", "--ttl-ms", "1000"))).code).toBe("DelegationInvalid");
+    await expect(stat(work.path("f.json"))).rejects.toThrow();
+    expect((await work.failure(issue("long", "--ttl-ms", "60001"))).code).toBe("DelegationInvalid");
+    const short = await work.json<Appended>(issue("short", "--ttl-ms", "20000", "--max-stage-ttl-ms", "15000"));
+    const stage = ["stage", "--file", "src/hello.ts", "--key", "short", "--delegation", short.digest];
+    expect((await work.failure([...stage, "--ttl-ms", "15001"])).code).toBe("DelegationScopeExceeded");
+    await work.json([...stage, "--ttl-ms", "15000"]);
+    work.now += 30_000;
+    expect((await work.failure([...stage, "--ttl-ms", "15000"])).code).toBe("DelegationExpired");
+  });
 
-    // 14. Export bundle and verify completely offline -> passes!
-    const bundlePath = join(scratchDir, "phase2.ndjson");
-    const exportRes = await runCli(["export", "--out", bundlePath, "--json"], io);
-    expect(exportRes.exitCode).toBe(0);
+  it("never writes a generated key through a symlink", async () => {
+    await admitIssuer();
+    const target = await work.write("real-target.txt", "do-not-clobber");
+    await symlink(target, work.path("link.json"));
+    const args = ["delegate", "issue", "--delegate-id", "worker", "--generate", "--out", "link.json", "--key", "issuer"];
+    expect((await work.failure(args)).message).toContain("symlink");
+    expect(await readFile(target, "utf8")).toBe("do-not-clobber");
+    expect((await work.json<Listed>(["delegate", "list"])).delegations).toEqual([]);
+  });
+});
 
-    const verifyRes = await runCli(["verify", bundlePath, "--json"], io);
-    expect(verifyRes.exitCode).toBe(0);
+describe("revocation", () => {
+  it("lets a steward revoke a key in an emergency, with every delegation that key issued", async () => {
+    await admitIssuer("--roles", "contributor");
+    await work.json(["policy", "admit", "steward-1", "--roles", "steward", "--generate"]);
+    await work.json(["policy", "admit", "promoter-2", "--roles", "promoter", "--generate"]);
+    await work.json(["policy", "set", "--emergency-k", "1", "--emergency-roles", "steward", "--kind-roles", "delegation=contributor"]);
+    const issued = await work.json<Appended>(["delegate", "issue", "--delegate-id", "worker", "--generate", "--kinds", "record", "--key", "issuer"]);
+    const note = ["record", "--topic", "note", "--key", "worker", "--delegation", issued.digest];
+    await work.json(note);
+
+    // An emergency quorum cannot remove a key that can change the policy.
+    expect((await work.failure(["revoke", "--key-ids", "promoter-2", "--key", "steward-1"])).code).toBe("InsufficientRole");
+    const revoked = await work.json<Appended>(["revocation", "--key-ids", "issuer", "--reason", "Leaked", "--key", "steward-1"]);
+    expect(await work.json(["explain", revoked.digest])).toMatchObject({
+      subject: { kind: "revocation" },
+      details: { keyIds: ["issuer"], cascadedDelegations: [issued.digest] },
+    });
+    expect((await work.failure(note)).code).toBe("DelegationRevoked");
+    expect((await work.json<Listed>(["delegate", "list"])).delegations[0]!.status).toBe("revoked");
+    expect((await work.failure(["record", "--topic", "note", "--key", "issuer"])).code).toBe("KeyRevoked");
+    await work.json(["export", "--out", "log.ndjson"]);
+    await work.json(["verify", "log.ndjson"]);
+  });
+
+  it("refuses a revocation that would leave nobody to govern", async () => {
+    await work.json(["policy", "admit", "steward-1", "--roles", "steward", "--generate"]);
+    await work.json(["policy", "set", "--emergency-k", "1", "--emergency-roles", "steward"]);
+    const lockout = await work.failure(["revoke", "--key-ids", "founder", "--key", "steward-1"]);
+    expect(lockout).toMatchObject({ code: "QuorumNotMet", reason: "lockout" });
   });
 });
