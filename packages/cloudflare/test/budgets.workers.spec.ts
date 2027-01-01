@@ -162,12 +162,17 @@ describe("the host", () => {
       answerOf(await SELF.fetch(ORIGIN + path, claims ? { headers: { authorization: `Bearer ${await token(claims)}` } } : {}));
     const before = (await ask("/resources", { repoKey: "contract" })).value;
     expect(before.usage).toEqual({ storageBytes: 0, openStages: 0, pendingOutboxEvents: 0, capacityBand: "normal" });
-    // Before the repository exists its own route says the same, and to the same tokens.
-    const early = await client.get("/resources");
-    expect([early.status, early.value]).toEqual([200, before]);
-    expect([(await client.as({ refs: ["main"] }).get("/resources")).value, (await client.get("/resources?x=1")).code]).toEqual([before, "InvalidManifest"]);
+    expect([(await ask("/resources", { repoKey: "contract", refs: ["main"] })).value, (await ask("/resources?x=1", { repoKey: "contract" })).code]).toEqual([before, "InvalidManifest"]);
+    // Under its own name a repository that does not exist is NotFound on every route, this one included (§21.9), and
+    // asking writes nothing into the object that would hold it.
+    const tables = (): Promise<unknown[]> => client.inside((_, state) => state.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\'").toArray());
+    for (const path of ["/resources", "/resources?x=1", "/state", "/telemetry"]) {
+      const early = await client.as({ scopes: ["read", "telemetry"] }).get(path);
+      expect([path, early.status, early.code]).toEqual([path, 404, "NotFound"]);
+    }
     expect((await client.as({ scopes: ["stage"] }).get("/resources")).code).toBe("Forbidden");
-    expect((await client.get("/state")).code).toBe("NotFound");
+    expect(await tables()).toEqual([]);
+    expect((await ask("/resources", { repoKey: "contract" })).value).toEqual(before);
     await client.follow(log);
     await log.stage();
     await client.follow(log, 1);

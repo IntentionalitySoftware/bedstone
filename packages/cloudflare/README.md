@@ -71,7 +71,7 @@ wrangler secret put BEDSTONE_TOKEN_HMAC_SECRET
 
 A repository lives under `/repos/{repo}/`. `{repo}` is its `RepoId`, or an alias that matches `^[a-z0-9][a-z0-9-]{0,62}$`. A repository created under an alias answers to its `RepoId` too, for tokens and for paths. The host holds each repository once: creating it again under another name is refused with `DuplicateArtifact` (409).
 
-To create one, upload the blobs of the inception artifact with `PUT /blobs`, then send the artifact to `POST /inception`. Uploads work before the repository exists, and so does `GET /resources`, which then reports that nothing is used.
+To create one, upload the blobs of the inception artifact with `PUT /blobs`, then send the artifact to `POST /inception`. Uploads work before the repository exists. So does `GET /resources` at the root of the host, which then reports that nothing is used; under `/repos/{repo}/` it is `NotFound` (404) until the repository exists.
 
 ## Access tokens
 

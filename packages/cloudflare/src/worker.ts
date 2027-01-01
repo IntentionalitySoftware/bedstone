@@ -7,6 +7,7 @@ import { HostConfigError, rateLimited, resolveLimits } from "./resources.js";
 import { bearerToken, isRepoId, isRepoKey, unauthorized, verifyToken, type TokenClaims } from "./tokens.js";
 import {
   ADDRESS_HEADER,
+  describeHost,
   EDGE_KEY_HEADER,
   EDGE_LOOKUP_HEADER,
   EDGE_SIZE_HEADER,
@@ -64,13 +65,17 @@ async function getRepos(request: Request, env: BedstoneEnv, url: URL): Promise<R
 
 /**
  * What the host can do, with the usage of the repository that the token is for. Until that exists, nothing is used, and
- * the Durable Object says so under this route and under the one of the repository alike.
+ * this route says so (§21.9). Under `/repos/{repo}/` a repository that does not exist is `NotFound` on every route.
  */
 async function getResources(request: Request, env: BedstoneEnv, url: URL): Promise<Response> {
   const claims = await authenticate(request, env);
   requireScope(claims, "read");
   new Query(url, []);
-  return openRepository(env, claims).fetch(new Request(`${url.origin}/resources`, { headers: internalHeaders(request) }));
+  const held = await openRepository(env, claims).fetch(new Request(`${url.origin}/resources`, { headers: internalHeaders(request) }));
+  if (held.status !== 404) return held;
+  await held.body?.cancel();
+  const usage = { storageBytes: 0, openStages: 0, pendingOutboxEvents: 0, capacityBand: "normal" };
+  return valueResponse({ ...describeHost(env, await supportedKeyTypes(), resolveLimits(env.BEDSTONE_RESOURCE_LIMITS)), usage });
 }
 
 /** The headers of a request, without those that only the host itself may set. */

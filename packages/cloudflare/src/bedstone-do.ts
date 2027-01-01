@@ -451,12 +451,6 @@ export class BedstoneDO implements DurableObject {
     const { claims } = caller;
     requireScope(claims, route === "/telemetry" ? "telemetry" : "read");
     if (route === "/telemetry") requireUnconfined(claims);
-    // What the host can do is no secret of a repository, and a client asks before it creates one. Nothing is used yet.
-    if (route === "/resources" && !this.repository && !this.erased) {
-      new Query(url, []);
-      const usage = { storageBytes: 0, openStages: 0, pendingOutboxEvents: 0, capacityBand: "normal" };
-      return valueResponse({ ...describeHost(this.env, await this.supportedKeyTypes(), this.limits), usage });
-    }
     this.requirePresent();
     const nowMs = Date.now();
     this.charge("reads", 1, this.limits.repoMaxRequestsPerWindow, "Reading this repository");

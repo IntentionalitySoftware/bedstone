@@ -126,9 +126,17 @@ try {
     check(`bedstone ${args.join(" ")}`, printed[1], printed[0]);
     return printed[0];
   }
-  /** What both hosts say they can do. How many bytes a database has is its own matter, and so are the budgets of a host. */
-  async function resources(when) {
-    const [a, b] = [await worker.http("GET", "/resources"), await actor.http("GET", "/resources")];
+  /**
+   * What both hosts say they can do. How many bytes a database has is its own matter, and so are the budgets of a host.
+   * Until a repository exists, a host for many answers for it at its root, and a host for one at the only root it has (§21.9).
+   */
+  async function resources(when, { atRoot = false } = {}) {
+    const ofWorker = async () => {
+      if (!atRoot) return worker.http("GET", "/resources");
+      const response = await fetch(`${worker.host.origin}/resources`, { headers: { authorization: `Bearer ${worker.writer}` } });
+      return { status: response.status, body: await response.json() };
+    };
+    const [a, b] = [await ofWorker(), await actor.http("GET", "/resources")];
     const told = ({ status, body }) => ({
       status,
       members: Object.keys(body.value ?? body).sort(),
@@ -138,12 +146,14 @@ try {
     check(`GET /resources ${when}`, told(b), told(a));
     return told(a);
   }
-  check("the usage before the repository exists", (await resources("before the repository exists")).usage, {
+  check("the usage before the repository exists", (await resources("before the repository exists", { atRoot: true })).usage, {
     storageBytes: 0,
     openStages: 0,
     pendingOutboxEvents: 0,
     capacityBand: "normal",
   });
+  const unborn = await worker.http("GET", "/resources");
+  check("GET /repos/{repo}/resources of the Worker before the repository exists", [unborn.status, unborn.body.error?.code], [404, "NotFound"]);
 
   let clock = Date.now() - 120_000;
   const write = async (...args) => (await both([...args, "--signed-at", String((clock += 1000))])).digest;

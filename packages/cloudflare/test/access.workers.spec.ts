@@ -209,6 +209,31 @@ describe("access tokens", () => {
     expect((await both.submit(fromInception)).code).toBe("ok");
   });
 
+  it("lets a token that names paths and no refs write where the head of main is still the inception artifact", async () => {
+    const log = await newLog({ files: { "docs/a.md": "a\n", "src/b.ts": "b\n" } });
+    const inception = log.heads.main;
+    const client = new Client("paths-only");
+    await client.follow(log);
+    // Without refs every ref is listed, main among them, so the tree of the inception artifact is one it may change.
+    const byPath = client.as({ pathPrefixes: ["docs"] });
+    const stage = async (body: object): Promise<Loose> => log.make("stage", await log.stageBody(body), { by: "builder" });
+    const inside = await stage({ delta: { set: { "docs/new.md": "n\n" } } });
+    const outside = await stage({ delta: { set: { "src/new.ts": "n\n" } } });
+    const branch = await stage({ ref: "side", files: { "docs/a.md": "a\n", "src/b.ts": "b\n", "docs/side.md": "s\n" }, base: inception });
+    const commit: Loose = await log.make("commit", await log.commitBody({ delta: { set: { "docs/committed.md": "c\n" } } }));
+    for (const made of [inside, outside, branch, commit]) expect([made.artifact.baseCommit ?? made.artifact.parents[0]]).toEqual([inception]);
+    await client.uploadAll(log);
+
+    const refused = await byPath.submit(outside);
+    expect([refused.status, refused.code]).toEqual([403, "Forbidden"]);
+    expect((await byPath.submit(inside)).code).toBe("ok");
+    expect((await byPath.submit(branch)).code).toBe("ok");
+    log.add(inside);
+    const promotion: Loose = await log.make("promote", await log.promoteBody(inside.digest));
+    expect((await byPath.submit(promotion)).code).toBe("ok");
+    expect((await byPath.submit(commit)).code).not.toBe("Forbidden");
+  });
+
   it("takes the blobs of an inception before the repository exists, from a token for that name alone", async () => {
     for (const isAlias of [true, false]) {
       const log = await newLog({ files: { "a.txt": "a\n", "big.bin": "b".repeat(300_000) } });
