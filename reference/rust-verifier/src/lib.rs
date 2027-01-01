@@ -1,23 +1,32 @@
-//! Independent reference verifier for the Bedstone v0.2 protocol.
+//! Independent reference verifier for the Bedstone v0.3 protocol, written from `specs/v0.3.md`.
+//! Section numbers in comments refer to that document.
 
 pub mod bundle;
+mod changes;
 pub mod checkpoint;
-pub mod diff;
-pub mod digest;
+pub mod crypto;
 pub mod error;
 pub mod explain;
+pub mod fields;
 pub mod gates;
+pub mod history;
 pub mod jcs;
-mod json_inspect;
-pub mod keys;
+pub mod json;
 pub mod manifest;
-pub mod signature;
+pub mod policy;
 pub mod state;
+pub mod timeline;
 pub mod vector;
+pub mod verify;
+pub mod webauthn;
 
-pub use bundle::Bundle;
-pub use checkpoint::{verify_checkpoint, verify_state_extends_pin};
-pub use error::{Code, Error, Result};
-pub use explain::{ExplainInput, explain};
+pub use bundle::{Bundle, Replica, apply_delta, verify_bundle};
+pub use checkpoint::verify_checkpoint;
+pub use error::{Class, Code, Error, Result};
+pub use explain::explain;
 pub use gates::evaluate_stage_gates;
-pub use state::{Mode, State, verify_repository};
+pub use history::{blame, diff};
+pub use manifest::Manifest;
+pub use state::State;
+pub use timeline::timeline;
+pub use verify::{verify_candidate, verify_repository};
