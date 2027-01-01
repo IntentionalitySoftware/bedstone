@@ -1,4 +1,4 @@
-import { integer, object, oneOf } from "./checks.js";
+import { defined, integer, object, oneOf } from "./checks.js";
 import { err, invalid, ok, type Result } from "./errors.js";
 import { digest, keyId, opaque, refName, repoId, symbol } from "./grammar.js";
 import { attributionOf, authorKeyIds, type RepositoryState, type VerifiedEntry } from "./state.js";
@@ -129,7 +129,7 @@ function namesExternal(artifact: Artifact, wanted: NonNullable<TimelineFilter["e
 
 /** One ordered, filterable view over every artifact in the log (§17). */
 export function timeline(state: RepositoryState, filter: TimelineFilter = {}): Result<Timeline> {
-  const malformed = filterShape(filter, "filter");
+  const malformed = filterShape(defined(filter), "filter");
   if (malformed) return err(invalid(malformed.message, malformed.path));
   const { ref, kind, topic, series, authorKeyId, targetDigest, externalTarget, limit = DEFAULT_LIMIT } = filter;
   const { sinceSeq = 0, beforeSeq = Number.POSITIVE_INFINITY, order = "asc" } = filter;

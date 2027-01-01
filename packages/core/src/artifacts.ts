@@ -13,7 +13,7 @@ import {
   type Members,
   type Problem,
 } from "./checks.js";
-import { canonicalizeJcs, compareCodeUnits, digestJson, digestSigned, utf8Decode, utf8Encode } from "./encoding.js";
+import { canonicalizeJcs, compareCodeUnits, digestJson, digestSigned, utf8Decode, utf8Encode, utf8LengthUpTo } from "./encoding.js";
 import { err, invalid, ok, type PlainError, type Result } from "./errors.js";
 import {
   LIMITS,
@@ -171,7 +171,7 @@ const treeContent = (required: Readonly<Record<string, Check>>, optional: Readon
   all(
     object({ ...required, refMode: mode("tree"), treeDigest: digest }, { ...optional, tree, treeDelta }),
     (value, path) =>
-      Object.hasOwn(value as Members, "tree") === Object.hasOwn(value as Members, "treeDelta")
+      ((value as Members)["tree"] === undefined) === ((value as Members)["treeDelta"] === undefined)
         ? problem(path, "Exactly one of tree and treeDelta is present")
         : undefined,
   );
@@ -426,10 +426,15 @@ export function checkPin(value: unknown): PlainError | undefined {
 export type JsonInput = string | Uint8Array | object;
 
 /**
- * Steps 1 and 2 of §7.3. Text must already be canonical. A parsed value is copied through its
+ * Steps 0 to 2 of §7.3. Text must already be canonical. A parsed value is copied through its
  * canonical form, so nothing the caller does to it later can change what was verified.
  */
-export function decodeCanonical(input: JsonInput): Result<{ value: unknown; bytes: number }> {
+export function decodeCanonical(
+  input: JsonInput,
+  maxBytes: number = LIMITS.manifestBytes,
+): Result<{ value: unknown; bytes: number }> {
+  const size = typeof input === "string" ? utf8LengthUpTo(input, maxBytes) : input instanceof Uint8Array ? input.length : 0;
+  if (size > maxBytes) return err(tooLarge(maxBytes));
   let source: string;
   if (typeof input === "string") {
     source = input;
@@ -441,6 +446,7 @@ export function decodeCanonical(input: JsonInput): Result<{ value: unknown; byte
     const canonical = canonicalizeJcs(input);
     if (!canonical.ok) return canonical;
     source = canonical.value;
+    if (utf8LengthUpTo(source, maxBytes) > maxBytes) return err(tooLarge(maxBytes));
   }
   const parsed = parseStrictJson(source);
   if (!parsed.ok) return parsed;
@@ -450,6 +456,10 @@ export function decodeCanonical(input: JsonInput): Result<{ value: unknown; byte
     return err({ code: "DigestMismatch", message: "The text is not in canonical form" });
   }
   return ok({ value: parsed.value, bytes: utf8Encode(source).length });
+}
+
+function tooLarge(maxBytes: number): PlainError {
+  return invalid(`A manifest or a checkpoint is at most ${maxBytes} bytes`);
 }
 
 export interface DecodedArtifact {
@@ -484,9 +494,9 @@ export async function decodeArtifactValue(
   bytes: number,
   expectedDigest?: string,
 ): Promise<Result<DecodedArtifact>> {
+  if (bytes > LIMITS.manifestBytes) return err(tooLarge(LIMITS.manifestBytes));
   const problemFound = checkArtifact(value);
   if (problemFound) return err(problemFound);
-  if (bytes > LIMITS.manifestBytes) return err(invalid(`A manifest is at most ${LIMITS.manifestBytes} bytes`));
   const artifact = value as Artifact;
   const embedded = await checkEmbeddedDigests(artifact);
   if (!embedded.ok) return embedded;
@@ -497,10 +507,22 @@ export async function decodeArtifactValue(
     : ok({ digest: actual.value, artifact });
 }
 
+/**
+ * Whether a value that has a canonical form also has a member set to undefined, which that form
+ * leaves out. Such a value is checked as it was given too, so that a member the protocol does not
+ * define is refused and not dropped.
+ */
+function hasUndefinedMember(value: unknown): boolean {
+  if (typeof value !== "object" || value === null || value instanceof Uint8Array) return false;
+  return Object.values(value).some((member) => member === undefined || hasUndefinedMember(member));
+}
+
 /** Decodes an artifact and applies every check that needs the artifact alone (§7.3). */
 export async function decodeArtifact(input: JsonInput, expectedDigest?: string): Promise<Result<DecodedArtifact>> {
   const decoded = decodeCanonical(input);
-  return decoded.ok ? decodeArtifactValue(decoded.value.value, decoded.value.bytes, expectedDigest) : decoded;
+  if (!decoded.ok) return decoded;
+  const excess = hasUndefinedMember(input) ? checkArtifact(input) : undefined;
+  return excess ? err(excess) : decodeArtifactValue(decoded.value.value, decoded.value.bytes, expectedDigest);
 }
 
 /** The schema of a checkpoint and its digest, on a value that is already known to be canonical. */
@@ -509,9 +531,9 @@ export async function decodeCheckpointValue(
   bytes: number,
   expectedDigest?: string,
 ): Promise<Result<DecodedCheckpoint>> {
+  if (bytes > LIMITS.manifestBytes) return err(tooLarge(LIMITS.manifestBytes));
   const found = checkpointShape(value, "$");
   if (found) return err(rejected(found));
-  if (bytes > LIMITS.manifestBytes) return err(invalid(`A checkpoint is at most ${LIMITS.manifestBytes} bytes`));
   const checkpoint = value as Checkpoint;
   const actual = await digestSigned(checkpoint);
   if (!actual.ok) return actual;
@@ -523,7 +545,9 @@ export async function decodeCheckpointValue(
 /** Decodes a checkpoint (§15.2 step 1) and computes its digest. */
 export async function decodeCheckpoint(input: JsonInput, expectedDigest?: string): Promise<Result<DecodedCheckpoint>> {
   const decoded = decodeCanonical(input);
-  return decoded.ok ? decodeCheckpointValue(decoded.value.value, decoded.value.bytes, expectedDigest) : decoded;
+  if (!decoded.ok) return decoded;
+  const excess = hasUndefinedMember(input) ? checkpointShape(input, "$") : undefined;
+  return excess ? err(rejected(excess)) : decodeCheckpointValue(decoded.value.value, decoded.value.bytes, expectedDigest);
 }
 
 /** The blobs an artifact names (§7.9), each with its declared size. A blob can appear more than once. */

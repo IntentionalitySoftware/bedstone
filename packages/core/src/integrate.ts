@@ -2,6 +2,8 @@ import { diffTrees, type TreeChanges } from "./diff.js";
 import { setMember } from "./strict-json.js";
 import { digestJson } from "./encoding.js";
 import { err, invalid, ok, type PlainError, type Result } from "./errors.js";
+import { LIMITS, digest, longText, timestamp } from "./grammar.js";
+import { integer, list, object } from "./checks.js";
 import { authorKeyIds, entryOf, isTreeArtifact, notFound, treeOf, type ContentArtifact, type RepositoryState } from "./state.js";
 import { PROTOCOL_VERSION, type BlobSource, type FileEntry, type FileTree, type TreeStageArtifact } from "./types.js";
 
@@ -66,6 +68,29 @@ function treeHead(
     : err({ code: "RefModeMismatch", message: "A log ref needs no integration", ref });
 }
 
+const sourcesShape = list(digest, { min: 1, max: LIMITS.sourceStages });
+const draftShape = object({ signedAt: timestamp, summary: longText }, { ttlMs: integer(1, LIMITS.durationMs) });
+
+/** The stages at these digests, which are distinct, 1 to 64, and all for `ref`. */
+function sourceStagesOf(
+  state: RepositoryState,
+  ref: string,
+  stageDigests: readonly string[],
+): Result<readonly TreeStageArtifact[], PlainError> {
+  const malformed = sourcesShape(stageDigests, "sourceStages");
+  if (malformed) return err(invalid(malformed.message, malformed.path));
+  const stages: TreeStageArtifact[] = [];
+  for (const stageDigest of stageDigests) {
+    if (!state.getEntry(stageDigest)) return err(notFound(`No artifact ${stageDigest}`));
+    const stage = entryOf(state, stageDigest, "stage")?.artifact;
+    if (stage?.targetRef !== ref) {
+      return err({ code: "BindingMismatch", message: `${stageDigest} is not a stage for ${ref}` });
+    }
+    stages.push(stage as TreeStageArtifact);
+  }
+  return ok(stages);
+}
+
 /** Gathers what an integrator needs from a verified state. */
 export function buildIntegrateInput(
   state: RepositoryState,
@@ -75,38 +100,43 @@ export function buildIntegrateInput(
 ): Result<IntegrateInput> {
   const head = treeHead(state, ref);
   if (!head.ok) return head;
-  const candidates: IntegrationCandidate[] = [];
-  for (const stageDigest of stageDigests) {
-    if (!state.getEntry(stageDigest)) return err(notFound(`No artifact ${stageDigest}`));
-    const stage = entryOf(state, stageDigest, "stage")?.artifact;
-    if (!stage || stage.targetRef !== ref) {
-      return err({ code: "BindingMismatch", message: `${stageDigest} is not a stage for ${ref}` });
-    }
-    candidates.push({
-      stageDigest,
-      baseCommit: stage.baseCommit,
-      baseTree: treeOf(state, state.getEntry(stage.baseCommit)!.artifact as ContentArtifact),
-      tree: treeOf(state, stage),
-      authorKeyIds: authorKeyIds(stage),
-    });
-  }
+  const stages = sourceStagesOf(state, ref, stageDigests);
+  if (!stages.ok) return stages;
+  const candidates = stages.value.map((stage, i): IntegrationCandidate => ({
+    stageDigest: stageDigests[i]!,
+    baseCommit: stage.baseCommit,
+    baseTree: treeOf(state, state.getEntry(stage.baseCommit)!.artifact as ContentArtifact),
+    tree: treeOf(state, stage),
+    authorKeyIds: authorKeyIds(stage),
+  }));
   return ok({ ref, head: head.value, candidates, diffTrees, readBlob: (sha256) => blobs?.get(sha256) });
 }
 
 /** An integrated stage that still needs its `signers` and their signatures. */
 export type IntegratedStageDraft = Omit<TreeStageArtifact, "signers" | "signatures">;
 
-/** Turns what an integrator produced into a stage on the current head of `ref` (§18.3). */
+/**
+ * Turns what an integrator produced into a stage on the current head of `ref` (§18.3). It refuses
+ * what would make a stage that no verifier accepts.
+ */
 export async function buildIntegratedStage(
   state: RepositoryState,
   ref: string,
   output: Pick<IntegrateOutput, "tree" | "sourceStages">,
-  { signedAt, summary, ttlMs }: { readonly signedAt: number; readonly summary: string; readonly ttlMs?: number },
+  options: { readonly signedAt: number; readonly summary: string; readonly ttlMs?: number },
 ): Promise<Result<IntegratedStageDraft>> {
   const head = treeHead(state, ref);
   if (!head.ok) return head;
+  const { signedAt, summary, ttlMs } = options;
+  const malformed = draftShape({ signedAt, summary, ttlMs }, "options");
+  if (malformed) return err(invalid(malformed.message, malformed.path));
   const { tree, sourceStages } = output;
-  if (sourceStages.length === 0) return err(invalid("Nothing was integrated", "sourceStages"));
+  const stages = sourceStagesOf(state, ref, sourceStages);
+  if (!stages.ok) return stages;
+  const lineage = new Set(sourceStages.flatMap((source) => [source, ...state.stages.get(source)!.lineage]));
+  if (lineage.size > LIMITS.lineage) {
+    return err({ code: "BindingMismatch", message: `The lineage of a stage has at most ${LIMITS.lineage} stages` });
+  }
   const treeDigest = await digestJson(tree);
   if (!treeDigest.ok) return treeDigest;
   return ok({
@@ -134,20 +164,27 @@ function parentsOf(path: string): readonly string[] {
 
 /** A set of paths that also answers whether a path is inside, or contains, one of them. */
 class TouchedPaths {
-  private readonly paths = new Map<string, string | undefined>();
-  private readonly parents = new Map<string, string>();
+  /** The stages that touched each path. The set is empty when only the head did. */
+  private readonly paths = new Map<string, Set<string>>();
+  /** The same for everything inside each directory. */
+  private readonly parents = new Map<string, Set<string>>();
 
   /** `by` is the stage that touched the path, or undefined for the head. */
   add(path: string, by?: string): void {
-    this.paths.set(path, by);
-    for (const parent of parentsOf(path)) this.parents.set(parent, path);
+    const touch = (map: Map<string, Set<string>>, at: string): void => {
+      const stages = map.get(at) ?? new Set();
+      if (by !== undefined) stages.add(by);
+      map.set(at, stages);
+    };
+    touch(this.paths, path);
+    for (const parent of parentsOf(path)) touch(this.parents, parent);
   }
 
   /** The stages that touched an overlapping path, which may be none when only the head did. */
   overlapping(path: string): readonly string[] | undefined {
-    const inside = this.parents.get(path);
-    const hit = [path, ...parentsOf(path), ...(inside !== undefined ? [inside] : [])].filter((at) => this.paths.has(at));
-    return hit.length === 0 ? undefined : hit.flatMap((at) => this.paths.get(at) ?? []);
+    const hits = [...[path, ...parentsOf(path)].map((at) => this.paths.get(at)), this.parents.get(path)];
+    const touched = hits.filter((stages) => stages !== undefined);
+    return touched.length === 0 ? undefined : [...new Set(touched.flatMap((stages) => [...stages]))];
   }
 }
 

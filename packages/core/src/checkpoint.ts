@@ -5,7 +5,6 @@ import {
   type DecodedCheckpoint,
   type JsonInput,
 } from "./artifacts.js";
-import { isObject } from "./checks.js";
 import { compareCodeUnits } from "./encoding.js";
 import { err, invalid, ok, type BedstoneError, type PlainError, type Result } from "./errors.js";
 import { verifySignatureEntry } from "./keys.js";
@@ -15,7 +14,10 @@ import { checkKeyType, checkPolicySigner, checkSignatureShape } from "./verifier
 
 export interface VerifyCheckpointOptions {
   readonly pinnedCheckpoint?: CheckpointPin;
-  /** Checkpoints between the pin and this one. Those outside that range are ignored. */
+  /**
+   * Checkpoints between the pin and this one. Each has to decode. Those with a version outside that
+   * range are not used.
+   */
   readonly intermediates?: readonly JsonInput[];
   /** Requires a timestamp proof that this hook accepts (§15.2 step 10). */
   readonly requireTimestampProof?: (
@@ -181,50 +183,31 @@ async function checkVersionChain(
   pin: CheckpointPin,
   intermediates: readonly JsonInput[],
 ): Promise<BedstoneError | undefined> {
+  const between: DecodedCheckpoint[] = [];
+  for (const candidate of intermediates) {
+    const decoded = await decodeCheckpoint(candidate);
+    if (!decoded.ok) return decoded.error;
+    const { checkpointVersion: version } = decoded.value.checkpoint;
+    if (version > pin.checkpointVersion && version < checkpoint.checkpointVersion) between.push(decoded.value);
+  }
   const broken: BedstoneError = { code: "BindingMismatch", message: "The checkpoint chain does not lead back to the pin" };
   const gap = checkpoint.checkpointVersion - pin.checkpointVersion;
   if (gap === 0) return digest === pin.checkpointDigest ? undefined : broken;
 
-  const between = new Map<number, JsonInput[]>();
-  for (const candidate of intermediates) {
-    const version = versionOf(candidate);
-    if (version === undefined || version <= pin.checkpointVersion || version >= checkpoint.checkpointVersion) continue;
-    between.set(version, [...(between.get(version) ?? []), candidate]);
+  const versions = new Set(between.map((link) => link.checkpoint.checkpointVersion));
+  if (versions.size !== gap - 1 || between.length !== gap - 1) {
+    return { code: "CheckpointRequired", message: "The checkpoints between the pin and this one are not all here, each once" };
   }
-  const inOrder: DecodedCheckpoint[] = [];
-  if (gap > 1) {
-    if (between.size !== gap - 1 || [...between.values()].some((same) => same.length !== 1)) {
-      return { code: "CheckpointRequired", message: "The checkpoints between the pin and this one are not all here" };
-    }
-    for (const [candidate] of [...between].sort(([a], [b]) => a - b).map(([, same]) => same)) {
-      const decoded = await decodeCheckpoint(candidate!);
-      if (!decoded.ok) return decoded.error;
-      if (decoded.value.checkpoint.repoId !== state.repoId) {
-        return { code: "BindingMismatch", message: "An intermediate checkpoint is for another repository" };
-      }
-      inOrder.push(decoded.value);
-    }
+  if (between.some((link) => link.checkpoint.repoId !== state.repoId)) {
+    return { code: "BindingMismatch", message: "An intermediate checkpoint is for another repository" };
   }
+  between.sort((a, b) => a.checkpoint.checkpointVersion - b.checkpoint.checkpointVersion);
   let previous = pin.checkpointDigest;
-  for (const link of [...inOrder, { checkpoint, digest }]) {
+  for (const link of [...between, { checkpoint, digest }]) {
     if (link.checkpoint.prevCheckpointDigest !== previous) return broken;
     previous = link.digest;
   }
   return undefined;
-}
-
-/** The version a checkpoint claims, before it is validated. */
-function versionOf(input: JsonInput): number | undefined {
-  let value: unknown = input;
-  if (typeof input === "string") {
-    try {
-      value = JSON.parse(input);
-    } catch {
-      return undefined;
-    }
-  }
-  const version = isObject(value) ? value["checkpointVersion"] : undefined;
-  return typeof version === "number" ? version : undefined;
 }
 
 /** The unsigned checkpoint that describes `state`. Sign it with `signManifest`. */

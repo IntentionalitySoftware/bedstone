@@ -272,7 +272,7 @@ function referencesOf(artifact: Exclude<Artifact, { kind: "inception" }>): reado
     case "stage":
       return [...common, ...to([artifact.baseCommit], CONTENT), ...to(artifact.sourceStages, ["stage"])];
     case "approval":
-      return [...common, ...to([artifact.targetDigest], NOT_APPROVAL)];
+      return [...common, ...to([artifact.targetDigest], ["stage"])];
     case "promote":
       return [
         ...common,
@@ -292,17 +292,6 @@ function referencesOf(artifact: Exclude<Artifact, { kind: "inception" }>): reado
       return common;
   }
 }
-
-const NOT_APPROVAL: readonly ArtifactKind[] = [
-  "inception",
-  "policy",
-  "commit",
-  "stage",
-  "promote",
-  "delegation",
-  "revocation",
-  "record",
-];
 
 /** §7.6 */
 function checkReferences(

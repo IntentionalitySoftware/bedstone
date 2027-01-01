@@ -113,7 +113,7 @@ pub fn assertion(key: &p256::ecdsa::SigningKey, flags: u8, client: &[u8]) -> Val
     let sig: p256::ecdsa::Signature = key.sign(&[&auth[..], &sha256(client)].concat());
     json!({
         "type": "webauthn-es256",
-        "sig": encode_b64u(&ecdsa_p1363_to_der(&sig.to_bytes())),
+        "sig": encode_b64u(&ecdsa_p1363_to_der(&sig.to_bytes()).unwrap()),
         "authenticatorData": encode_b64u(&auth),
         "clientDataJson": encode_b64u(client),
     })

@@ -1,4 +1,4 @@
-import { decodeBundle, type DecodedBundle } from "./bundle.js";
+import { decodeBundle, type BundledArtifact, type DecodeBundleOptions, type DecodedBundle } from "./bundle.js";
 import { listRefs, verifyCheckpoint, type VerifiedCheckpoint } from "./checkpoint.js";
 import { err, invalid, ok, type BedstoneError, type PlainError, type Result } from "./errors.js";
 import {
@@ -7,6 +7,7 @@ import {
   stateAt,
   stateFingerprintAt,
   type RepositoryState,
+  type StateBuilder,
   type VerifiedEntry,
 } from "./state.js";
 import type { BlobSource, CheckpointPin, StateFingerprint } from "./types.js";
@@ -15,7 +16,7 @@ import { appendVerified } from "./verifier.js";
 /** A bundle as text or bytes, in one piece or in chunks, or one that was decoded before. */
 export type BundleInput = string | Uint8Array | AsyncIterable<Uint8Array> | DecodedBundle;
 
-interface EvidenceOptions {
+interface EvidenceOptions extends DecodeBundleOptions {
   readonly requireCheckpoint?: boolean;
   /** A state fingerprint obtained from a trusted source (§16.7). */
   readonly expectedHeadFingerprint?: string;
@@ -55,9 +56,13 @@ export interface VerifiedBundle {
 const fail = (code: PlainError["code"], message: string): { readonly ok: false; readonly error: BedstoneError } =>
   err({ code, message });
 
-async function decoded(input: BundleInput, mode: "full" | "delta"): Promise<Result<DecodedBundle>> {
+async function decoded(
+  input: BundleInput,
+  mode: "full" | "delta",
+  { maxRecordBytes }: DecodeBundleOptions,
+): Promise<Result<DecodedBundle>> {
   const bundle =
-    typeof input === "object" && "header" in input ? ok(input) : await decodeBundle(input);
+    typeof input === "object" && "header" in input ? ok(input) : await decodeBundle(input, { maxRecordBytes });
   if (!bundle.ok) return bundle;
   return bundle.value.header.mode === mode ? bundle : err(invalid(`This is not a ${mode} bundle`, "mode"));
 }
@@ -104,7 +109,7 @@ async function checkEvidence(
 
 /** Verifies a full bundle (§16.4). */
 export async function verifyBundle(input: BundleInput, options: VerifyBundleOptions = {}): Promise<Result<VerifiedBundle>> {
-  const bundle = await decoded(input, "full");
+  const bundle = await decoded(input, "full", options);
   if (!bundle.ok) return bundle;
   const { header, artifacts, blobs } = bundle.value;
   const verified = await appendVerified(undefined, artifacts, {
@@ -164,12 +169,41 @@ export interface AppliedDelta {
 }
 
 export interface ApplyDeltaOptions extends EvidenceOptions {
-  /** The replica's own blobs. When given, every blob an incoming or re-verified artifact names is checked. */
+  /**
+   * The replica's own blobs, for those the bundle does not carry. When given, even if empty, every
+   * blob that an added artifact names is checked.
+   */
   readonly blobs?: BlobSource;
 }
 
 function withFallback(bundled: ReadonlyMap<string, Uint8Array>, held: BlobSource): BlobSource {
   return { get: (sha256) => bundled.get(sha256) ?? held.get(sha256) };
+}
+
+/**
+ * The state of a replica's log with more artifacts in it, each at its `seq`. Those are verified. What
+ * the replica holds already was, so it is applied again without repeating any check (§16.5 step 6).
+ */
+async function merge(
+  held: RepositoryState,
+  incoming: readonly BundledArtifact[],
+  options: { readonly blobs?: BlobSource },
+): Promise<Result<StateBuilder>> {
+  const earliest = incoming[0]?.seq ?? Number.POSITIVE_INFINITY;
+  let state = await replay(held.log.filter(({ seq }) => seq < earliest));
+  const later = held.log.filter(({ seq }) => seq > earliest);
+  let next = 0;
+  for (const item of incoming) {
+    for (; state && next < later.length && later[next]!.seq < item.seq; next++) {
+      const { digest, artifact, seq } = later[next]!;
+      await state.apply(digest, artifact, seq);
+    }
+    const verified = await appendVerified(state, [item], options);
+    if (!verified.ok) return verified;
+    state = verified.value;
+  }
+  for (const { digest, artifact, seq } of later.slice(next)) await state!.apply(digest, artifact, seq);
+  return ok(state!);
 }
 
 /** Applies a delta bundle to a replica (§16.5). Nothing changes unless every step passes. */
@@ -178,7 +212,7 @@ export async function applyDelta(
   input: BundleInput,
   options: ApplyDeltaOptions = {},
 ): Promise<Result<AppliedDelta>> {
-  const bundle = await decoded(input, "delta");
+  const bundle = await decoded(input, "delta", options);
   if (!bundle.ok) return bundle;
   const { header, artifacts, blobs } = bundle.value;
   const { state: held, cursor, pinnedCheckpoint } = replica;
@@ -189,19 +223,19 @@ export async function applyDelta(
     return fail("CursorStale", "The delta does not continue from the replica's state");
   }
 
-  const incoming = artifacts.filter(({ seq, digest }) => seq > header.fromSeq || !held.getEntry(digest));
-  const earliest = incoming[0]?.seq ?? Number.POSITIVE_INFINITY;
-  const merged = [...held.log, ...incoming].sort((a, b) => a.seq - b.seq);
-  if (merged.some(({ seq }, i) => i > 0 && seq === merged[i - 1]!.seq)) {
-    return fail("DigestMismatch", "Two artifacts have one seq");
+  const heldBySeq = new Map(held.log.map((entry) => [entry.seq, entry.digest]));
+  const incoming: BundledArtifact[] = [];
+  for (const item of artifacts) {
+    const isHeld = item.seq <= header.fromSeq && held.getEntry(item.digest) !== undefined;
+    const occupant = heldBySeq.get(item.seq);
+    if (isHeld ? occupant !== item.digest : occupant !== undefined) {
+      return fail("DigestMismatch", `The replica does not hold artifact ${item.digest} at seq ${item.seq}`);
+    }
+    if (!isHeld) incoming.push(item);
   }
-  const verified = await appendVerified(
-    await replay(merged.filter(({ seq }) => seq < earliest)),
-    merged.filter(({ seq }) => seq >= earliest),
-    options.blobs ? { blobs: withFallback(blobs, options.blobs) } : {},
-  );
-  if (!verified.ok) return verified;
-  const state = verified.value!;
+  const merged = await merge(held, incoming, options.blobs ? { blobs: withFallback(blobs, options.blobs) } : {});
+  if (!merged.ok) return merged;
+  const state = merged.value;
   const base = stateFingerprintAt(state, header.fromSeq);
   if (!base.ok || base.value.stateFingerprint !== header.baseStateFingerprint) {
     return fail("DigestMismatch", "A prerequisite was durable before the cursor");

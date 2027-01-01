@@ -98,15 +98,25 @@ export function map(
   };
 }
 
-/** A closed object. Every member must be declared, and every member not in `optional` must be present. */
+/** Without the members whose value is undefined, which count as absent in an options object. */
+export function defined<T>(options: T): T {
+  if (!isObject(options)) return options;
+  return Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined)) as T;
+}
+
+/**
+ * A closed object. Every member must be declared, and every member not in `optional` must be present.
+ * A declared member whose value is undefined is absent. JSON text never holds one.
+ */
 export function object(required: Readonly<Record<string, Check>>, optional: Readonly<Record<string, Check>> = {}): Check {
   return (value, path) => {
     if (!isObject(value)) return problem(path, "Expected an object");
     for (const name of Object.keys(required)) {
-      if (!Object.hasOwn(value, name)) return problem(`${path}.${name}`, "Required member is missing");
+      if (own(value, name) === undefined) return problem(`${path}.${name}`, "Required member is missing");
     }
     for (const name of Object.keys(value)) {
       const check = own(required, name) ?? own(optional, name);
+      if (check && value[name] === undefined) continue;
       const found = check ? check(value[name], `${path}.${name}`) : problem(`${path}.${name}`, "Unknown member");
       if (found) return found;
     }

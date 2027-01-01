@@ -241,6 +241,23 @@ async function delegationStatusVectors(suite, explain) {
   const revoked = await grant();
   const revocation = await revoked.log.revoke({ keyIds: ["lead"] });
   await status("revoked", "A delegation whose issuer key was revoked", revoked, { status: "revoked", details: { revokedBy: revocation } });
+  const reused = await grant();
+  await reused.log.setPolicy({ keys: { twin: { key: kit.key("agent"), roles: ["observer"] } } });
+  const cut = await reused.log.revoke({ keyIds: ["twin"] });
+  await reused.log.revoke({ keyIds: ["lead"] });
+  const twin = { name: "explain-delegation-revoked-by-delegate-key" };
+  await status("revoked-by-delegate-key", "A delegation whose delegate key was revoked as a policy key, and whose issuer key was revoked later", reused, { status: "revoked", details: { revokedBy: cut } }, twin);
+  await explain("explain-revocation-cascade-delegate-key", "The revocation of that policy key", reused.log, cut, { status: "recorded", details: { keyIds: ["twin"], delegations: [], cascadedDelegations: [reused.id] } }, twin);
+  for (const [name, checkpoint] of Object.entries({
+    status: { status: "trusted" },
+    digest: { status: "verified", digest: "ABC" },
+    version: { status: "verified", version: 1.5 },
+    pinned: { status: "verified", pinned: "yes" },
+    "unknown-member": { status: "verified", atSeq: 2 },
+    "without-status": { version: 1 },
+  })) {
+    await explain(`neg-explain-checkpoint-${name}`, `A malformed checkpoint input: ${name}`, reused.log, cut, "InvalidManifest", { ...twin, checkpoint });
+  }
   const changed = async (name, description, reason, change) => {
     const world = await grant();
     await change(world.log);

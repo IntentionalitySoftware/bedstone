@@ -1,4 +1,5 @@
 import { err, invalid, ok, type Result } from "./errors.js";
+import { sha256InJs } from "./sha256.js";
 import { MAX_JSON_DEPTH, setMember } from "./strict-json.js";
 
 const ENCODER = new TextEncoder();
@@ -6,6 +7,11 @@ const DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export function utf8Encode(text: string): Uint8Array {
   return ENCODER.encode(text);
+}
+
+/** The UTF-8 length of `text`. Text with more code units than `limit` is not encoded to find out how much longer it is. */
+export function utf8LengthUpTo(text: string, limit: number): number {
+  return text.length > limit ? text.length : utf8Encode(text).length;
 }
 
 /** Decodes strict UTF-8. A byte-order mark is kept as U+FEFF. */
@@ -139,8 +145,10 @@ export function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
   return a.length === b.length && a.every((byte, i) => byte === b[i]);
 }
 
+/** SHA-256 by WebCrypto, or in JavaScript where there is no WebCrypto, as in a page that is not a secure context. */
 export async function sha256(data: Uint8Array): Promise<Uint8Array> {
-  return new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", data as BufferSource));
+  const subtle = globalThis.crypto?.subtle as SubtleCrypto | undefined;
+  return subtle ? new Uint8Array(await subtle.digest("SHA-256", data as BufferSource)) : sha256InJs(data);
 }
 
 export async function sha256Hex(data: Uint8Array | string): Promise<string> {

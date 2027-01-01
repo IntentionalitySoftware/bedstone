@@ -14,11 +14,12 @@ import {
   compareCodeUnits,
   digestSigned,
   sha256Hex,
+  utf8LengthUpTo,
 } from "./encoding.js";
 import { err, invalid, ok, type PlainError, type Result } from "./errors.js";
-import { digest, fingerprint, logId, repoId } from "./grammar.js";
+import { LIMITS, digest, fingerprint, logId, repoId } from "./grammar.js";
 import { canLackDurability, stateFingerprintAt, type RepositoryState, type VerifiedEntry } from "./state.js";
-import { PROTOCOL_VERSION, type BlobSource, type Checkpoint } from "./types.js";
+import { PROTOCOL_VERSION, type Artifact, type BlobSource, type Checkpoint } from "./types.js";
 
 export interface BundleHeader {
   readonly type: "bundle";
@@ -48,6 +49,20 @@ export interface DecodedBundle {
   readonly blobs: ReadonlyMap<string, Uint8Array>;
   readonly checkpoints: readonly BundledCheckpoint[];
 }
+
+export interface DecodeBundleOptions {
+  /**
+   * The longest record to hold in memory, in bytes without its line feed. A longer one is
+   * `PayloadTooLarge`, as soon as that is known. Defaults to 64 MiB (§16.3).
+   */
+  readonly maxRecordBytes?: number;
+}
+
+const DEFAULT_MAX_RECORD_BYTES = 67_108_864;
+/** No canonical record other than a blob record is longer: a manifest, and room for the record around it. */
+const MAX_PLAIN_RECORD_BYTES = LIMITS.manifestBytes + 1024;
+/** How every canonical blob record begins, and no other record. */
+const BLOB_RECORD_START = '{"bytes":';
 
 const anyText: Check = text("a string", () => true);
 const anyObject: Check = (value, path) => (isObject(value) ? undefined : { path, message: "Expected an object" });
@@ -106,7 +121,7 @@ class BundleDecoder {
 
   async line(input: string | Uint8Array): Promise<Result<void>> {
     if (input.length === 0) return err({ code: "DigestMismatch", message: "A bundle has no empty lines" });
-    const decoded = decodeCanonical(input);
+    const decoded = decodeCanonical(input, Number.POSITIVE_INFINITY);
     if (!decoded.ok) return decoded;
     const { value, bytes } = decoded.value;
     if (!isObject(value)) return rejectRecord("A bundle record is a JSON object");
@@ -233,37 +248,92 @@ function manifestBytes(record: object, member: string, lineBytes: number): numbe
 
 const LINE_FEED = 0x0a;
 
+/** Step 1 of §16.3: whether a record, or the part of it that has arrived, is too long to read. */
+function checkRecordLength(start: string, bytes: number, maxRecordBytes: number): PlainError | undefined {
+  const isPlain = start !== BLOB_RECORD_START && MAX_PLAIN_RECORD_BYTES <= maxRecordBytes;
+  if (bytes <= (isPlain ? MAX_PLAIN_RECORD_BYTES : maxRecordBytes)) return undefined;
+  return isPlain
+    ? invalid(`A record other than a blob is at most ${MAX_PLAIN_RECORD_BYTES} bytes`)
+    : { code: "PayloadTooLarge", message: `A bundle record is larger than ${maxRecordBytes} bytes` };
+}
+
+/** The bytes of a line that has not ended yet. It never holds more than a record may have. */
+class PendingLine {
+  private parts: Uint8Array[] = [];
+  private start = "";
+  private length = 0;
+
+  constructor(private readonly maxRecordBytes: number) {}
+
+  get isEmpty(): boolean {
+    return this.length === 0;
+  }
+
+  /** Adds the next bytes, which stay the caller's until `take` unless `copy` is set. */
+  add(part: Uint8Array, { copy }: { readonly copy: boolean }): PlainError | undefined {
+    for (let i = 0; i < part.length && this.start.length < BLOB_RECORD_START.length; i++) {
+      this.start += String.fromCharCode(part[i]!);
+    }
+    this.length += part.length;
+    const tooLong = checkRecordLength(this.start, this.length, this.maxRecordBytes);
+    if (!tooLong && part.length > 0) this.parts.push(copy ? part.slice() : part);
+    return tooLong;
+  }
+
+  take(): Uint8Array {
+    const line = join(this.parts);
+    this.parts = [];
+    this.start = "";
+    this.length = 0;
+    return line;
+  }
+}
+
 /**
  * Decodes a bundle (§16.3). Chunks may split the stream anywhere, including inside a character: the
  * result is the same for a whole bundle and for the same bytes in pieces.
  */
 export async function decodeBundle(
   source: string | Uint8Array | AsyncIterable<Uint8Array>,
+  options: DecodeBundleOptions = {},
 ): Promise<Result<DecodedBundle>> {
+  const { maxRecordBytes = DEFAULT_MAX_RECORD_BYTES } = options;
+  const malformed = seq(maxRecordBytes, "maxRecordBytes");
+  if (malformed) return err(invalid(malformed.message, malformed.path));
   const decoder = new BundleDecoder();
+  const unterminated = truncated("The bundle does not end with a line feed");
   if (typeof source === "string") {
+    const checkLine = (line: string): PlainError | undefined =>
+      checkRecordLength(line.slice(0, BLOB_RECORD_START.length), utf8LengthUpTo(line, maxRecordBytes), maxRecordBytes);
     let start = 0;
     for (let at = source.indexOf("\n"); at !== -1; at = source.indexOf("\n", start)) {
-      const read = await decoder.line(source.slice(start, at));
+      const line = source.slice(start, at);
+      const tooLong = checkLine(line);
+      if (tooLong) return err(tooLong);
+      const read = await decoder.line(line);
       if (!read.ok) return read;
       start = at + 1;
     }
-    return start === source.length && start > 0 ? decoder.finish() : truncated("The bundle does not end with a line feed");
+    if (start === source.length && start > 0) return decoder.finish();
+    const tooLong = checkLine(source.slice(start));
+    return tooLong ? err(tooLong) : unterminated;
   }
-  let pending: Uint8Array[] = [];
+  const pending = new PendingLine(maxRecordBytes);
   let sawLine = false;
   for await (const chunk of source instanceof Uint8Array ? [source] : source) {
     let start = 0;
     for (let at = chunk.indexOf(LINE_FEED); at !== -1; at = chunk.indexOf(LINE_FEED, start)) {
-      const read = await decoder.line(join([...pending, chunk.subarray(start, at)]));
+      const tooLong = pending.add(chunk.subarray(start, at), { copy: false });
+      if (tooLong) return err(tooLong);
+      const read = await decoder.line(pending.take());
       if (!read.ok) return read;
-      pending = [];
       sawLine = true;
       start = at + 1;
     }
-    if (start < chunk.length) pending.push(chunk.slice(start));
+    const tooLong = pending.add(chunk.subarray(start), { copy: true });
+    if (tooLong) return err(tooLong);
   }
-  return sawLine && pending.length === 0 ? decoder.finish() : truncated("The bundle does not end with a line feed");
+  return sawLine && pending.isEmpty ? decoder.finish() : unterminated;
 }
 
 function join(parts: readonly Uint8Array[]): Uint8Array {
@@ -297,28 +367,45 @@ export interface EncodeBundleOptions {
   readonly checkpoints?: readonly PlacedCheckpoint[];
 }
 
+/** What an artifact points at that may not be durable, which a replica has to hold before it. */
+function stagesNamedBy(artifact: Artifact): readonly string[] {
+  if (artifact.kind === "approval") return [artifact.targetDigest];
+  if (artifact.kind === "record") return artifact.targetDigests;
+  return "sourceStages" in artifact ? (artifact.sourceStages ?? []) : [];
+}
+
 /** The artifacts of a delta: everything after the cursor, and its prerequisites (§16.2). */
 function selectDelta(state: RepositoryState, sinceSeq: number): readonly VerifiedEntry[] {
-  const range = state.log.filter((entry) => entry.seq > sinceSeq);
-  const needed = new Set<string>();
-  const needStage = (digestValue: string): void => {
-    const stage = state.stages.get(digestValue);
-    if (stage) for (const member of [digestValue, ...stage.lineage]) needed.add(member);
-  };
-  for (const { artifact } of range) {
-    if ("sourceStages" in artifact) artifact.sourceStages?.forEach(needStage);
-    if (artifact.kind === "approval") needStage(artifact.targetDigest);
-    if (artifact.kind === "record") artifact.targetDigests.forEach(needStage);
+  /** What a replica at the cursor may lack: everything logged by then that was not durable then. */
+  const open = new Map<string, VerifiedEntry>();
+  /** The approvals and ephemeral records among those, by the stages they are about. */
+  const about = new Map<string, string[]>();
+  const wanted: string[] = [];
+  for (const entry of state.log) {
+    const { seq: at, digest: name, artifact } = entry;
+    if (at > sinceSeq) {
+      wanted.push(...stagesNamedBy(artifact));
+      continue;
+    }
+    const durableAt = state.durableAt.get(name);
+    if (durableAt !== undefined && state.log[durableAt]!.seq <= sinceSeq) continue;
+    open.set(name, entry);
+    if (durableAt !== undefined) wanted.push(name);
+    if (artifact.kind === "stage") continue;
+    for (const stage of stagesNamedBy(artifact)) {
+      const names = about.get(stage);
+      if (names) names.push(name);
+      else about.set(stage, [name]);
+    }
   }
-  const seqWhenDurable = (digestValue: string): number => {
-    const position = state.durableAt.get(digestValue);
-    return position === undefined ? Number.POSITIVE_INFINITY : state.log[position]!.seq;
-  };
-  return state.log.filter((entry) => {
-    if (entry.seq > sinceSeq) return true;
-    const durableFrom = seqWhenDurable(entry.digest);
-    return durableFrom > sinceSeq && (Number.isFinite(durableFrom) || needed.has(entry.digest));
-  });
+  const needed = new Set<string>();
+  for (let name = wanted.pop(); name !== undefined; name = wanted.pop()) {
+    const entry = open.get(name);
+    if (!entry || needed.has(name)) continue;
+    needed.add(name);
+    wanted.push(...stagesNamedBy(entry.artifact), ...(about.get(name) ?? []));
+  }
+  return state.log.filter((entry) => entry.seq > sinceSeq || needed.has(entry.digest));
 }
 
 /** Encodes a full or delta bundle as a sequence of lines, each ending in a line feed (§16.2). */

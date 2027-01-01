@@ -1,9 +1,10 @@
 import { changeBounds, describeChanges, type Change, type ChangeBounds, type ContentChanges, type EvidenceGap } from "./changes.js";
-import { oneOf, own } from "./checks.js";
+import { boolean, defined, integer, object, oneOf, own } from "./checks.js";
 import { compareCodeUnits } from "./encoding.js";
 import { err, invalid, ok, type NextAction, type Result } from "./errors.js";
+import { digest as digestShape } from "./grammar.js";
 import { isTimestamp, summarizeGates, type EvaluationContext, type GateReport, type GateSummary } from "./gates.js";
-import { isDeviceBound, keyProfile, sameKey } from "./keys.js";
+import { isDeviceBound, keyMaterials, keyProfile, sameKey } from "./keys.js";
 import { allowedProfiles, holdsRole, isInWindow, isProfileAllowed, kindRoles } from "./policy.js";
 import {
   attributionOf,
@@ -152,7 +153,7 @@ export interface ExplainDecision {
   readonly scope?: string;
   readonly targetDigest: string;
   readonly targetKind: ArtifactKind;
-  readonly targetStatus?: ExplainStatus;
+  readonly targetStatus: ExplainStatus;
   readonly comment?: string;
   readonly approverKeyId: string;
   readonly profile: KeyProfile;
@@ -230,6 +231,10 @@ export interface Explanation {
 }
 
 const sourceShape = oneOf(SOURCES);
+const checkpointShape = object(
+  { status: oneOf(["verified", "absent", "present_unverified"]) },
+  { digest: digestShape, version: integer(1), pinned: boolean },
+);
 
 /** The members of a result that depend on the kind of the subject. */
 type Findings = Pick<Explanation, "status"> &
@@ -251,7 +256,7 @@ interface Reader {
 export async function explainArtifact(input: ExplainInput): Promise<Result<Explanation>> {
   const { state, subject, asOfMs, source, expectedId, checkpoint = { status: "absent" } } = input;
   if (!isTimestamp(asOfMs)) return err(invalid("asOfMs is a timestamp", "asOfMs"));
-  const malformed = sourceShape(source, "source");
+  const malformed = sourceShape(source, "source") ?? checkpointShape(defined(checkpoint), "checkpoint");
   if (malformed) return err(invalid(malformed.message, malformed.path));
   const bounds = changeBounds(input.bounds);
   if (!bounds.ok) return bounds;
@@ -567,9 +572,7 @@ function stageStatus(reader: Reader, stage: EntryOf<StageArtifact>): ExplainStat
 
 function examineDecision(reader: Reader, { artifact: approval }: EntryOf<ApprovalArtifact>): Findings {
   const { state } = reader;
-  const target = state.entries.get(approval.targetDigest)!;
-  const targetStatus =
-    target.artifact.kind === "stage" ? stageStatus(reader, target as EntryOf<StageArtifact>) : undefined;
+  const target = state.entries.get(approval.targetDigest) as EntryOf<StageArtifact>;
   const { keyId } = approval.signers[0]!;
   return {
     basis: { evaluation: "decision", evaluatedPolicy: approval.policyRef },
@@ -579,7 +582,7 @@ function examineDecision(reader: Reader, { artifact: approval }: EntryOf<Approva
       ...(approval.scope !== undefined ? { scope: approval.scope } : {}),
       targetDigest: approval.targetDigest,
       targetKind: target.artifact.kind,
-      ...(targetStatus !== undefined ? { targetStatus } : {}),
+      targetStatus: stageStatus(reader, target),
       ...(approval.comment !== undefined ? { comment: approval.comment } : {}),
       approverKeyId: keyId,
       profile: keyProfile(own(governingPolicy(state, approval).keys, keyId)!),
@@ -654,14 +657,13 @@ function examineDelegation({ state, asOfMs }: Reader, { digest, artifact: delega
   };
 }
 
-/** The earliest revocation that names the delegation or its issuer key. */
+/**
+ * The revocation that revoked the delegation: the earliest that names it, its issuer key, or its
+ * delegate key. These are the routes of `isDelegationRevoked`.
+ */
 function revocationOf(state: RepositoryState, digest: string, delegation: DelegationArtifact): string | undefined {
-  const issuer = issuerAtIssue(state, delegation);
-  const routes = [
-    state.revokedDelegations.get(digest),
-    state.revokedMaterials.get(issuer.publicKey),
-    issuer.companion && state.revokedMaterials.get(issuer.companion.publicKey),
-  ];
+  const materials = [issuerAtIssue(state, delegation), delegation.delegateKey].flatMap(keyMaterials);
+  const routes = [state.revokedDelegations.get(digest), ...materials.map((material) => state.revokedMaterials.get(material))];
   return routes.flatMap((route) => route ?? []).sort((a, b) => a.position - b.position)[0]?.by;
 }
 

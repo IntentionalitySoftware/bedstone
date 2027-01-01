@@ -1,6 +1,6 @@
 //! Signed checkpoints and the pins clients keep (§15).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
@@ -8,7 +8,8 @@ use crate::error::{Code, Error, Result, ensure, err, valid};
 use crate::fields::{Fields, is_digest, is_fingerprint, is_ref_name, is_repo_id, units};
 use crate::json::MAX_SAFE_INTEGER;
 use crate::manifest::{
-    Signature, Signer, VERSION, check_size, decode_canonical, read_signers, signed_digest,
+    Signature, Signer, VERSION, check_size, check_text_size, decode_canonical, read_signers,
+    signed_digest,
 };
 use crate::policy::CHECKPOINT;
 use crate::state::{Fingerprint, MAX_REFS, State};
@@ -48,6 +49,7 @@ fn read_refs(fields: &mut Fields<'_>) -> Result<BTreeMap<String, String>> {
 
 impl Checkpoint {
     pub fn decode(text: &str) -> Result<Self> {
+        check_text_size(text)?;
         Self::parse(decode_canonical(text)?)
     }
 
@@ -182,7 +184,8 @@ pub type TimestampHook<'a> = &'a dyn Fn(Option<&Value>) -> bool;
 #[derive(Clone, Copy, Default)]
 pub struct CheckpointOptions<'a> {
     pub pin: Option<&'a Pin>,
-    /// Checkpoints that link a pin to the verified one across a version gap.
+    /// Checkpoints that link a pin to the verified one across a version gap. A string is the raw
+    /// text of one.
     pub intermediates: &'a [Value],
     /// Accepts a `timestampProof`. Supplying the hook makes the proof required.
     pub timestamp_hook: Option<TimestampHook<'a>>,
@@ -299,36 +302,36 @@ fn check_pin(
         checkpoint.version >= pin.checkpoint_version,
         "the checkpoint is older than the pin",
     )?;
+    let mut chain = Vec::new();
+    for value in intermediates {
+        let link = match value {
+            Value::String(text) => Checkpoint::decode(text)?,
+            value => Checkpoint::parse(value.clone())?,
+        };
+        if pin.checkpoint_version < link.version && link.version < checkpoint.version {
+            chain.push(link);
+        }
+    }
     if checkpoint.version == pin.checkpoint_version {
         bind(
             checkpoint.digest == pin.checkpoint_digest,
             "another checkpoint has the pinned version",
         )?;
     } else {
-        let between = pin.checkpoint_version + 1..checkpoint.version;
-        let claimed = |value: &Value| value.get("checkpointVersion").and_then(Value::as_u64);
-        let mut chain: Vec<&Value> = intermediates
-            .iter()
-            .filter(|value| claimed(value).is_some_and(|v| between.contains(&v)))
-            .collect();
-        chain.sort_by_key(|value| claimed(value));
-        let versions: HashSet<_> = chain.iter().map(|value| claimed(value)).collect();
+        chain.sort_by_key(|link| link.version);
+        // As many distinct versions as lie strictly between the two are all of them.
         ensure(
-            versions.len() == chain.len() && chain.len() as u64 == between.end - between.start,
+            chain.is_sorted_by(|a, b| a.version < b.version)
+                && chain.len() as u64 == checkpoint.version - pin.checkpoint_version - 1,
             Code::CheckpointRequired,
             "the version chain to the pin is not complete",
         )?;
-        let mut links = Vec::new();
-        for value in chain {
-            let link = Checkpoint::parse(value.clone())?;
-            bind(
-                link.repo_id == state.repo_id(),
-                "an intermediate checkpoint is for another repository",
-            )?;
-            links.push(link);
-        }
+        bind(
+            chain.iter().all(|link| link.repo_id == state.repo_id()),
+            "an intermediate checkpoint is for another repository",
+        )?;
         let mut below = &pin.checkpoint_digest;
-        for link in links.iter().chain([checkpoint]) {
+        for link in chain.iter().chain([checkpoint]) {
             bind(
                 link.prev.as_ref() == Some(below),
                 "the version chain does not link back to the pin",

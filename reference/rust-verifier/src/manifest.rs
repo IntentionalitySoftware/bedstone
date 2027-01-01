@@ -17,7 +17,7 @@ use crate::policy::{Key, MAX_TTL_MS, Policy, is_credential_id};
 use crate::webauthn::{Assertion, is_origin_for, is_rp_id};
 
 pub const VERSION: &str = "0.3";
-const MAX_MANIFEST_BYTES: usize = 4_194_304;
+pub const MAX_MANIFEST_BYTES: usize = 4_194_304;
 const MAX_SIGNERS: usize = 64;
 pub const MAX_ENTRIES: usize = 4_096;
 const MAX_TEXT_UNITS: usize = 16_384;
@@ -375,6 +375,14 @@ pub struct Manifest {
     pub raw: Value,
 }
 
+/// The size limit of every manifest and checkpoint, on text that was not parsed (§7.3 step 0).
+pub fn check_text_size(text: &str) -> Result<()> {
+    valid(
+        text.len() <= MAX_MANIFEST_BYTES,
+        "larger than 4,194,304 bytes",
+    )
+}
+
 /// Decodes text that must be in canonical form (§7.3 steps 1 and 2).
 pub fn decode_canonical(text: &str) -> Result<Value> {
     let value = parse_strict(text, MAX_DEPTH)?;
@@ -551,6 +559,7 @@ fn read_content(
 impl Manifest {
     /// Decodes an artifact submitted as text (§7.3).
     pub fn decode(text: &str) -> Result<Self> {
+        check_text_size(text)?;
         Self::parse(decode_canonical(text)?)
     }
 

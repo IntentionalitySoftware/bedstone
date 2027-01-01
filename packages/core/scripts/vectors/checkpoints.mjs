@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { base } from "./worlds.mjs";
 
 const WITNESSED = { checkpointPolicy: { keyIds: ["witness"] } };
@@ -40,6 +41,18 @@ export async function checkpointVectors(suite) {
   const v4b = await kit.checkpoint(log, { previous: v3b });
   await check("checkpoint-v1-to-v4-with-intermediates", "Version 4 against a pin of version 1, with versions 2 and 3", log, v4, undefined, { ...pinned, name: "checkpoint-v4", intermediates: [v2.artifact, v3.artifact] });
   await check("neg-checkpoint-v1-to-v4-one-link-broken", "Version 4 against a pin of version 1, where version 3 does not link to the version 2 that is given", log, v4b, "BindingMismatch", { ...pinned, name: "checkpoint-v4-other-chain", intermediates: [v2.artifact, v3b.artifact] });
+
+  const whenPinned = { ...pinned, name: "checkpoint-v1-to-v3-with-intermediate" };
+  const canonical = kit.jcs(v2.artifact);
+  await check("checkpoint-intermediates-as-text", "The same intermediate as raw text, with one that the chain does not need", log, v3, undefined, { ...whenPinned, intermediates: [canonical, v4.artifact] });
+  const malformed = async (name, description, intermediates, expect = "InvalidManifest", options = {}) => check(`neg-checkpoint-intermediate-${name}`, description, log, v3, expect, { ...whenPinned, intermediates, ...options });
+  await malformed("fractional-version", "An intermediate with checkpointVersion 2.5", [v2.artifact, { ...v2.artifact, checkpointVersion: 2.5 }]);
+  await malformed("duplicate-member", "An intermediate whose text has a member twice", [v2.artifact, `${canonical.slice(0, -1)},"checkpointVersion":9}`]);
+  await malformed("not-canonical", "An intermediate whose text has a space", [canonical.replace(",", ", ")], "DigestMismatch");
+  await malformed("not-an-object", "An intermediate that is a number", [v2.artifact, 2]);
+  await malformed("malformed-outside-chain", "A malformed intermediate with a version that the chain does not need", [v2.artifact, { ...v4.artifact, signedAt: -1 }]);
+  await malformed("malformed-at-pinned-version", "A malformed intermediate for a checkpoint that is itself pinned", [{ ...v2.artifact, signedAt: -1 }], "InvalidManifest", { pinnedCheckpoint: kit.pinOf(v3) });
+  await malformed("repeated", "One intermediate given twice", [v2.artifact, canonical], "CheckpointRequired");
 
   const voted = await base(kit, WITNESSED);
   const stage = await voted.stage();
@@ -139,9 +152,71 @@ export async function syncVectors(suite) {
   await sided.commit({ ref: "side", files: { "side.txt": content } });
   await sided.promote(behind);
   const held = sided.upTo(3).without(behind);
-  const reverified = { name: "sync-verify-blobs-from-replica", verifyBlobs: true };
-  await sync("sync-verify-blobs-from-replica", "A commit after an inserted prerequisite is verified again with the blobs of the replica", held, 3, await cut(sided, 3), { cursor: { logId, seq: 4 }, appliedCount: 2 }, reverified);
-  await sync("neg-sync-verify-blobs-unavailable", "The same delta and a replica without its blobs", held, 3, await cut(sided, 3), { errorCode: "BlobUnavailable", sha256: sided.blob(content).sha256 }, { ...reverified, heldBlobs: "none" });
+  await sync("sync-held-blobs-not-verified-again", "A replica without blobs inserts a prerequisite before a commit it holds. The blobs of that commit are not asked for, and those of the delta are checked", held, 3, await cut(sided, 3), { cursor: { logId, seq: 4 }, appliedCount: 2 }, { heldBlobs: "none", verifyBlobs: true });
+  const shared = await base(kit, WITNESSED);
+  await shared.commit({ ref: "side", files: { "side.txt": content } });
+  await shared.commit({ ref: "other", files: { "copy.txt": content } });
+  const bloblessDelta = await cut(shared, 2, { blobs: "none" });
+  const fromReplica = { name: "sync-verify-blobs-from-replica", verifyBlobs: true };
+  await sync("sync-verify-blobs-from-replica", "A delta without blobs, whose commit names a blob that the replica has", shared.upTo(2), 2, bloblessDelta, { cursor: { logId, seq: 3 }, appliedCount: 1 }, fromReplica);
+  await sync("neg-sync-verify-blobs-unavailable", "The same delta and a replica without blobs", shared.upTo(2), 2, bloblessDelta, { errorCode: "BlobUnavailable", sha256: shared.blob(content).sha256 }, { ...fromReplica, heldBlobs: "none" });
+
+  const spaced = await base(kit, WITNESSED);
+  const early = await spaced.stage();
+  const beside = await spaced.stage({ summary: "beside" });
+  await spaced.promote(early);
+  const moved = edited(await cut(spaced, 3), (records) => records.map((record) => (record.digest === early ? { ...record, seq: 3 } : record)));
+  await sync("neg-sync-prerequisite-held-at-another-seq", "A prerequisite that the replica holds at seq 2 is offered at seq 3, which is free", spaced.upTo(3).without(beside), 3, moved, "DigestMismatch");
+  await sync("neg-sync-prerequisite-held-at-another-seq-taken", "A prerequisite that the replica holds at seq 2 is offered at seq 3, where the replica holds another artifact", spaced.upTo(3), 3, moved, "DigestMismatch", { name: "neg-sync-prerequisite-held-at-another-seq" });
+
+  const split = await base(kit, { ...WITNESSED, keys: { third: ["promoter"] }, promotionQuorum: { k: 2 }, policyQuorum: { k: 1 } });
+  const disputed = await split.stage();
+  const no = await split.reject(disputed, { by: "deputy" });
+  const remark = await split.record({ ephemeral: true, targets: [disputed] }, { by: "auditor" });
+  const collected = split.upTo(4).without(disputed, no, remark);
+  const yes = await split.approve(disputed, { by: "third" });
+  const attempt = await split.make("promote", await split.promoteBody(disputed, { approvals: [yes] }), { by: "founder" });
+  const asOfMs = split.now + 1000;
+  const reads = [
+    { category: "gates", input: { stageDigest: disputed, asOfMs } },
+    { category: "explain", input: { subject: { digest: disputed }, asOfMs } },
+    { category: "accept", input: { candidate: attempt.artifact, nowMs: attempt.artifact.signedAt } },
+    { category: "timeline", input: { targetDigest: disputed } },
+  ];
+  const standing = [
+    { ok: true, rejected: true, ready: false },
+    { ok: true, status: "rejected" },
+    { ok: false, errorCode: "QuorumNotMet" },
+    { ok: true, entries: [{ digest: no }, { digest: remark }, { digest: yes }] },
+  ];
+  const disputes = { name: "sync-delta-with-prerequisite-rejection", reads };
+  const answers = [
+    await sync("sync-delta-with-prerequisite-rejection", "The range approves an open stage that the replica collected. The replica also receives the rejection of it, and answers like the origin", collected, 4, await cut(split, 4), { appliedCount: 4, reads: standing }, disputes),
+    await sync("sync-delta-open-stage-held", "The same delta and a replica that holds the stage, the rejection, and the ephemeral record", split.upTo(4), 4, await cut(split, 4), { appliedCount: 1, reads: standing }, disputes),
+  ];
+  assert.deepEqual(answers[0]?.reads, answers[1]?.reads);
+
+  /** An `export` vector: the artifact records of the delta after `sinceSeq` have exactly these digests, in this order. */
+  const exported = async (id, description, whole, sinceSeq, digests) =>
+    suite.add(id, "export", description, {
+      fixture: await suite.log(id, whole, { logId }),
+      input: { sinceSeq },
+      expect: { bundle: (lines) => assert.deepEqual(lines.trimEnd().split("\n").slice(1, -1).map((line) => JSON.parse(line).digest), digests) },
+    });
+  const aside = await split.stage({ summary: "aside" });
+  await split.reject(aside, { by: "deputy" });
+  await split.record();
+  await exported("export-prerequisite-rejection-of-open-stage", "An approval after the cursor brings its open stage, and every earlier decision on and ephemeral record of that stage", split.upTo(5), 4, [disputed, no, remark, yes]);
+  await exported("export-leaves-out-untouched-stage", "An open stage that nothing after the cursor names is not a prerequisite, and neither is its rejection", split, 7, [split.entries.at(-1).digest]);
+  const woven = await base(kit, WITNESSED);
+  const [left, right] = [await woven.stage({ summary: "left" }), await woven.stage({ summary: "right" }), await woven.stage({ summary: "lone" })];
+  const against = await woven.reject(left, { scope: "security" });
+  const merged = await woven.stage({ sources: [left] });
+  const linking = await woven.record({ ephemeral: true, targets: [merged, right] }, { by: "auditor" });
+  const favour = await woven.approve(right, { scope: "legal" });
+  const latest = await woven.approve(merged, { scope: "security" });
+  await exported("export-prerequisites-are-closed", "The approved stage brings its lineage with the decisions on it, its ephemeral record, the other target of that record, and the decisions on that", woven, 8, [left, right, against, merged, linking, favour, latest]);
+
   const nested = await base(kit, WITNESSED);
   const inner = await nested.stage({ sources: [await nested.stage()] });
   await nested.stage({ sources: [inner] });

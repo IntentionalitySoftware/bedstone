@@ -1,4 +1,4 @@
-import { integer, isObject, object } from "./checks.js";
+import { defined, integer, isObject, object } from "./checks.js";
 import { diffTrees } from "./diff.js";
 import { compareCodeUnits, sha256Hex, utf8Decode, utf8Encode } from "./encoding.js";
 import { err, invalid, ok, type PlainError, type Result } from "./errors.js";
@@ -24,8 +24,9 @@ const boundsShape = object({}, { maxChanges: integer(1), maxJsonBytes: integer(1
 
 /** Checks the bounds of §19.1 and fills in their defaults. */
 export function changeBounds(bounds: Partial<ChangeBounds> = {}): Result<ChangeBounds, PlainError> {
-  const malformed = boundsShape(bounds, "bounds");
-  return malformed ? err(invalid(malformed.message, malformed.path)) : ok({ ...DEFAULT_BOUNDS, ...bounds });
+  const given = defined(bounds);
+  const malformed = boundsShape(given, "bounds");
+  return malformed ? err(invalid(malformed.message, malformed.path)) : ok({ ...DEFAULT_BOUNDS, ...given });
 }
 
 /** One difference in one file (§19.4). */

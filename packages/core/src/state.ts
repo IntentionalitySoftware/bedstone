@@ -1,4 +1,4 @@
-import { own } from "./checks.js";
+import { defined, own } from "./checks.js";
 import { compareCodeUnits, digestJson, sha256Hex } from "./encoding.js";
 import { err, invalid, ok, type PlainError, type Result } from "./errors.js";
 import { isDigest, isRefName } from "./grammar.js";
@@ -270,7 +270,7 @@ export function resolveSubject<S extends ArtifactStore>(
   store: S,
   subject: Subject,
 ): Result<{ readonly digest: string; readonly ref?: string }> {
-  const names = typeof subject === "object" && subject !== null ? Object.keys(subject) : [];
+  const names = typeof subject === "object" && subject !== null ? Object.keys(defined(subject)) : [];
   if (names.length === 1 && names[0] === "digest" && isDigest((subject as { digest: unknown }).digest)) {
     const { digest } = subject as { digest: string };
     return store.getEntry(digest) ? ok({ digest }) : err(notFound(`No artifact ${digest}`));

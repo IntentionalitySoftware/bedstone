@@ -48,6 +48,52 @@ describe("bundles", () => {
   });
 });
 
+describe("the length of a record", () => {
+  const PLAIN = 4_194_304 + 1024;
+  /** A stream that never ends, and counts how much of it was read. */
+  function endless(start: string): { readonly source: AsyncIterable<Uint8Array>; readonly read: () => number } {
+    let read = 0;
+    const source = (async function* () {
+      const fill = new Uint8Array(65_536).fill(0x20);
+      for (let chunk = new TextEncoder().encode(start); ; chunk = fill) {
+        read += chunk.length;
+        yield chunk;
+      }
+    })();
+    return { source, read: () => read };
+  }
+
+  it("is limited while the record arrives, so that no stream can exhaust memory", async () => {
+    const plain = endless('{"digest":"');
+    expect(codeOf(await core.decodeBundle(plain.source))).toBe("InvalidManifest");
+    expect(plain.read()).toBeLessThan(PLAIN + 2 * 65_536);
+    const blob = endless('{"bytes":"');
+    expect(codeOf(await core.decodeBundle(blob.source, { maxRecordBytes: 8_000_000 }))).toBe("PayloadTooLarge");
+    expect(blob.read()).toBeLessThan(8_000_000 + 2 * 65_536);
+  });
+
+  it("has the same limits for text, for bytes, and in pieces", async () => {
+    const line = (start: string, length: number) => `${start}${" ".repeat(length - start.length)}`;
+    const long = [
+      [line("{", PLAIN), {}, "BundleTruncated"], [line("{", PLAIN + 1), {}, "InvalidManifest"], [line('{"bytes":', PLAIN + 1), {}, "BundleTruncated"],
+      [line('{"bytes":', 5_000_001), { maxRecordBytes: 5_000_000 }, "PayloadTooLarge"], [line("{", 101), { maxRecordBytes: 100 }, "PayloadTooLarge"], [line("{", 100), { maxRecordBytes: 100 }, "BundleTruncated"],
+      [`{${"\u00e9".repeat(50)}`, { maxRecordBytes: 100 }, "PayloadTooLarge"], ["", { maxRecordBytes: 0 }, "InvalidManifest"], ["", { maxRecordBytes: 1.5 }, "InvalidManifest"],
+    ] as const;
+    for (const [text, options, code] of long) {
+      for (const source of [text, new TextEncoder().encode(text), chunks(text, 999_983)]) expect(codeOf(await core.decodeBundle(source, options))).toBe(code);
+    }
+  });
+
+  it("can be set for every function that reads a bundle", async () => {
+    const log = await world();
+    const text = await fullBundle(log);
+    expect(codeOf(await core.verifyBundle(text, { maxRecordBytes: 300 }))).toBe("PayloadTooLarge");
+    const replica: core.Replica = { state: await kit.stateOf(log.upTo(2)), cursor: { logId, seq: 2 } };
+    expect(codeOf(await core.applyDelta(replica, await deltaOf(log, 2), { maxRecordBytes: 300 }))).toBe("PayloadTooLarge");
+    expect(codeOf(await core.applyDelta(replica, await deltaOf(log, 2), { maxRecordBytes: undefined }))).toBe("ok");
+  });
+});
+
 describe("applyDelta", () => {
   it("returns a new replica and leaves the old one alone", async () => {
     const log = await world();
@@ -79,9 +125,57 @@ describe("applyDelta", () => {
     expect(await core.encodeBundle(replica.state, { logId, blobs: log.blobs })).toEqual(await core.encodeBundle(await kit.stateOf(log), { logId, blobs: log.blobs }));
   });
 
+  it("does not verify again what the replica holds", async () => {
+    const log = await base();
+    const early = await log.stage();
+    for (let i = 0; i < 5; i++) await log.record();
+    await log.promote(early);
+    const replica: core.Replica = { state: await kit.stateOf(log.upTo(7).without(early)), cursor: { logId, seq: 7 } };
+    const delta = await deltaOf(log, 7);
+    const { subtle } = globalThis.crypto;
+    const verify = subtle.verify.bind(subtle);
+    let verified = 0;
+    Object.defineProperty(subtle, "verify", { value: (...args: Parameters<typeof verify>) => (verified++, verify(...args)), configurable: true });
+    try {
+      const applied = must(await core.applyDelta(replica, delta, { blobs: new Map() }));
+      expect(applied.added.map(({ seq }) => seq)).toEqual([2, 8]);
+      expect(core.computeStateFingerprint(applied.replica.state)).toEqual(core.computeStateFingerprint(await kit.stateOf(log)));
+    } finally {
+      delete (subtle as unknown as Record<string, unknown>)["verify"];
+    }
+    expect(verified).toBe(2 + log.entries.length);
+  });
+
   it("refuses a delta for another repository", async () => {
     const log = await world();
     const other = await kit.start({ keys: { founder: ["promoter"] } });
     expect(codeOf(await core.applyDelta({ state: await kit.stateOf(other), cursor: { logId, seq: 2 } }, await deltaOf(log, 2)))).toBe("BindingMismatch");
+  });
+});
+
+describe("the intermediates of a checkpoint", () => {
+  it("can be text, bytes, or parsed, and are all decoded strictly", async () => {
+    const log = await base({ checkpointPolicy: { keyIds: ["witness"] } });
+    const chain: any[] = [await kit.checkpoint(log)];
+    for (let i = 0; i < 3; i++) {
+      await log.record();
+      chain.push(await kit.checkpoint(log, { previous: chain.at(-1) }));
+    }
+    const state = await kit.stateOf(log);
+    const [first, second, third, last] = chain.map(({ artifact }) => artifact);
+    const check = async (...intermediates: core.JsonInput[]) =>
+      codeOf(await core.verifyCheckpoint(state, last, { pinnedCheckpoint: kit.pinOf(chain[0]), intermediates }));
+    const text = (value: object): string => must(core.canonicalizeJcs(value));
+    const bytes = (value: object): Uint8Array => new TextEncoder().encode(text(value));
+    expect(await check(bytes(second), bytes(third))).toBe("ok");
+    expect(await check(text(third), second)).toBe("ok");
+    expect(await check(bytes(first), second, third, last)).toBe("ok");
+    expect(await check(bytes(second))).toBe("CheckpointRequired");
+    expect(await check(bytes(second), second, third)).toBe("CheckpointRequired");
+    expect(await check(second, third, { ...second, checkpointVersion: 2.5 })).toBe("InvalidManifest");
+    expect(await check(second, third, `${text(second).slice(0, -1)},"checkpointVersion":9}`)).toBe("InvalidManifest");
+    expect(await check(second, third, new Uint8Array([0xff]))).toBe("InvalidManifest");
+    expect(await check(second, third, ` ${text(second)}`)).toBe("DigestMismatch");
+    expect(await check(second, third, { ...second, extra: undefined })).toBe("InvalidManifest");
   });
 });

@@ -66,7 +66,7 @@ fn every_signer_interoperates() {
                     Some(sig.clone()),
                     "{name}"
                 );
-                assert_eq!(ecdsa_p1363_to_der(&sig), der, "{name}");
+                assert_eq!(ecdsa_p1363_to_der(&sig).unwrap(), der, "{name}");
             }
             checked += 1;
         }

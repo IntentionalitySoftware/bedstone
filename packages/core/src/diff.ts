@@ -1,4 +1,4 @@
-import { integer, object, own, type Check } from "./checks.js";
+import { defined, integer, object, own, type Check } from "./checks.js";
 import { compareCodeUnits } from "./encoding.js";
 import { err, invalid, ok, type PlainError, type Result } from "./errors.js";
 import { isTreePath, prefixCovers } from "./grammar.js";
@@ -101,7 +101,7 @@ type StoreEntry = NonNullable<ReturnType<ArtifactStore["getEntry"]>>;
 type LogArtifact = LogCommitArtifact | LogPromoteArtifact;
 
 function checkBounds(bounds: unknown, shape: Check): PlainError | undefined {
-  const malformed = shape(bounds, "bounds");
+  const malformed = shape(defined(bounds), "bounds");
   return malformed && invalid(malformed.message, malformed.path);
 }
 

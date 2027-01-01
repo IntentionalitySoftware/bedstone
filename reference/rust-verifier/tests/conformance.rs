@@ -20,6 +20,10 @@ fn without_free_text(mut result: Value) -> Value {
             gap["message"] = Value::Bool(true);
         }
     }
+    let reads = result.get_mut("reads").and_then(Value::as_array_mut);
+    for read in reads.into_iter().flatten() {
+        *read = without_free_text(read.take());
+    }
     result
 }
 

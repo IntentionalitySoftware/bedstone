@@ -452,7 +452,7 @@ impl<'a> Verifier<'a> {
                 add(body.source_stages.as_deref().unwrap_or_default(), stage);
             }
             Body::Approval { target_digest, .. } => {
-                add(std::slice::from_ref(target_digest), |k| k != Kind::Approval);
+                add(std::slice::from_ref(target_digest), stage);
             }
             Body::Promote(promote) => {
                 add(&promote.parents, content);

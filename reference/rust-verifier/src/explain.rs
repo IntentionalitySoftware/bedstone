@@ -5,26 +5,55 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 
 use crate::changes::{Bounds, Changes, describe};
-use crate::error::{Code, Result, ensure};
+use crate::error::{Code, Result, ensure, err};
+use crate::fields::{Fields, is_digest};
 use crate::gates::{Candidates, Context, StageGates};
 use crate::history::resolve;
+use crate::json::MAX_SAFE_INTEGER;
 use crate::manifest::{Body, Content, Delegation, Kind, Promote, RefMode};
 use crate::policy::Policy;
 use crate::state::{Entry, State};
 use crate::verify::Blobs;
 
 /// What the caller established about a checkpoint (§15).
-#[derive(Clone, Copy, Debug)]
-pub struct CheckpointStatus<'a> {
+#[derive(Clone, Debug)]
+pub struct CheckpointStatus {
     /// `verified`, `absent`, or `present_unverified`.
-    pub status: &'a str,
-    pub digest: Option<&'a str>,
+    pub status: String,
+    pub digest: Option<String>,
     pub version: Option<u64>,
     /// Whether it was verified against a pin, when the caller says.
     pub pinned: Option<bool>,
 }
 
-#[derive(Clone, Copy)]
+impl CheckpointStatus {
+    /// Reads the `checkpoint` input of §19.1.
+    pub fn parse(value: &Value) -> Result<Self> {
+        let mut fields = Fields::new(value, "checkpoint")?;
+        let status = fields.text("status", |status| {
+            matches!(status, "verified" | "absent" | "present_unverified")
+        })?;
+        let digest = fields.opt_text("digest", is_digest)?;
+        let version = match fields.get("version") {
+            Some(_) => Some(fields.integer("version", 1, MAX_SAFE_INTEGER)?),
+            None => None,
+        };
+        let pinned = match fields.get("pinned") {
+            None => None,
+            Some(Value::Bool(pinned)) => Some(*pinned),
+            Some(_) => return err(Code::InvalidManifest, "checkpoint.pinned is not a boolean"),
+        };
+        fields.finish()?;
+        Ok(Self {
+            status,
+            digest,
+            version,
+            pinned,
+        })
+    }
+}
+
+#[derive(Clone)]
 pub struct ExplainInput<'a> {
     /// `{ digest }` or `{ ref }`.
     pub subject: &'a Value,
@@ -32,7 +61,7 @@ pub struct ExplainInput<'a> {
     /// `local`, `bundle`, or `remote`.
     pub source: &'a str,
     pub expected_id: Option<&'a str>,
-    pub checkpoint: Option<CheckpointStatus<'a>>,
+    pub checkpoint: Option<CheckpointStatus>,
     pub bounds: Option<&'a Value>,
     pub blobs: Option<&'a Blobs>,
 }
@@ -88,7 +117,7 @@ pub fn explain(state: &State, input: &ExplainInput<'_>) -> Result<Value> {
     };
     let mut explained = explainer.explain(entry)?;
 
-    let checkpoint = input.checkpoint;
+    let checkpoint = input.checkpoint.as_ref();
     let mut basis = Object::default();
     basis
         .set("source", input.source)
@@ -97,8 +126,14 @@ pub fn explain(state: &State, input: &ExplainInput<'_>) -> Result<Value> {
         .set("repoId", state.repo_id())
         .set("repositoryVerified", true)
         .set("expectedIdMatched", input.expected_id.map(|_| true))
-        .set("checkpoint", checkpoint.map_or("absent", |c| c.status))
-        .maybe("checkpointDigest", checkpoint.and_then(|c| c.digest))
+        .set(
+            "checkpoint",
+            checkpoint.map_or("absent", |c| c.status.as_str()),
+        )
+        .maybe(
+            "checkpointDigest",
+            checkpoint.and_then(|c| c.digest.as_deref()),
+        )
         .maybe("checkpointVersion", checkpoint.and_then(|c| c.version))
         .set(
             "freshness",
@@ -483,7 +518,10 @@ impl<'a> Explainer<'a> {
         } else {
             "active"
         };
-        let issuer = state.issuer_at_issue(entry);
+        // Whatever `is_delegation_revoked` reads, so the first revocation to touch any of it is the
+        // one that revoked the delegation.
+        let issuer = &state.issuer_at_issue(entry).key.materials;
+        let delegate = &delegation.delegate_key.materials;
         let revoked_by = state
             .entries()
             .iter()
@@ -495,7 +533,9 @@ impl<'a> Explainer<'a> {
                     delegations.iter().any(|digest| digest == entry.digest())
                         || key_ids.iter().any(|id| {
                             let materials = &other.policy.keys[id].key.materials;
-                            materials.iter().any(|m| issuer.key.materials.contains(m))
+                            materials
+                                .iter()
+                                .any(|m| issuer.contains(m) || delegate.contains(m))
                         })
                 }
                 _ => false,

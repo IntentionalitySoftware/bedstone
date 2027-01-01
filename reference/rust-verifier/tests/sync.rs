@@ -703,3 +703,23 @@ fn ephemeral_records_follow_their_stages() {
     let (next, _) = apply(&replica(&bare, cursor), &repo.export(Some(cursor), &[])).unwrap();
     assert_eq!(next.state.fingerprint(), repo.state.fingerprint());
 }
+
+#[test]
+fn records_have_a_length_limit() {
+    let code = |text: String, limit| {
+        let refused = bedstone_verifier::bundle::Bundle::decode_within(text.as_bytes(), limit);
+        refused.unwrap_err().code
+    };
+    let line = |start: &str, length: usize| start.to_owned() + &" ".repeat(length - start.len());
+    let plain = 4_194_304 + 1_024;
+    let default = bedstone_verifier::bundle::DEFAULT_MAX_RECORD_BYTES;
+    assert_eq!(code(line("{", plain), default), Code::BundleTruncated);
+    assert_eq!(code(line("{", plain + 1), default), Code::InvalidManifest);
+    let blob = "{\"bytes\":";
+    assert_eq!(code(line(blob, plain + 1), default), Code::BundleTruncated);
+    assert_eq!(
+        code(line(blob, 5_000_001), 5_000_000),
+        Code::PayloadTooLarge
+    );
+    assert_eq!(code(line("{", 101), 100), Code::PayloadTooLarge);
+}

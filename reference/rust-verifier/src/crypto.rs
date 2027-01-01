@@ -7,6 +7,7 @@ use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Verifier as _};
 use p256::elliptic_curve::ff::PrimeField;
 
+use crate::error::{Code, Result, ensure, err};
 use crate::jcs::sha256;
 
 pub fn encode_b64u(bytes: &[u8]) -> String {
@@ -114,6 +115,7 @@ const ED25519_SMALL_ORDER: [&str; 8] = [
 const P256_B: &str = "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b";
 const P384_B: &str = "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef";
 const P256_ORDER: &str = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551";
+const P384_ORDER: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973";
 
 fn is_small_order(encoding: &[u8]) -> bool {
     ED25519_SMALL_ORDER.contains(&hex::encode(encoding).as_str())
@@ -219,16 +221,17 @@ fn is_valid_ed25519(bytes: &[u8]) -> bool {
             .is_ok_and(|key| !key.is_weak() && key.to_edwards().compress().as_bytes() == bytes)
 }
 
-/// Reads strict DER `SEQUENCE { INTEGER r, INTEGER s }` into fixed-length `r || s` (§3.6, §3.10).
-pub fn ecdsa_der_to_p1363(der: &[u8], key_type: KeyType) -> Option<Vec<u8>> {
+fn group_order(key_type: KeyType) -> Vec<u8> {
     let order = match key_type {
-        KeyType::EcdsaP384 => concat!(
-            "ffffffffffffffffffffffffffffffffffffffffffffffff",
-            "c7634d81f4372ddf581a0db248b0a77aecec196accc52973"
-        ),
+        KeyType::EcdsaP384 => P384_ORDER,
         _ => P256_ORDER,
     };
-    let order = hex::decode(order).expect("group orders are hex");
+    hex::decode(order).expect("group orders are hex")
+}
+
+/// Reads strict DER `SEQUENCE { INTEGER r, INTEGER s }` into fixed-length `r || s` (§3.6, §3.10).
+pub fn ecdsa_der_to_p1363(der: &[u8], key_type: KeyType) -> Option<Vec<u8>> {
+    let order = group_order(key_type);
     let &[0x30, length, ref body @ ..] = der else {
         return None;
     };
@@ -261,17 +264,33 @@ fn der_integer<'a>(bytes: &'a [u8], order: &[u8]) -> Option<(Vec<u8>, &'a [u8])>
     (padded.as_slice() < order).then_some((padded, rest))
 }
 
-/// Writes `r || s` as DER (§3.10).
-pub fn ecdsa_p1363_to_der(signature: &[u8]) -> Vec<u8> {
+/// Writes a 64-byte or 96-byte `r || s` as DER (§3.10). Both scalars are from 1 up to the group order.
+pub fn ecdsa_p1363_to_der(signature: &[u8]) -> Result<Vec<u8>> {
+    let order = match signature.len() {
+        64 => group_order(KeyType::EcdsaP256),
+        96 => group_order(KeyType::EcdsaP384),
+        _ => {
+            return err(
+                Code::InvalidManifest,
+                "an r || s signature has 64 or 96 bytes",
+            );
+        }
+    };
     let mut body = Vec::new();
-    for half in signature.chunks(signature.len().div_ceil(2).max(1)) {
-        let start = half.iter().position(|b| *b != 0).unwrap_or(half.len() - 1);
+    for half in signature.chunks(order.len()) {
+        let start = half.iter().position(|b| *b != 0);
+        ensure(
+            start.is_some() && half < order.as_slice(),
+            Code::InvalidManifest,
+            "a scalar of the signature is zero or not below the group order",
+        )?;
+        let start = start.unwrap_or_default();
         let sign = half[start] >= 0x80;
         body.extend([0x02, (half.len() - start + usize::from(sign)) as u8]);
         body.extend(sign.then_some(0));
         body.extend(&half[start..]);
     }
-    [vec![0x30, body.len() as u8], body].concat()
+    Ok([vec![0x30, body.len() as u8], body].concat())
 }
 
 #[cfg(test)]
@@ -317,7 +336,7 @@ mod tests {
     #[test]
     fn der_is_strict() {
         let p1363 = [vec![0x80; 32], [vec![0; 31], vec![1]].concat()].concat();
-        let der = ecdsa_p1363_to_der(&p1363);
+        let der = ecdsa_p1363_to_der(&p1363).unwrap();
         assert_eq!(ecdsa_der_to_p1363(&der, KeyType::EcdsaP256), Some(p1363));
         let order = hex::decode(P256_ORDER).unwrap();
         let int = |bytes: &[u8]| [&[2, bytes.len() as u8], bytes].concat();
@@ -346,6 +365,31 @@ mod tests {
             ("empty", vec![]),
         ] {
             assert_eq!(ecdsa_der_to_p1363(&bad, KeyType::EcdsaP256), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn p1363_to_der_refuses_what_is_not_a_signature() {
+        for length in (0..=130).filter(|length| ![64, 96].contains(length)) {
+            let refused = ecdsa_p1363_to_der(&vec![1; length]).unwrap_err();
+            assert_eq!(refused.code, Code::InvalidManifest, "{length} bytes");
+        }
+        for key_type in [KeyType::EcdsaP256, KeyType::EcdsaP384] {
+            let order = group_order(key_type);
+            let zero = vec![0; order.len()];
+            let mut one = zero.clone();
+            *one.last_mut().unwrap() = 1;
+            let mut largest = order.clone();
+            *largest.last_mut().unwrap() -= 1;
+            for (r, s) in [(&zero, &one), (&one, &zero), (&order, &one), (&one, &order)] {
+                let refused = ecdsa_p1363_to_der(&[r.as_slice(), s].concat()).unwrap_err();
+                assert_eq!(refused.code, Code::InvalidManifest);
+            }
+            for (r, s) in [(&one, &largest), (&largest, &one)] {
+                let signature = [r.as_slice(), s].concat();
+                let der = ecdsa_p1363_to_der(&signature).unwrap();
+                assert_eq!(ecdsa_der_to_p1363(&der, key_type), Some(signature));
+            }
         }
     }
 

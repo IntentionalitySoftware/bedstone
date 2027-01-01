@@ -40,6 +40,97 @@ describe("disjointPaths", () => {
   });
 });
 
+describe("conflicts of disjointPaths", () => {
+  it("name every stage inside a directory that another stage replaces with a file", async () => {
+    const log = await base({});
+    const s1 = await log.stage({ files: files("dir/a") });
+    const s2 = await log.stage({ files: files("dir/b") });
+    const s3 = await log.stage({ files: files("dir") });
+    const output = must(await core.disjointPaths.integrate(must(core.buildIntegrateInput(await kit.stateOf(log), "main", [s1, s2, s3]))));
+    expect(output.sourceStages).toEqual([s1, s2]);
+    expect(new Set(output.conflicts.filter(({ path }) => path === "dir").flatMap(({ stageDigests }) => stageDigests))).toEqual(new Set([s1, s2, s3]));
+  });
+});
+
+describe("buildIntegratedStage", () => {
+  it("returns no draft that a verifier would refuse", async () => {
+    const log = await base({ refModes: { events: "log" } });
+    const stage = await log.stage();
+    const other = await log.stage({ ref: "side" });
+    const commit = await log.commit({ ref: "side" });
+    const state = await kit.stateOf(log);
+    const options = { signedAt: log.now, summary: "Both" };
+    const build = async (sourceStages: unknown, changes: object = {}) =>
+      codeOf(await core.buildIntegratedStage(state, "main", { tree: {}, sourceStages: sourceStages as string[] }, { ...options, ...changes }));
+    expect(await build([stage])).toBe("ok");
+    expect(await build([stage], { ttlMs: undefined })).toBe("ok");
+    const many = Array.from({ length: 65 }, (_, i) => i.toString(16).padStart(64, "0"));
+    for (const malformed of [[], [stage, stage], many, ["main"]]) {
+      expect(await build(malformed)).toBe("InvalidManifest");
+      expect(codeOf(core.buildIntegrateInput(state, "main", malformed))).toBe("InvalidManifest");
+    }
+    expect(await build(["0".repeat(64)])).toBe("NotFound");
+    for (const wrong of [other, commit]) {
+      expect(await build([wrong])).toBe("BindingMismatch");
+      expect(codeOf(core.buildIntegrateInput(state, "main", [wrong]))).toBe("BindingMismatch");
+    }
+    for (const changes of [{ signedAt: -1 }, { signedAt: 1.5 }, { summary: "x".repeat(16_385) }, { summary: 1 }, { ttlMs: 0 }, { ttlMs: 31_536_000_001 }]) expect(await build([stage], changes)).toBe("InvalidManifest");
+  });
+
+  it("refuses a lineage over 256 stages", async () => {
+    const log = await base({});
+    const groups: string[] = [];
+    for (let group = 0; group < 4; group++) {
+      const sources: string[] = [];
+      for (let i = 0; i < 63; i++) sources.push(await log.stage({ summary: `${group}-${i}` }));
+      groups.push(await log.stage({ sources }));
+    }
+    const extra = await log.stage({ summary: "extra" });
+    const state = await kit.stateOf(log);
+    const build = async (sourceStages: string[]) => codeOf(await core.buildIntegratedStage(state, "main", { tree: {}, sourceStages }, { signedAt: log.now, summary: "All" }));
+    expect(await build(groups)).toBe("ok");
+    expect(await build([...groups, extra])).toBe("BindingMismatch");
+  });
+});
+
+describe("members set to undefined", () => {
+  it("are absent from the options of a read", async () => {
+    const log = await base();
+    const stage = await log.stage();
+    const state = await kit.stateOf(log);
+    const nothing = { maxChanges: undefined, maxJsonBytes: undefined, maxTextPatchBytes: undefined };
+    expect(core.timeline(state, { ref: undefined, kind: undefined, limit: undefined } as core.TimelineFilter)).toEqual(core.timeline(state));
+    const inception = log.entries[0].digest;
+    expect(core.diff(state, inception, stage, { maxEntries: undefined })).toEqual(core.diff(state, inception, stage));
+    expect(core.blame(state, { ref: "main", digest: undefined } as unknown as core.Subject, "", { maxEntries: undefined, maxSteps: undefined })).toEqual(core.blame(state, { ref: "main" }, ""));
+    expect(await core.changes(state, inception, stage, { bounds: nothing })).toEqual(await core.changes(state, inception, stage));
+    const ask = { state, subject: { digest: stage }, asOfMs: log.now, source: "local" } as const;
+    expect(await core.explainArtifact({ ...ask, bounds: nothing, checkpoint: { status: "absent", digest: undefined } })).toEqual(await core.explainArtifact(ask));
+    expect(codeOf(core.timeline(state, { unknown: undefined } as core.TimelineFilter))).toBe("ok");
+    expect(codeOf(core.timeline(state, { unknown: 1 } as core.TimelineFilter))).toBe("InvalidManifest");
+  });
+
+  it("do not hide an unknown member of an artifact", async () => {
+    const log = await base();
+    const { artifact } = log.entries[0];
+    expect(codeOf(await core.decodeArtifact({ ...artifact, metadata: undefined }))).toBe("ok");
+    expect(codeOf(await core.decodeArtifact({ ...artifact, extra: undefined }))).toBe("InvalidManifest");
+    expect(codeOf(await core.decodeArtifact({ ...artifact, policy: { ...artifact.policy, extra: undefined } }))).toBe("InvalidManifest");
+    expect(codeOf(await core.verifyCandidate(undefined, { ...artifact, extra: undefined }))).toBe("InvalidManifest");
+  });
+
+  it("do not make a malformed checkpoint statement acceptable", async () => {
+    const log = await base();
+    const state = await kit.stateOf(log);
+    const ask = async (checkpoint: unknown) =>
+      codeOf(await core.explainArtifact({ state, subject: { ref: "main" }, asOfMs: log.now, source: "local", checkpoint } as core.ExplainInput));
+    for (const good of [undefined, { status: "verified", digest: "a".repeat(64), version: 1, pinned: true }]) expect(await ask(good)).toBe("ok");
+    for (const bad of [null, {}, "absent", { status: "ok" }, { status: undefined }, { status: "verified", digest: "x" }, { status: "verified", version: 0 }, { status: "verified", pinned: 1 }, { status: "verified", atSeq: 1 }]) {
+      expect(await ask(bad)).toBe("InvalidManifest");
+    }
+  });
+});
+
 describe("logEntries and annotations", () => {
   it("reads a range of a log ref", async () => {
     const log = await base({ refModes: { events: "log", unborn: "log" } });

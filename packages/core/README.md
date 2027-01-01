@@ -78,17 +78,34 @@ console.log(result.repoId, result.fingerprint.stateFingerprint);
 | Write a tree as a delta | `treeDeltaBetween` |
 | Integrate | `buildIntegrateInput`, `disjointPaths`, `buildIntegratedStage`, and the `Integrator` type |
 | Sign | `generateKeyPair`, `createSigner`, `signManifest`, `webauthnChallenge`, `ecdsaDerToP1363`, `ecdsaP1363ToDer` |
-| Runtime support | `detectKeyTypeSupport` |
+| Runtime support | `detectKeyTypeSupport`, `setCryptoProvider` |
 
 A `BlobSource` is anything with `get(sha256)`, such as a `Map`. `verifyRepository`, `verifyCandidate`, and `applyDelta` check blobs when you pass one.
 
 `appendArtifact` updates the state it is given. `applyDelta` returns a new replica and leaves the old one as it was.
+
+Everything that reads a bundle takes `maxRecordBytes`, the longest record to hold in memory. It defaults to 64 MiB, and a longer record is `PayloadTooLarge`.
 
 ## Key types
 
 `ml-dsa-65`, `ecdsa-p384`, `ecdsa-p256`, `ed25519`, and `webauthn-es256`. Each of the last four can be paired with an `ml-dsa-65` companion as one hybrid key.
 
 Node 24 and Bun support all five. Cloudflare Workers need the `webcrypto_modern_algorithms` compatibility flag for `ml-dsa-65`. Call `detectKeyTypeSupport()` at startup to find out. A runtime that lacks an algorithm returns `UnsupportedAlgorithm`, which says nothing about whether the signature is valid.
+
+Core ships no cryptography of its own beyond WebCrypto. Where a runtime lacks a key type, such as `ml-dsa-65` in a browser, you can supply a verifier for it:
+
+```ts
+import { setCryptoProvider } from "@bedstone/core";
+
+setCryptoProvider({
+  verify(keyType, publicKey, signature, message) {
+    if (keyType !== "ml-dsa-65") return undefined; // not implemented here
+    return myMlDsa65.verify(publicKey, signature, message);
+  },
+});
+```
+
+WebCrypto always comes first. The provider is asked only for what WebCrypto cannot verify, and only after the key and the signature passed every static check. It decides whether such a signature is valid, so use a verifier you trust. The setting holds for the whole module.
 
 ## Errors
 

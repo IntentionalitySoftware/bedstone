@@ -3792,6 +3792,7 @@
         "verdict",
         "targetDigest",
         "targetKind",
+        "targetStatus",
         "approverKeyId",
         "profile",
         "deviceBound"
@@ -4274,7 +4275,7 @@
     },
     {
       "name": "bedstone_approve",
-      "description": "Approve or reject an artifact, for one scope or for none.",
+      "description": "Approve or reject a stage, for one scope or for none.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,

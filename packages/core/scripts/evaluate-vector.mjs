@@ -14,10 +14,14 @@ function failure(error) {
 
 /** A result without the free text of its evidence gaps, which is never compared (§19.4). */
 export function comparable(result) {
+  if (result.reads) return { ...result, reads: result.reads.map(comparable) };
   if (!result.evidenceGaps) return result;
   const isFreeText = (message) => typeof message === "string" && message !== "";
   return { ...result, evidenceGaps: result.evidenceGaps.map((gap) => (isFreeText(gap.message) ? { ...gap, message: true } : gap)) };
 }
+
+/** What a read answers from when it follows a delta: the replica alone, without blobs (§22.2). */
+const asOpened = (state) => ({ bundle: { header: { blobs: "none" }, blobs: new Map(), checkpoints: [] }, state });
 
 const outcome = (result, view = (value) => value) => (result.ok ? { ok: true, ...view(result.value) } : failure(result.error));
 
@@ -126,11 +130,27 @@ export function createEvaluator(core, load) {
         : outcome(core.stateFingerprintAt(state, atSeq));
     },
 
-    async sync({ fixture, input: { baseFixture, cursor, pinnedCheckpoint, verifyBlobs, ...options } }) {
+    async sync({ fixture, input: { baseFixture, cursor, pinnedCheckpoint, verifyBlobs, reads, ...options } }) {
       const { bundle, state } = await open(baseFixture);
       const replica = { state, cursor, ...(pinnedCheckpoint ? { pinnedCheckpoint } : {}) };
       const held = verifyBlobs ? { blobs: bundle.blobs } : {};
-      return outcome(await core.applyDelta(replica, await load(fixture), { ...options, ...held }), ({ result }) => result);
+      const applied = await core.applyDelta(replica, await load(fixture), { ...options, ...held });
+      if (!applied.ok || !reads) return outcome(applied, ({ result }) => result);
+      const after = Symbol("the replica after the delta");
+      opened.set(after, asOpened(applied.value.replica.state));
+      const answers = [];
+      for (const { category, input } of reads) answers.push(await categories[category]({ fixture: after, input }));
+      opened.delete(after);
+      return outcome(applied, ({ result }) => ({ ...result, reads: answers }));
+    },
+
+    async export({ fixture, input: { sinceSeq } }) {
+      const { bundle, state } = await open(fixture);
+      const base = core.stateFingerprintAt(state, sinceSeq);
+      if (!base.ok) return failure(base.error);
+      const { stateFingerprint: baseStateFingerprint } = base.value;
+      const { logId } = bundle.header;
+      return outcome(await core.encodeBundle(state, { logId, sinceSeq, baseStateFingerprint, blobs: "none" }), (text) => ({ bundle: text }));
     },
 
     async timeline({ fixture, input }) {

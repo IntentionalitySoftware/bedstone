@@ -151,25 +151,60 @@ export function webauthnChallenge(digest: string): Result<{ bytes: Uint8Array; b
   return ok({ bytes: bytes.value, base64url: bytesToBase64Url(bytes.value) });
 }
 
+/** Verifies signatures for the key types that WebCrypto lacks in some runtime. */
+export interface CryptoProvider {
+  /**
+   * Whether `signature` verifies over `message`, exactly as §3.5 defines it, or undefined when the
+   * provider does not implement `keyType`. The bytes have passed every static check of §3.1: an ECDSA
+   * signature is `r || s`. A WebAuthn assertion arrives as `ecdsa-p256` over the bytes that the
+   * authenticator signed.
+   */
+  verify(
+    keyType: Exclude<KeyType, "webauthn-es256">,
+    publicKey: Uint8Array,
+    signature: Uint8Array,
+    message: Uint8Array,
+  ): boolean | undefined | Promise<boolean | undefined>;
+}
+
+let fallback: CryptoProvider | undefined;
+
 /**
- * Runs a WebCrypto operation. Only `NotSupportedError` is an outcome: the runtime lacks the algorithm.
- * Any other exception is an internal fault and propagates (§3.8).
+ * Sets the provider to ask when WebCrypto cannot verify a key type, or removes it. WebCrypto always
+ * comes first, and core ships no provider. The setting holds for the whole module, so an application
+ * sets it once, at start. Returns the provider that was set before.
+ */
+export function setCryptoProvider(provider: CryptoProvider | undefined): CryptoProvider | undefined {
+  const previous = fallback;
+  fallback = provider;
+  return previous;
+}
+
+/**
+ * Runs a WebCrypto operation on input that passed every static check. A runtime that lacks the
+ * algorithm has no `crypto.subtle`, throws `NotSupportedError`, or throws `TypeError` because it does
+ * not know the key format. Any other exception is an internal fault and propagates (§3.8).
  */
 async function runCrypto<T>(
   keyType: KeyType,
   operation: UnsupportedAlgorithmError["operation"],
-  run: () => Promise<T>,
+  run: (subtle: SubtleCrypto) => Promise<T>,
 ): Promise<Result<T, UnsupportedAlgorithmError>> {
-  try {
-    return ok(await run());
-  } catch (cause) {
-    if ((cause as { name?: unknown } | null)?.name !== "NotSupportedError") throw cause;
-    return err({
+  const unsupported = (reason: string): { readonly ok: false; readonly error: UnsupportedAlgorithmError } =>
+    err({
       code: "UnsupportedAlgorithm",
-      message: `This runtime cannot run ${operation} for ${keyType}`,
+      message: `This runtime cannot run ${operation} for ${keyType}: ${reason}`,
       keyType,
       operation,
     });
+  const subtle = globalThis.crypto?.subtle as SubtleCrypto | undefined;
+  if (!subtle) return unsupported("crypto.subtle is missing");
+  try {
+    return ok(await run(subtle));
+  } catch (cause) {
+    const { name, message } = (cause ?? {}) as { readonly name?: unknown; readonly message?: unknown };
+    if (name !== "NotSupportedError" && name !== "TypeError" && !(cause instanceof TypeError)) throw cause;
+    return unsupported(String(message));
   }
 }
 
@@ -186,11 +221,13 @@ async function verifyChecked(
     if (!isScalarPairInRange(type === "ecdsa-p256" ? P256 : P384, signature)) return ok(false);
   }
   const { format, importParams, signParams } = ALGORITHMS[type];
-  return runCrypto(type, "verify", async () => {
-    const { subtle } = globalThis.crypto;
+  const native = await runCrypto(type, "verify", async (subtle) => {
     const key = await subtle.importKey(format as "raw", publicKey as BufferSource, importParams, false, ["verify"]);
     return subtle.verify(signParams, key, signature as BufferSource, message as BufferSource);
   });
+  if (native.ok || !fallback) return native;
+  const provided = await fallback.verify(type === "webauthn-es256" ? "ecdsa-p256" : type, publicKey, signature, message);
+  return provided === undefined ? native : ok(provided === true);
 }
 
 export interface VerifySignatureInput {
@@ -391,7 +428,8 @@ export function ecdsaP1363ToDer(signature: Uint8Array): Result<Uint8Array> {
 
 /**
  * Runs one known-answer verification per key type with a real import and verify, and reports which
- * types this runtime supports. It never consults `SubtleCrypto.supports` or a version string (§3.8).
+ * types this runtime supports, with the help of `setCryptoProvider` if one is set. It never consults
+ * `SubtleCrypto.supports` or a version string (§3.8).
  */
 export async function detectKeyTypeSupport(): Promise<Readonly<Record<KeyType, boolean>>> {
   const support: Partial<Record<KeyType, boolean>> = {};
@@ -417,8 +455,7 @@ export interface GeneratedKeyPair {
 
 export async function generateKeyPair(type: SoftwareKeyType): Promise<Result<GeneratedKeyPair>> {
   const { format, importParams } = ALGORITHMS[type];
-  return runCrypto(type, "generateKey", async () => {
-    const { subtle } = globalThis.crypto;
+  return runCrypto(type, "generateKey", async (subtle) => {
     const pair = (await subtle.generateKey(importParams, true, ["sign", "verify"])) as CryptoKeyPair;
     const publicKey = await subtle.exportKey(format as "raw", pair.publicKey);
     return { type, publicKey: bytesToBase64Url(new Uint8Array(publicKey)), privateKey: pair.privateKey };
@@ -431,8 +468,8 @@ export async function signMessage(
   privateKey: CryptoKey,
   message: Uint8Array,
 ): Promise<Result<string>> {
-  const signature = await runCrypto(type, "sign", () =>
-    globalThis.crypto.subtle.sign(ALGORITHMS[type].signParams, privateKey, message as BufferSource),
+  const signature = await runCrypto(type, "sign", (subtle) =>
+    subtle.sign(ALGORITHMS[type].signParams, privateKey, message as BufferSource),
   );
   return signature.ok ? ok(bytesToBase64Url(new Uint8Array(signature.value))) : signature;
 }

@@ -801,6 +801,10 @@
       "type": "ed25519",
       "publicKey": "uSN8AIFz51wy0AUBa7JlGId4m4GRNADFsoVXnPRX_Q0"
     },
+    "third/ed25519": {
+      "type": "ed25519",
+      "publicKey": "XKqc9JVHdBOtOPOoPPOIvaS_0Qs3eTpVt1q19CWNU-g"
+    },
     "voter/ed25519": {
       "type": "ed25519",
       "publicKey": "UogByfyXlUXtN5Zv_5aDCa2cWy--5MGdlxuCTfiixqw"

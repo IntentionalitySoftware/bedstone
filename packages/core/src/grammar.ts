@@ -14,6 +14,7 @@ export const LIMITS = {
   signers: 64,
   entries: 4096,
   establishedRefs: 1024,
+  sourceStages: 64,
   lineage: 256,
   pins: 32,
   ephemeralTargets: 32,

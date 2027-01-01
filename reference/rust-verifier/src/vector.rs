@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::bundle::{self, Bundle, Replica, VerifyOptions, apply_delta, verify_bundle};
+use crate::bundle::{
+    self, Bundle, ExportOptions, Replica, VerifyOptions, apply_delta, export, verify_bundle,
+};
 use crate::changes::{changes, policy_matches_source};
 use crate::checkpoint::{CheckpointOptions, Pin, verify_checkpoint};
 use crate::crypto::{KeyType, PublicKey, decode_b64u};
@@ -63,7 +65,7 @@ pub fn evaluate(root: &Path, request: &Value) -> Evaluated {
             )));
         }
         ("sync", Some(bytes)) => match base {
-            Some(base) => sync(&base, &bytes, input),
+            Some(base) => sync(&base, &bytes, input)?,
             None => return Err(HarnessError("sync needs a base bundle".into())),
         },
         ("policy_source", Some(bytes)) => match source {
@@ -72,18 +74,20 @@ pub fn evaluate(root: &Path, request: &Value) -> Evaluated {
         },
         ("verify", Some(bytes)) => verify(&bytes, input),
         ("checkpoint", Some(bytes)) => checkpoint(&bytes, input),
-        (_, Some(bytes)) => match read(category, &bytes, input) {
-            Some(outcome) => outcome,
-            None => return Err(HarnessError(format!("unknown category {category:?}"))),
-        },
+        ("export", Some(bytes)) => export_delta(&bytes, input),
+        (_, Some(bytes)) => read(category, reader(category)?, &bytes, input),
     };
-    Ok(outcome.map_or_else(
+    Ok(shape(outcome))
+}
+
+fn shape(outcome: Result<Value>) -> Value {
+    outcome.map_or_else(
         |error| error.to_json(),
         |mut value| {
             value["ok"] = true.into();
             value
         },
-    ))
+    )
 }
 
 fn text<'a>(input: &'a Value, name: &str, check: fn(&str) -> bool) -> Result<&'a str> {
@@ -197,7 +201,33 @@ fn verify(bytes: &[u8], input: &Value) -> Result<Value> {
     Ok(verify_bundle(&Bundle::decode(bytes)?, options)?.result)
 }
 
-fn sync(base: &[u8], bytes: &[u8], input: &Value) -> Result<Value> {
+/// Applies a delta, and then answers `input.reads` from the state of the replica (§22.2).
+fn sync(
+    base: &[u8],
+    bytes: &[u8],
+    input: &Value,
+) -> std::result::Result<Result<Value>, HarnessError> {
+    let (replica, mut result) = match apply(base, bytes, input) {
+        Ok(applied) => applied,
+        Err(error) => return Ok(Err(error)),
+    };
+    if let Some(reads) = input["reads"].as_array() {
+        let answers = reads.iter().map(|read| {
+            let category = read["category"].as_str().unwrap_or_default();
+            Ok(shape(reader(category)?(
+                None,
+                &replica.state,
+                &read["input"],
+            )))
+        });
+        result["reads"] = answers
+            .collect::<std::result::Result<Vec<_>, HarnessError>>()?
+            .into();
+    }
+    Ok(Ok(result))
+}
+
+fn apply(base: &[u8], bytes: &[u8], input: &Value) -> Result<(Replica, Value)> {
     let held = Bundle::decode(base)?;
     let base = verify_bundle(&held, VerifyOptions::default())?;
     let cursor = input.get("cursor").unwrap_or(&Value::Null);
@@ -209,14 +239,26 @@ fn sync(base: &[u8], bytes: &[u8], input: &Value) -> Result<Value> {
         pin: pin(input)?,
     };
     fields.finish()?;
-    let (_, result) = apply_delta(
+    apply_delta(
         &replica,
         &Bundle::decode(bytes)?,
         (input["verifyBlobs"] == true).then_some(&held.blobs),
         input["requireCheckpoint"] == true,
         opt_text(input, "expectedHeadFingerprint", is_fingerprint)?,
-    )?;
-    Ok(result)
+    )
+}
+
+/// The delta an exporter cuts after `input.sinceSeq`, without blobs and checkpoints (§22.2).
+fn export_delta(bytes: &[u8], input: &Value) -> Result<Value> {
+    let bundle = Bundle::decode(bytes)?;
+    let state = verify_repository(&bundle.artifacts, Options::default())?;
+    let options = ExportOptions {
+        log_id: &bundle.header.log_id,
+        since_seq: Some(integer(input, "sinceSeq")?),
+        blobs: None,
+        checkpoints: &[],
+    };
+    Ok(json!({"bundle": export(&state, options)?}))
 }
 
 fn policy_source(bytes: &[u8], source: &[u8]) -> Result<Value> {
@@ -248,14 +290,18 @@ fn checkpoint(bytes: &[u8], input: &Value) -> Result<Value> {
     Ok(verify_checkpoint(&state, &record.checkpoint, options)?.to_json())
 }
 
+/// Answers a question about a verified state. The blobs are those of its bundle, if it carried any.
+type Reader = fn(Option<&Blobs>, &State, &Value) -> Result<Value>;
+
 /// The categories that read a log which verifies offline.
-fn read(category: &str, bytes: &[u8], input: &Value) -> Option<Result<Value>> {
-    let evaluate: fn(&Bundle, &State, &Value) -> Result<Value> = match category {
-        "accept" | "promote_error" => |bundle, state, input| {
+fn reader(category: &str) -> std::result::Result<Reader, HarnessError> {
+    Ok(match category {
+        "accept" | "promote_error" => |blobs, state, input| {
             let candidate = manifest(input.get("candidate").unwrap_or(&Value::Null))?;
             let digest = candidate.digest.clone();
+            let none = Blobs::new();
             let options = Options {
-                blobs: (input["verifyBlobs"] == true).then_some(&bundle.blobs),
+                blobs: (input["verifyBlobs"] == true).then_some(blobs.unwrap_or(&none)),
                 expected_id: None,
             };
             append(state, candidate, opt_integer(input, "nowMs")?, options)?;
@@ -285,12 +331,11 @@ fn read(category: &str, bytes: &[u8], input: &Value) -> Option<Result<Value>> {
             );
             diff(state, from, to, input.get("bounds"))
         },
-        "changes" => |bundle, state, input| {
+        "changes" => |blobs, state, input| {
             let (from, to) = (
                 text(input, "from", is_digest)?,
                 text(input, "to", is_digest)?,
             );
-            let blobs = bundle.header.has_blobs.then_some(&bundle.blobs);
             changes(state, from, to, input.get("bounds"), blobs)
         },
         "blame" => |_, state, input| {
@@ -307,18 +352,20 @@ fn read(category: &str, bytes: &[u8], input: &Value) -> Option<Result<Value>> {
             let (start, end) = (integer(input, "start")?, integer(input, "end")?);
             Ok(json!({"entries": state.log_entries(name, start, end)?}))
         },
-        _ => return None,
+        _ => return Err(HarnessError(format!("unknown category {category:?}"))),
+    })
+}
+
+fn read(category: &str, evaluate: Reader, bytes: &[u8], input: &Value) -> Result<Value> {
+    let bundle = Bundle::decode(bytes)?;
+    let options = Options {
+        blobs: None,
+        expected_id: opt_text(input, "expectedId", is_repo_id)?
+            .filter(|_| !matches!(category, "explain" | "timeline")),
     };
-    Some((|| {
-        let bundle = Bundle::decode(bytes)?;
-        let options = Options {
-            blobs: None,
-            expected_id: opt_text(input, "expectedId", is_repo_id)?
-                .filter(|_| !matches!(category, "explain" | "timeline")),
-        };
-        let state = verify_repository(&bundle.artifacts, options)?;
-        evaluate(&bundle, &state, input)
-    })())
+    let state = verify_repository(&bundle.artifacts, options)?;
+    let blobs = bundle.header.has_blobs.then_some(&bundle.blobs);
+    evaluate(blobs, &state, input)
 }
 
 fn at_position(state: &State, input: &Value) -> Result<State> {
@@ -335,19 +382,7 @@ fn at_position(state: &State, input: &Value) -> Result<State> {
     Ok(state)
 }
 
-/// What the caller of `explain` states about a checkpoint (§19.1).
-fn checkpoint_status(value: &Value) -> Result<CheckpointStatus<'_>> {
-    Ok(CheckpointStatus {
-        status: text(value, "status", |s| {
-            matches!(s, "verified" | "absent" | "present_unverified")
-        })?,
-        digest: opt_text(value, "digest", is_digest)?,
-        version: opt_integer(value, "version")?,
-        pinned: value.get("pinned").and_then(Value::as_bool),
-    })
-}
-
-fn explain_request(bundle: &Bundle, state: &State, input: &Value) -> Result<Value> {
+fn explain_request(blobs: Option<&Blobs>, state: &State, input: &Value) -> Result<Value> {
     explain(
         state,
         &ExplainInput {
@@ -358,11 +393,13 @@ fn explain_request(bundle: &Bundle, state: &State, input: &Value) -> Result<Valu
             })?
             .unwrap_or("bundle"),
             expected_id: opt_text(input, "expectedId", is_repo_id)?,
-            checkpoint: input.get("checkpoint").map(checkpoint_status).transpose()?,
+            checkpoint: input
+                .get("checkpoint")
+                .map(CheckpointStatus::parse)
+                .transpose()?,
             bounds: input.get("bounds"),
             // `metadataOnly` is an extension of this program. Vectors leave blobs out of the bundle.
-            blobs: (bundle.header.has_blobs && input["metadataOnly"] != true)
-                .then_some(&bundle.blobs),
+            blobs: blobs.filter(|_| input["metadataOnly"] != true),
         },
     )
 }

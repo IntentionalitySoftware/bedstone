@@ -1,6 +1,6 @@
 //! Portable NDJSON bundles and delta sync (§16).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -13,9 +13,19 @@ use crate::error::{Code, Error, Result, ensure, err, valid};
 use crate::fields::{Fields, is_digest, is_fingerprint, is_log_id, is_repo_id};
 use crate::jcs::canonicalize;
 use crate::json::MAX_SAFE_INTEGER;
-use crate::manifest::{Kind, Manifest, VERSION, check_blob, decode_canonical};
+use crate::manifest::{
+    Body, Kind, MAX_MANIFEST_BYTES, Manifest, VERSION, check_blob, decode_canonical,
+};
 use crate::state::State;
 use crate::verify::{Blobs, Logged, Options, extend, verify_repository};
+
+/// The longest record that is read unless the caller says otherwise, without its line feed (§16.3).
+pub const DEFAULT_MAX_RECORD_BYTES: usize = 67_108_864;
+/// No canonical record other than a blob record is longer: a manifest, and room for the record
+/// around it.
+const MAX_PLAIN_RECORD_BYTES: usize = MAX_MANIFEST_BYTES + 1_024;
+/// How every canonical blob record begins, and no other record.
+const BLOB_RECORD_START: &[u8] = b"{\"bytes\":";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -96,12 +106,19 @@ struct Decoder {
 impl Bundle {
     /// Decodes a bundle, reporting the first failure in stream order (§16.3).
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        Self::decode_within(bytes, DEFAULT_MAX_RECORD_BYTES)
+    }
+
+    /// Decodes a bundle none of whose records may be longer than `max_record_bytes`.
+    pub fn decode_within(bytes: &[u8], max_record_bytes: usize) -> Result<Self> {
         let mut decoder = Decoder::default();
         let mut rest = bytes;
         while let Some(length) = rest.iter().position(|b| *b == b'\n') {
+            check_record_length(&rest[..length], max_record_bytes)?;
             decoder.line(&rest[..length])?;
             rest = &rest[length + 1..];
         }
+        check_record_length(rest, max_record_bytes)?;
         ensure(
             rest.is_empty() && !bytes.is_empty(),
             Code::BundleTruncated,
@@ -109,6 +126,21 @@ impl Bundle {
         )?;
         decoder.finish()
     }
+}
+
+/// Step 1 of §16.3: whether a record, or the part of it that the stream holds, is too long to read.
+fn check_record_length(line: &[u8], max_record_bytes: usize) -> Result<()> {
+    if !line.starts_with(BLOB_RECORD_START) && MAX_PLAIN_RECORD_BYTES <= max_record_bytes {
+        return valid(
+            line.len() <= MAX_PLAIN_RECORD_BYTES,
+            "a record other than a blob is longer than any manifest allows",
+        );
+    }
+    ensure(
+        line.len() <= max_record_bytes,
+        Code::PayloadTooLarge,
+        "a record is longer than this decoder reads",
+    )
 }
 
 impl Decoder {
@@ -342,36 +374,50 @@ pub fn export(state: &State, options: ExportOptions<'_>) -> Result<String> {
     Ok(records.iter().map(|r| canonicalize(r) + "\n").collect())
 }
 
-/// The stages, approvals, and ephemeral records logged by `base` that a replica at `base` may lack and the range needs.
-fn prerequisites(state: &State, base: &State) -> HashSet<String> {
-    let mut needed: HashSet<&str> = HashSet::new();
-    for entry in state
-        .entries()
+/// What a manifest points at that may not be durable, which a replica has to hold before it.
+fn stages_named_by(manifest: &Manifest) -> &[String] {
+    match &manifest.body {
+        Body::Approval { target_digest, .. } => std::slice::from_ref(target_digest),
+        Body::Record(record) => &record.target_digests,
+        Body::Promote(promote) => &promote.source_stages,
+        Body::Stage(stage) => stage.source_stages.as_deref().unwrap_or_default(),
+        _ => &[],
+    }
+}
+
+/// The stages, approvals, and ephemeral records logged by `base` that a replica at `base` may lack
+/// and the range needs (§16.2).
+fn prerequisites<'a>(state: &'a State, base: &State) -> HashSet<&'a str> {
+    let (logged, range) = state.entries().split_at(base.entries().len());
+    let open: HashMap<&str, &Manifest> = logged
         .iter()
-        .filter(|e| base.get(e.digest()).is_none())
-    {
-        let body = &entry.manifest;
-        needed.extend(body.approval_target());
-        let stages = body.as_stage().and_then(|s| s.source_stages.as_ref());
-        let promoted = body.as_promote().map(|p| &p.source_stages);
-        let targets = body.as_record().map(|r| &r.target_digests);
-        for list in [stages, promoted, targets].into_iter().flatten() {
-            needed.extend(list.iter().map(String::as_str));
+        .filter(|entry| !base.is_durable(entry.digest()))
+        .map(|entry| (entry.digest(), &*entry.manifest))
+        .collect();
+    let mut about: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (digest, manifest) in &open {
+        if manifest.kind != Kind::Stage {
+            for stage in stages_named_by(manifest) {
+                about.entry(stage).or_default().push(digest);
+            }
         }
     }
-    let stages: Vec<_> = needed
-        .into_iter()
-        .filter_map(|digest| state.get(digest))
-        .filter(|entry| entry.kind() == Kind::Stage)
-        .collect();
-    let lineages = stages
+    let made_durable = open.keys().copied().filter(|d| state.is_durable(d));
+    let named = range
         .iter()
-        .flat_map(|stage| stage.lineage.iter().cloned());
-    let mut out: HashSet<String> = lineages.collect();
-    out.extend(stages.iter().map(|stage| stage.digest().to_owned()));
-    out.extend(state.durable_order().iter().cloned());
-    out.retain(|digest| base.get(digest).is_some() && !base.is_durable(digest));
-    out
+        .flat_map(|entry| stages_named_by(&entry.manifest));
+    let mut wanted: Vec<&str> = made_durable.chain(named.map(String::as_str)).collect();
+    let mut needed = HashSet::new();
+    while let Some(digest) = wanted.pop() {
+        let Some(manifest) = open.get(digest) else {
+            continue;
+        };
+        if needed.insert(digest) {
+            wanted.extend(stages_named_by(manifest).iter().map(String::as_str));
+            wanted.extend(about.get(digest).into_iter().flatten());
+        }
+    }
+    needed
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -506,7 +552,7 @@ pub struct Replica {
 }
 
 /// `applyDelta` (§16.5). Returns the replica after the delta, and the result. The replica passed in
-/// is never changed. With `blobs`, the replica's own, every artifact verified here has its blobs
+/// is never changed. With `blobs`, the replica's own, every artifact the delta adds has its blobs
 /// checked.
 pub fn apply_delta(
     replica: &Replica,
@@ -532,37 +578,21 @@ pub fn apply_delta(
     )?;
 
     let held = replica.state.entries();
-    let mut log: Vec<Logged> = held
-        .iter()
-        .map(|entry| Logged {
-            seq: entry.seq,
-            manifest: Arc::clone(&entry.manifest),
-        })
-        .collect();
-    let (prerequisites, range): (Vec<_>, Vec<_>) = bundle
-        .artifacts
-        .iter()
-        .cloned()
-        .partition(|item| item.seq <= header.from_seq);
-    let mut earliest = header.from_seq + 1;
-    let mut applied = range.len();
-    for item in prerequisites {
-        if replica.state.get(&item.manifest.digest).is_some() {
-            continue;
-        }
-        let at = log.partition_point(|other| other.seq < item.seq);
+    let mut incoming = Vec::new();
+    for item in &bundle.artifacts {
+        let digest = item.manifest.digest.as_str();
+        let is_held = item.seq <= header.from_seq && replica.state.get(digest).is_some();
+        let at = held.binary_search_by_key(&item.seq, |entry| entry.seq);
+        let occupant = at.ok().map(|at| held[at].digest());
         ensure(
-            log.get(at).is_none_or(|other| other.seq != item.seq),
+            occupant == is_held.then_some(digest),
             Code::DigestMismatch,
-            "a prerequisite's seq belongs to another artifact",
+            "an artifact does not have the seq at which the replica holds it, or another one does",
         )?;
-        earliest = earliest.min(item.seq);
-        applied += 1;
-        log.insert(at, item);
+        if !is_held {
+            incoming.push(item);
+        }
     }
-    log.extend(range);
-    let mut state = replica.state.at_seq(earliest - 1);
-    let unverified = log.partition_point(|item| item.seq < earliest);
     let available = blobs.map(|held| {
         let mut all = held.clone();
         all.extend(bundle.blobs.clone());
@@ -572,7 +602,18 @@ pub fn apply_delta(
         blobs: available.as_ref(),
         expected_id: None,
     };
-    extend(&mut state, &log[unverified..], options)?;
+    // What the replica holds was verified when it arrived, so only the incoming artifacts are.
+    let mut state = State::default();
+    let mut rest = held.iter().peekable();
+    for item in &incoming {
+        while let Some(entry) = rest.next_if(|entry| entry.seq < item.seq) {
+            state.apply(Arc::clone(entry));
+        }
+        extend(&mut state, std::slice::from_ref(*item), options)?;
+    }
+    for entry in rest {
+        state.apply(Arc::clone(entry));
+    }
     ensure(
         state
             .at_seq(header.from_seq)
@@ -594,7 +635,7 @@ pub fn apply_delta(
         },
     )?;
     result["cursor"] = json!({"logId": header.log_id, "seq": header.to_seq});
-    result["appliedCount"] = applied.into();
+    result["appliedCount"] = incoming.len().into();
     let next = Replica {
         state,
         log_id: header.log_id.clone(),

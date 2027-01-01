@@ -68,6 +68,9 @@ export async function encodingVectors(suite) {
   const tree = Object.fromEntries(Array.from({ length: 39_500 }, (_, i) => [`f${i}`, entry]));
   await large.push("commit", { ref: "main", refMode: "tree", parents: [large.heads.main], tree, treeDigest: await kit.digestOf(tree), message: "" });
   await suite.verify("neg-manifest-over-4mib", "A commit whose canonical manifest is larger than 4,194,304 bytes", large, "InvalidManifest", { blobs: "none" });
+  const [header, ...others] = await kit.bundleLines(log, { logId: kit.logIdOf("oversized") });
+  await suite.add("neg-manifest-over-4mib-not-canonical", "verify", "A record that is not in canonical form is refused for its size before it is parsed", { fixture: suite.fixture("neg-manifest-over-4mib-not-canonical", [header, `${" ".repeat(4_195_328)}${others[0]}`, ...others.slice(1)]), expect: "InvalidManifest" });
+  await suite.add("neg-bundle-record-too-long", "verify", "A record that is too long is refused before its line feed, which never comes", { fixture: suite.fixture("neg-bundle-record-too-long", `${header}\n${"x".repeat(4_195_329)}`), expect: "InvalidManifest" });
 
   const values = log.clone();
   await values.record({ payload: { tie: 1424953923781206.25, small: 1e-7, large: 1e21, zero: 0 } });

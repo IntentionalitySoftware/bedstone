@@ -309,7 +309,7 @@ class Scenario {
         return [kind, body, { by: (r.chance(0.35) && this.delegated()) || this.signer(log.policy.topicRoles?.[topic] ?? kindRoles.record ?? ROLES) }];
       }
       case "approval": {
-        const target = r.chance(0.95) ? stage : r.pick(any);
+        const target = r.chance(0.92) ? stage : r.pick(any);
         const scope = r.chance(0.7) ? r.pick(SCOPES) : undefined;
         return [kind, log.approvalBody(target, { decision: r.chance(0.72) ? "approved" : "rejected", scope, comment: r.chance(0.3) ? String(r.below(9)) : undefined }), { by: this.signer(kindRoles.approval ?? ["approver"]) }];
       }
@@ -428,6 +428,7 @@ class Scenario {
       log.add({ digest: offline.value.digest, artifact: made.artifact }, seq);
       await accepted?.(offline.value);
       this.count(`accepted ${made.artifact.kind}`);
+      if (made.artifact.kind === "approval") this.invariant("an approval targets a stage", this.state.stages.has(made.artifact.targetDigest), { candidate });
       for (const name of ["treeDelta", "ephemeral", "externalTargets"]) if (made.artifact[name]) this.count(`accepted ${made.artifact.kind} with ${name}`);
     } else {
       log.keys = keys;
@@ -838,6 +839,13 @@ class Scenario {
     return r.chance(0.5) ? undefined : Object.fromEntries(r.some(names).map((name) => [name, r.pick([1, 2, 3, 20, 60, 1000, ...(r.chance(0.1) ? [0, -1, 1.5] : [])])]));
   }
 
+  /** What a caller of `explain` states about a checkpoint (§19.1), which is malformed now and then. */
+  statement() {
+    const { r } = this;
+    const statement = { status: r.pick(["verified", "absent", "present_unverified"]), ...(r.chance(0.5) ? { digest: "a".repeat(64), version: 3 } : {}), ...(r.chance(0.5) ? { pinned: r.chance(0.5) } : {}) };
+    return r.chance(0.6) ? statement : this.mutate(statement);
+  }
+
   /** Everything that reads the finished repository. */
   async questions() {
     const { r, log, state } = this;
@@ -865,7 +873,7 @@ class Scenario {
     for (let i = 0; i < 10; i++) {
       const input = {
         subject: this.subject(), asOfMs: this.time(), bounds: this.bounds(["maxChanges", "maxJsonBytes", "maxTextPatchBytes"]), ...(r.chance(0.2) ? { source: r.pick(["local", "bundle", "remote"]) } : {}),
-        ...(r.chance(0.2) ? { expectedId: log.repoId } : {}), ...(r.chance(0.2) ? { checkpoint: { status: r.pick(["verified", "absent", "present_unverified"]), ...(r.chance(0.5) ? { digest: "a".repeat(64), version: 3 } : {}), ...(r.chance(0.5) ? { pinned: r.chance(0.5) } : {}) } } : {}),
+        ...(r.chance(0.2) ? { expectedId: log.repoId } : {}), ...(r.chance(0.35) ? { checkpoint: this.statement() } : {}),
       };
       await this.ask("explain", { bundle: r.chance(0.8) ? plain : whole, input });
     }
@@ -996,8 +1004,88 @@ class Scenario {
         atSeq: r.chance(0.9) ? atSeq : r.below(atSeq + 2), ...(r.chance(0.6) ? { pinnedCheckpoint: kit.pinOf(r.pick(chain)) } : {}),
         ...(r.chance(0.6) ? { intermediates: (r.chance(0.8) ? chain.slice(0, i) : r.sample(chain, 2)).map((made) => made.artifact) } : {}),
       } });
+      if (i > 0) await this.intermediates(chain, i);
     }
     return chain.slice(0, readable);
+  }
+
+  /** One checkpoint of a chain against a pin of the first, with an altered list of intermediates (§15.2 step 9). */
+  async intermediates(chain, i) {
+    const { r } = this;
+    const given = chain.slice(r.chance(0.8) ? 1 : 0, i).map((made) => made.artifact);
+    const any = () => structuredClone(r.pick(chain).artifact);
+    const altered = r.pick([
+      () => this.mutate(any()), () => JSON.stringify(any()), () => kit.jcs(any()), () => this.mutateText(kit.jcs(any())), () => ({ ...any(), checkpointVersion: r.pick([2.5, 0, -1, "2", 2 ** 53]) }),
+      () => kit.jcs(any()).replace("{", `{"checkpointVersion":${1 + r.below(4)},`), () => this.value(), any,
+    ])();
+    const at = r.below(given.length + 1);
+    given.splice(at, r.below(2), altered);
+    const bundle = await this.bundle(this.state, { blobs: "none", checkpoints: [{ atSeq: chain[i].atSeq, checkpoint: chain[i].artifact }] });
+    await this.ask("checkpoint", { bundle, input: { atSeq: chain[i].atSeq, pinnedCheckpoint: kit.pinOf(r.pick([chain[0], chain[0], chain[i]])), intermediates: given } });
+  }
+
+  /** The same questions about the stages that the range after `seq` names, and about the refs. */
+  async reads(origin, seq) {
+    const { r, log } = this;
+    // The targetDigests of a delegation are an allowlist and not references (§5.13).
+    const named = origin.log.flatMap(({ seq: at, artifact }) => (at > seq && artifact.kind !== "delegation" ? [artifact.targetDigest, ...(artifact.targetDigests ?? []), ...(artifact.sourceStages ?? [])] : []));
+    const touched = [...new Set(named.flatMap((digest) => (origin.stages.has(digest) ? [digest, ...origin.stages.get(digest).lineage] : [])))];
+    const asOfMs = this.time();
+    const reads = [];
+    for (const digest of r.sample(touched, 4)) {
+      reads.push({ category: "gates", input: { stageDigest: digest, asOfMs } }, { category: "explain", input: { subject: { digest }, asOfMs } });
+      const { targetRef } = log.get(digest);
+      const votes = origin.log.filter(({ artifact }) => artifact.kind === "approval" && artifact.targetDigest === digest && artifact.decision === "approved").map((entry) => entry.digest);
+      const body = await log.promoteBody(digest, { ref: targetRef, ...(votes.length > 0 ? { approvals: votes } : {}) });
+      const { artifact: candidate } = await log.make("promote", body, { by: r.pick([["founder"], this.governors()]), at: log.now });
+      reads.push({ category: "accept", input: { candidate, nowMs: log.now } });
+    }
+    for (const [ref, { head }] of origin.refs) {
+      if (!head || r.chance(0.5)) continue;
+      reads.push({ category: "explain", input: { subject: { ref }, asOfMs } });
+      reads.push({ category: "blame", input: { subject: { ref }, pathOrRange: log.mode(ref) === "log" ? { start: 0, end: 1 } : r.pick(["", ...PATHS]) } });
+    }
+    return reads;
+  }
+
+  /** An honest delta gives a replica the answers of its origin about everything it touches (§16.2). */
+  async equivalence({ origin, delta, base, seq }) {
+    const reads = await this.reads(origin, seq);
+    if (reads.length === 0) return;
+    const logId = kit.logIdOf("fuzz");
+    const applied = await this.ask("sync", { bundle: delta, base, input: { cursor: { logId, seq }, reads } });
+    this.invariant("an honest delta is accepted", applied.ok === true, { seq, applied });
+    const bundle = await this.bundle(origin, { blobs: "none", toSeq: this.log.entries.at(-1).seq });
+    for (const [i, { category, input }] of reads.entries()) {
+      const there = await this.ask(category, { bundle, input });
+      this.invariant(`a replica answers ${category} like its origin`, canonical(applied.reads?.[i] ?? {}) === canonical(there), { seq, category, input, here: applied.reads?.[i], there });
+    }
+  }
+
+  /** The delta with one artifact record moved to another `seq` at or before the cursor, which may be taken or a gap. */
+  async moved({ delta, base, held, seq }) {
+    const { r } = this;
+    const records = delta.trimEnd().split("\n").map((line) => JSON.parse(line));
+    const artifacts = records.filter(({ type }) => type === "artifact");
+    const early = artifacts.filter((record) => record.seq <= seq);
+    if (artifacts.length === 0) return;
+    const record = r.pick(early.length > 0 && r.chance(0.9) ? early : artifacts);
+    const before = record.seq;
+    const taken = new Set(artifacts.map((other) => other.seq));
+    const free = Array.from({ length: seq }, (_, i) => i + 1).filter((at) => !taken.has(at));
+    if (free.length === 0) return;
+    record.seq = r.pick(free);
+    artifacts.sort((a, b) => a.seq - b.seq);
+    const rest = records.filter(({ type }) => type !== "artifact" && type !== "end");
+    const [header, ...others] = rest;
+    const count = (type) => others.filter((other) => other.type === type).length;
+    const end = { ...records.at(-1), artifactCount: artifacts.length, blobCount: count("blob"), checkpointCount: count("checkpoint") };
+    const bundle = [header, ...artifacts, ...others, end].map((line) => `${kit.jcs(line)}\n`).join("");
+    const applied = await this.ask("sync", { bundle, base, input: { cursor: { logId: header.logId, seq } } });
+    const isHeld = before <= seq && held.getEntry(record.digest) !== undefined;
+    const isTaken = held.log.some((entry) => entry.seq === record.seq);
+    if (before <= seq && (isHeld || isTaken)) this.invariant("a seq that contradicts the replica is refused", applied.errorCode === "DigestMismatch", { seq, record, applied });
+    this.count(`moved a prerequisite: ${isHeld ? "held" : "not held"}, to a seq that is ${isTaken ? "taken" : "free"}`);
   }
 
   /** Replicas at random cursors, with and without the stages that the origin still holds (§16.5). */
@@ -1020,6 +1108,13 @@ class Scenario {
         this.invariant("a delta can be cut from any cursor", false, { seq, error: delta.error });
         continue;
       }
+      if (seq <= origin.log.at(-1).seq) await this.ask("export", { bundle: await this.bundle(origin, { blobs: "none" }), input: { sinceSeq: seq } });
+      const bare = await this.bundle(held, { toSeq: seq, blobs: "none" });
+      const plain = must(await core.encodeBundle(origin, { logId, toSeq: last, sinceSeq: seq, baseStateFingerprint: core.computeStateFingerprint(held).stateFingerprint, blobs: log.blobs }));
+      await this.equivalence({ origin, delta: plain, base: bare, seq });
+      await this.moved({ delta: plain, base: bare, held, seq });
+      const metadataOnly = await this.ask("sync", { bundle: plain, base: bare, input: { cursor: { logId, seq }, verifyBlobs: true } });
+      this.invariant("a replica without blobs applies a delta that carries them", metadataOnly.ok === true, { seq, metadataOnly });
       const base = await this.bundle(held, { toSeq: seq, blobs: r.chance(0.8) ? log.blobs : "none" });
       const input = {
         cursor: { logId: r.chance(0.97) ? logId : "0".repeat(32), seq: r.chance(0.97) ? seq : seq + 1 }, ...(r.chance(0.3) ? { verifyBlobs: true } : {}), ...(r.chance(0.15) ? { requireCheckpoint: true } : {}),
@@ -1114,7 +1209,7 @@ function errorOf(error) {
 
 /** A result with only what the specification makes comparable. */
 function normal(result) {
-  if (Array.isArray(result?.results)) return { ...result, results: result.results.map(normal) };
+  for (const nested of ["results", "reads"]) if (Array.isArray(result?.[nested])) return { ...result, [nested]: result[nested].map(normal) };
   if (result?.ok !== false) return comparable(result);
   const { digest, sha256, ...rest } = result;
   return { ...rest, ...(rest.errorCode === "ReferenceUnresolved" ? { digest } : {}), ...(rest.errorCode === "BlobUnavailable" ? { sha256 } : {}) };

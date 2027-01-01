@@ -233,6 +233,25 @@ export async function gateVectors(suite) {
     await suite.append("neg-approval-two-signers", "An approval with two signers", log, ["approval", log.approvalBody(stage, scoped), { by: ["reviewer", "founder"] }], "InvalidManifest");
     const delegation = await log.delegate();
     await suite.append("neg-approval-delegated", "An approval signed through a delegation", log, ["approval", log.approvalBody(stage, scoped), { by: delegated(delegation) }], "InvalidManifest");
+    const other = log.clone();
+    const commit = await other.commit({ ref: "side" });
+    const kinds = {
+      inception: other.entries[0].digest,
+      commit,
+      stage: await other.stage(),
+      delegation,
+      record: await other.record({ targets: [commit] }),
+    };
+    kinds.approval = await other.approve(kinds.stage, scoped);
+    kinds.promote = await other.promote(kinds.stage, { approvals: [kinds.approval] });
+    kinds.revocation = await other.revoke({ delegations: [delegation] });
+    kinds.policy = await other.setPolicy({ pathRules: undefined });
+    const { stage: landed, ...rest } = kinds;
+    for (const [kind, digest] of Object.entries(rest)) {
+      await suite.append(`neg-approval-of-${kind}`, `An approval of a ${kind} artifact. Only a stage can be approved`, other, ["approval", other.approvalBody(digest, scoped), { by: "reviewer" }], "BindingMismatch");
+    }
+    await suite.append("approval-of-promoted-stage", "An approval of a stage that was promoted already", other, ["approval", other.approvalBody(landed, scoped), { by: "reviewer" }]);
+    await suite.append("record-attests-commit", "A judgment about a commit is a record", other, ["record", other.recordBody({ topic: "audit", targets: [commit], payload: { verdict: "reviewed" } }), { by: "auditor" }]);
     const approval = await log.approve(stage, scoped);
     const promoted = log.clone();
     await promoted.promote(stage, { approvals: [approval] });
