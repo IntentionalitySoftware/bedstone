@@ -1,4 +1,4 @@
-//! The BEDS-61 cross-runtime seed vectors, judged by the specification and not by what each
+//! The cross-runtime seed vectors, judged by the specification and not by what each
 //! library answered (§22.1). The probe signed free-form messages, so cases use the `message` form.
 
 use std::path::Path;

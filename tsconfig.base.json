@@ -14,8 +14,8 @@
     "exactOptionalPropertyTypes": false,
     "verbatimModuleSyntax": true,
     "declaration": true,
-    "declarationMap": true,
     "sourceMap": true,
+    "inlineSources": true,
     "isolatedModules": true,
     "forceConsistentCasingInFileNames": true,
     "skipLibCheck": true

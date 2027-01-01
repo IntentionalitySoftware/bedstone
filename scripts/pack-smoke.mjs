@@ -102,7 +102,7 @@ try {
     assert(packedPkg.license === "MIT", `${pkg.name} license expected MIT`);
     assert(packedPkg.homepage === "https://bedstone.dev", `${pkg.name} homepage mismatch`);
     assert(packedPkg.publishConfig?.access === "public", `${pkg.name} publishConfig.access must be public`);
-    assert(packedPkg.engines?.node === ">=24.0.0", `${pkg.name} engines.node mismatch`);
+    assert(packedPkg.engines?.node === ">=24.7.0", `${pkg.name} engines.node mismatch`);
     assert(
       packedPkg.repository?.url === "git+https://github.com/IntentionalitySoftware/bedstone.git" &&
         packedPkg.repository?.directory === pkg.dir,
@@ -116,8 +116,12 @@ try {
     assert(packedPkg.types === "./dist/index.d.ts", `${pkg.name} types mismatch`);
 
     const packedReadme = run("tar", ["-xOf", tgzPath, "package/README.md"]);
-    const codeFiles = files.filter((f) => /\.(?:js|d\.ts)$|\/tools\.json$/.test(f));
+    const codeFiles = files.filter((f) => /\.(?:js|d\.ts|map)$|\/tools\.json$/.test(f));
     const packedCode = run("tar", ["-xOf", tgzPath, ...codeFiles], { maxBuffer: 2 ** 28 });
+    for (const map of files.filter((f) => f.endsWith(".map"))) {
+      const { sources, sourcesContent } = JSON.parse(run("tar", ["-xOf", tgzPath, map]));
+      assert(sourcesContent?.length === sources.length, `${pkg.name} ships ${map} without the sources it names`);
+    }
     for (const pat of FORBIDDEN_PATTERNS) {
       assert(!pat.test(packedPkgRaw), `${pkg.name} package.json leaked consumer identifier matching ${pat}`);
       assert(!pat.test(packedReadme), `${pkg.name} README.md leaked consumer identifier matching ${pat}`);

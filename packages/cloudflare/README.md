@@ -58,12 +58,12 @@ wrangler secret put BEDSTONE_TOKEN_HMAC_SECRET
 | `BEDSTONE_TOKEN_ED25519_PUBLIC_KEY` | Public key of `ed25519` access tokens, in base64url. The private key stays with the issuer. |
 | `BEDSTONE_CHECKPOINT_KEYS` | Secret. JSON array of `{ keyId, type, privateKey, companionPrivateKey? }`, with PKCS #8 keys in base64url. The host signs a checkpoint when these keys meet the quorum of the `checkpointPolicy`. |
 | `BEDSTONE_RESOURCE_LIMITS` | JSON object with configuration keys of §21.6, for example `{"maxOpenStagesPerRepo":500}`. A malformed value makes every route except `/health` answer 500. Defaults are never substituted. |
-| `BEDSTONE_EDGE_BLOB_CACHE` | `"true"` keeps blobs from R2 in the cache of the data center. Off by default. |
+| `BEDSTONE_EDGE_BLOB_CACHE` | `"true"` keeps blobs from R2 in the cache of the data center, for at most one day. Off by default. |
 | `BEDSTONE_RATE_LIMITER` | Optional rate limiting binding, asked once for each authenticated request except `POST /artifacts`. |
 
 ## Repositories
 
-A repository lives under `/repos/{repo}/`. `{repo}` is its `RepoId`, or an alias that matches `^[a-z0-9][a-z0-9-]{0,62}$`. It is stored under the name it was created with, and answers only to that name.
+A repository lives under `/repos/{repo}/`. `{repo}` is its `RepoId`, or an alias that matches `^[a-z0-9][a-z0-9-]{0,62}$`. A repository created under an alias answers to its `RepoId` too, for tokens and for paths. The host holds each repository once: creating it again under another name is refused with `DuplicateArtifact` (409).
 
 To create one, upload the blobs of the inception artifact with `PUT /blobs`, then send the artifact to `POST /inception`. Uploads work before the repository exists.
 
@@ -92,7 +92,8 @@ Tokens limit who may use the host. They never stand in for a signature.
 - **One order.** Artifacts are appended one at a time. An artifact, its projections, the new state fingerprint, and its outbox event are written in one transaction.
 - **Containment first.** A `revocation` or a `policy` is never refused for a rate or a quota, has its own operation slots, and goes ahead of other waiting writes.
 - **R2 never holds up the log.** The host asks R2 about blobs while other writes proceed, then verifies the artifact again if the log changed.
-- **Collection changes no conclusion.** Only stages that are not durable and have expired are collected, together with what depends on them. Every past fingerprint stays the same.
+- **Collection changes no conclusion.** Only stages that are not durable and have expired are collected, together with what depends on them. A stage waits while an unexpired stage integrates it. Every past fingerprint stays the same.
+- **Reads are bounded.** Answers, and the blobs read to compute them, count against `maxInFlightBytes`. `maxDiffChanges`, `maxDiffJsonBytes`, and `maxDiffPatchBytes` are the most that a `GET /diff?content=true` or `GET /explain` may ask for; more is `PayloadTooLarge` (413). One `GET /stages` looks at 1,000 stages at most, so follow `nextAfterSeq` until it is absent, even after a short page.
 - **Projections are disposable.** `POST /verify-and-rebuild` verifies the log offline, rebuilds every projection and the search index, and names the projections it had to repair. It changes nothing when the log or a blob is damaged.
 
 Blobs up to `inlineBlobMaxBytes` (256 KiB by default) are stored in SQLite. Search covers only those, and says `partial: true` when the tree has files it could not search.
@@ -105,7 +106,7 @@ Three things to know if you erase for legal reasons:
 
 - Cloudflare keeps point-in-time recovery data of a Durable Object for up to 30 days. The host cannot clear it.
 - If R2 is unavailable, the repository is erased at once and the host repeats the deletion of its objects until it works.
-- Copies in the edge cache can no longer be requested, and expire on their own.
+- Copies in the edge cache can no longer be requested. The host deletes those of the data center that runs the erasure. Those of other data centers, which it cannot reach, expire within a day.
 
 ## Events
 

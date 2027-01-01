@@ -20,7 +20,7 @@ This is version 0.3. It does not read v0.2 repositories, bundles, or tokens.
 
 ## Quickstart
 
-The packages are not on npm yet, so build them from this repository. You need Node.js 24 or later and pnpm.
+The packages are not on npm yet, so build them from this repository. You need Node.js 24.7 or later and pnpm.
 
 ```bash
 pnpm install && pnpm build
