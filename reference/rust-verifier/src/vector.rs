@@ -1,203 +1,396 @@
-//! Evaluation of `conformance/v0.2` vectors.
+//! Evaluates conformance vectors, and arbitrary requests in the same form (§22.2).
 
 use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::bundle::Bundle;
-use crate::checkpoint::{VerifiedCheckpoint, verify_checkpoint};
-use crate::diff::Bounds;
-use crate::error::{Code, Error, Result, err};
-use crate::explain::{ExplainInput, explain};
+use crate::bundle::{self, Bundle, Replica, VerifyOptions, apply_delta, verify_bundle};
+use crate::checkpoint::{CheckpointOptions, Pin, verify_checkpoint};
+use crate::crypto::{KeyType, PublicKey, decode_b64u};
+use crate::error::{Code, Result, err, valid};
+use crate::explain::{CheckpointStatus, ExplainInput, explain};
+use crate::fields::{Fields, is_digest, is_fingerprint, is_log_id, is_repo_id};
 use crate::gates::evaluate_stage_gates;
-use crate::manifest::{MAX_SAFE_INTEGER, Pin};
-use crate::state::{Mode, State, verify_repository};
+use crate::history::{blame, diff};
+use crate::json::MAX_SAFE_INTEGER;
+use crate::manifest::Manifest;
+use crate::state::State;
+use crate::timeline::timeline;
+use crate::verify::{Blobs, Options, append, challenge, verify_repository};
+use crate::webauthn::{Assertion, RelyingParty};
 
-/// Evaluates `vector` against fixtures under `root`, producing the shape of its `expected` member.
-pub fn evaluate(root: &Path, vector: &Value) -> Value {
-    run(root, vector).unwrap_or_else(|error| error_json(&error))
-}
+/// A request this program cannot evaluate. It says nothing about the protocol.
+#[derive(Debug)]
+pub struct HarnessError(pub String);
 
-fn error_json(error: &Error) -> Value {
-    let mut out = json!({"ok": false, "errorCode": error.code.to_string()});
-    if let Some(block) = &error.promotion {
-        out["stageDigest"] = json!(block.stage_digest);
-        out["evaluatedPolicy"] = json!(block.evaluated_policy);
-        out["unmetGates"] = block
-            .unmet_gates
-            .iter()
-            .map(|gate| {
-                json!({
-                    "scope": gate.scope,
-                    "required": gate.required,
-                    "achieved": gate.achieved,
-                    "distinctFromAuthor": gate.distinct_from_author,
-                })
-            })
-            .collect();
-        out["nextActions"] = json!(block.next_actions);
-    }
-    out
-}
+type Evaluated = std::result::Result<Value, HarnessError>;
 
-fn member<'a>(input: &'a Value, name: &str) -> Result<&'a str> {
-    input[name].as_str().map_or_else(
-        || err(Code::InvalidManifest, format!("vector input lacks {name}")),
-        Ok,
-    )
-}
-
-fn time(input: &Value) -> Result<u64> {
-    input["asOfMs"].as_u64().map_or_else(
-        || err(Code::InvalidManifest, "vector input lacks asOfMs"),
-        Ok,
-    )
-}
-
-fn run(root: &Path, vector: &Value) -> Result<Value> {
-    let input = &vector["input"];
-    let path = root.join(member(vector, "fixture")?);
-    let bytes = std::fs::read(&path).or_else(|e| {
-        err(
-            Code::InvalidManifest,
-            format!("cannot read {}: {e}", path.display()),
-        )
-    })?;
-    let mode = match input["mode"].as_str() {
-        Some("live") => Mode::Live {
-            now_ms: time(input)?,
+/// Evaluates `{ category, fixture? | bundle?, input }` and returns the shape of `expected`:
+/// `{ ok: true, … }`, or `{ ok: false, errorCode, … }`. `fixture` is a path under `root`, and
+/// `bundle` is the text of a bundle.
+pub fn evaluate(root: &Path, request: &Value) -> Evaluated {
+    let Some(category) = request["category"].as_str() else {
+        return Err(HarnessError("the request has no category".into()));
+    };
+    let empty = json!({});
+    let input = request.get("input").unwrap_or(&empty);
+    let fixture = |path: &str| {
+        std::fs::read(root.join(path)).map_err(|e| HarnessError(format!("{path}: {e}")))
+    };
+    let bytes = match (&request["bundle"], &request["fixture"]) {
+        (Value::String(text), _) => Some(text.clone().into_bytes()),
+        (_, Value::String(path)) => Some(fixture(path)?),
+        _ => None,
+    };
+    let base = match (&input["baseBundle"], &input["baseFixture"]) {
+        (Value::String(text), _) => Some(text.clone().into_bytes()),
+        (_, Value::String(path)) => Some(fixture(path)?),
+        _ => None,
+    };
+    let outcome = match (category, bytes) {
+        ("crypto", _) => crypto(input),
+        ("replay", bytes) => replay(bytes.as_deref(), input),
+        (_, None) => {
+            return Err(HarnessError(format!(
+                "category {category:?} needs a bundle"
+            )));
+        }
+        ("sync", Some(bytes)) => match base {
+            Some(base) => sync(&base, &bytes, input),
+            None => return Err(HarnessError("sync needs a base bundle".into())),
         },
-        _ => Mode::Offline,
+        ("verify", Some(bytes)) => verify(&bytes, input),
+        ("checkpoint", Some(bytes)) => checkpoint(&bytes, input),
+        (_, Some(bytes)) => match read(category, &bytes, input) {
+            Some(outcome) => outcome,
+            None => return Err(HarnessError(format!("unknown category {category:?}"))),
+        },
     };
-    let bundle = Bundle::decode(&bytes)?;
-    let category = member(vector, "category")?;
-    let expected_id = input["expectedId"].as_str();
-    // The bundle header pins inception when the caller supplies no trust anchor.
-    let anchor = if category == "explain" {
-        None
-    } else {
-        expected_id
-    };
-    let state = verify_repository(
-        &bundle.artifacts,
-        Some(anchor.unwrap_or(&bundle.bedstone_id)),
-        mode,
-        Some(&bundle.blobs),
-    )?;
-    let pin = match &input["pinnedCheckpoint"] {
-        Value::Null => None,
-        pin => Some(Pin::parse(pin)?),
-    };
+    Ok(outcome.map_or_else(
+        |error| error.to_json(),
+        |mut value| {
+            value["ok"] = true.into();
+            value
+        },
+    ))
+}
 
-    match category {
-        "verify" => {
-            let mut out = json!({
-                "ok": true,
-                "bedstoneId": state.bedstone_id,
-                "artifactCount": state.entries().len(),
-                "blobCount": bundle.blobs.len(),
-                "activePolicyDigest": state.active_policy_digest,
-                "refs": state.refs,
-            });
-            if input["requireCheckpoint"] == true {
-                let checkpoint = required_checkpoint(&bundle, &state, pin.as_ref(), mode)?;
-                out["checkpointDigest"] = json!(checkpoint.digest);
-                out["checkpointVersion"] = json!(checkpoint.version);
-            }
-            Ok(out)
-        }
-        "gates" => {
-            let evaluation = evaluate_stage_gates(
-                &state,
-                member(input, "subject")?,
-                member(input, "targetRef")?,
-                time(input)?,
-            )?;
-            Ok(json!({
-                "ok": true,
-                "ready": evaluation.ready(),
-                "rejected": evaluation.rejected(),
-                "missingScopes": evaluation.missing_scopes(),
-                "gates": evaluation.gates.iter().map(|gate| gate.to_json()).collect::<Vec<_>>(),
-                "ungatedRejectionDigests": evaluation.ungated_rejection_digests(),
-            }))
-        }
-        "checkpoint" => {
-            let checkpoint = required_checkpoint(&bundle, &state, pin.as_ref(), mode)?;
-            Ok(json!({
-                "ok": true,
-                "checkpointDigest": checkpoint.digest,
-                "checkpointVersion": checkpoint.version,
-                "verifiedSigners": checkpoint.verified_signers,
-                "nextPin": checkpoint.next_pin.to_json(),
-            }))
-        }
-        "explain" => {
-            let checkpoint = match &bundle.checkpoint {
-                None if input["requireCheckpoint"] != true => None,
-                _ => Some(required_checkpoint(&bundle, &state, pin.as_ref(), mode)?),
-            };
-            let defaults = Bounds::default();
-            let bound = |name: &str, default: u64| match &input["bounds"][name] {
-                Value::Null => Ok(default),
-                value => match value
-                    .as_u64()
-                    .filter(|n| (1..=MAX_SAFE_INTEGER).contains(n))
-                {
-                    Some(n) => Ok(n),
-                    None => err(
-                        Code::InvalidManifest,
-                        format!("bounds.{name} must be a positive safe integer"),
-                    ),
-                },
-            };
-            let result = explain(
-                &state,
-                &ExplainInput {
-                    subject: member(input, "subject")?,
-                    as_of_ms: time(input)?,
-                    source: input["source"].as_str().unwrap_or("bundle"),
-                    expected_id,
-                    checkpoint: checkpoint.as_ref(),
-                    pinned: pin.is_some(),
-                    blobs: (input["metadataOnly"] != true).then_some(&bundle.blobs),
-                    bounds: Bounds {
-                        max_changes: usize::try_from(bound(
-                            "maxChanges",
-                            defaults.max_changes as u64,
-                        )?)
-                        .unwrap_or(usize::MAX),
-                        max_json_bytes: bound("maxJsonBytes", defaults.max_json_bytes)?,
-                        max_text_patch_bytes: bound(
-                            "maxTextPatchBytes",
-                            defaults.max_text_patch_bytes,
-                        )?,
-                    },
-                },
-            )?;
-            Ok(json!({"ok": true, "explain": result}))
-        }
-        "promote_error" => {
-            let candidate = &input["candidateArtifact"];
-            state
-                .verify_artifact(candidate, mode, Some(&bundle.blobs))
-                .map(|_| json!({"ok": true}))
-        }
-        other => err(
-            Code::InvalidManifest,
-            format!("unknown vector category {other:?}"),
-        ),
+fn text<'a>(input: &'a Value, name: &str, check: fn(&str) -> bool) -> Result<&'a str> {
+    match input[name].as_str().filter(|text| check(text)) {
+        Some(text) => Ok(text),
+        None => err(Code::InvalidManifest, format!("input.{name} is malformed")),
     }
 }
 
-fn required_checkpoint(
-    bundle: &Bundle,
-    state: &State,
-    pin: Option<&Pin>,
-    mode: Mode,
-) -> Result<VerifiedCheckpoint> {
-    match &bundle.checkpoint {
-        Some(checkpoint) => verify_checkpoint(state, checkpoint, pin, mode),
-        None => err(Code::InvalidManifest, "bundle has no checkpoint record"),
+fn opt_text<'a>(input: &'a Value, name: &str, check: fn(&str) -> bool) -> Result<Option<&'a str>> {
+    if input.get(name).is_none() {
+        return Ok(None);
     }
+    text(input, name, check).map(Some)
+}
+
+fn opt_integer(input: &Value, name: &str) -> Result<Option<u64>> {
+    match input.get(name) {
+        None => Ok(None),
+        Some(value) => match value.as_u64().filter(|n| *n <= MAX_SAFE_INTEGER) {
+            Some(n) => Ok(Some(n)),
+            None => err(Code::InvalidManifest, format!("input.{name} is malformed")),
+        },
+    }
+}
+
+fn integer(input: &Value, name: &str) -> Result<u64> {
+    match opt_integer(input, name)? {
+        Some(n) => Ok(n),
+        None => err(Code::InvalidManifest, format!("input.{name} is missing")),
+    }
+}
+
+fn digests(input: &Value, name: &str) -> Result<Vec<String>> {
+    let items = input[name].as_array().into_iter().flatten();
+    items
+        .map(|item| match item.as_str().filter(|d| is_digest(d)) {
+            Some(digest) => Ok(digest.to_owned()),
+            None => err(Code::InvalidManifest, format!("input.{name} is malformed")),
+        })
+        .collect()
+}
+
+fn pin(input: &Value) -> Result<Option<Pin>> {
+    input.get("pinnedCheckpoint").map(Pin::parse).transpose()
+}
+
+/// An artifact given as text, which must be canonical, or as a value.
+fn manifest(value: &Value) -> Result<Arc<Manifest>> {
+    Ok(Arc::new(match value {
+        Value::String(text) => Manifest::decode(text)?,
+        value => Manifest::parse(value.clone())?,
+    }))
+}
+
+/// One signature below the artifact layer.
+fn crypto(input: &Value) -> Result<Value> {
+    let Some(key_type) = input["keyType"].as_str().and_then(KeyType::parse) else {
+        return err(Code::InvalidManifest, "unknown keyType");
+    };
+    let binary = |name: &str| match input[name].as_str().and_then(decode_b64u) {
+        Some(bytes) => Ok(bytes),
+        None => err(Code::InvalidManifest, format!("{name} is not base64url")),
+    };
+    let Some(key) = PublicKey::new(key_type, binary("publicKey")?) else {
+        return err(Code::InvalidManifest, "publicKey fails its static checks");
+    };
+    let signature = binary("signature")?;
+    valid(
+        key_type.accepts_signature_length(signature.len()),
+        "the signature has the wrong length",
+    )?;
+    let digest = opt_text(input, "digest", is_digest)?;
+    if key_type == KeyType::WebauthnEs256 {
+        let assertion = Assertion::parse(
+            binary("authenticatorData")?,
+            binary("clientDataJson")?,
+            &signature,
+        )?;
+        let origins = input["allowedOrigins"].as_array().into_iter().flatten();
+        let rp = RelyingParty {
+            rp_id: text(input, "rpId", |_| true)?.to_owned(),
+            allowed_origins: origins
+                .filter_map(|o| o.as_str().map(str::to_owned))
+                .collect(),
+        };
+        let challenge = match digest {
+            Some(digest) => challenge(digest),
+            None => text(input, "message", |_| true)?.to_owned(),
+        };
+        let device_bound_only = input["deviceBoundOnly"] == true;
+        assertion.verify(&key, &challenge, &rp, device_bound_only)?;
+        return Ok(json!({"valid": true}));
+    }
+    let message = match digest {
+        Some(digest) => format!("bedstone:0.3:{digest}").into_bytes(),
+        None => binary("message")?,
+    };
+    Ok(json!({"valid": key.verify(&message, &signature)}))
+}
+
+fn verify(bytes: &[u8], input: &Value) -> Result<Value> {
+    let pin = pin(input)?;
+    let options = VerifyOptions {
+        expected_id: opt_text(input, "expectedId", is_repo_id)?,
+        verify_blobs: input["verifyBlobs"] == true,
+        require_checkpoint: input["requireCheckpoint"] == true,
+        pin: pin.as_ref(),
+        expected_head_fingerprint: opt_text(input, "expectedHeadFingerprint", is_fingerprint)?,
+    };
+    Ok(verify_bundle(&Bundle::decode(bytes)?, options)?.result)
+}
+
+fn sync(base: &[u8], bytes: &[u8], input: &Value) -> Result<Value> {
+    let base = verify_bundle(&Bundle::decode(base)?, VerifyOptions::default())?;
+    let cursor = input.get("cursor").unwrap_or(&Value::Null);
+    let mut fields = Fields::new(cursor, "cursor")?;
+    let replica = Replica {
+        state: base.state,
+        log_id: fields.text("logId", is_log_id)?,
+        seq: fields.timestamp("seq")?,
+        pin: pin(input)?,
+    };
+    fields.finish()?;
+    let (_, result) = apply_delta(
+        &replica,
+        &Bundle::decode(bytes)?,
+        input["requireCheckpoint"] == true,
+        opt_text(input, "expectedHeadFingerprint", is_fingerprint)?,
+    )?;
+    Ok(result)
+}
+
+fn checkpoint(bytes: &[u8], input: &Value) -> Result<Value> {
+    let bundle = Bundle::decode(bytes)?;
+    let state = verify_repository(&bundle.artifacts, Options::default())?;
+    let at_seq = opt_integer(input, "atSeq")?;
+    let records = &bundle.checkpoints;
+    let offered = records
+        .iter()
+        .rposition(|record| at_seq.is_none_or(|seq| record.at_seq == seq))
+        .or(records.len().checked_sub(1));
+    let Some(offered) = offered else {
+        return err(Code::CheckpointRequired, "the bundle has no checkpoint");
+    };
+    let record = &records[offered];
+    let state = state.at_seq(at_seq.unwrap_or(record.at_seq));
+    valid(!state.is_empty(), "atSeq precedes the repository")?;
+    let intermediates = match input["intermediates"].as_array() {
+        Some(given) => given.clone(),
+        None => {
+            let earlier = records[..offered].iter();
+            earlier.map(|r| r.checkpoint.raw.clone()).collect()
+        }
+    };
+    let pin = pin(input)?;
+    let options = CheckpointOptions {
+        pin: pin.as_ref(),
+        intermediates: &intermediates,
+        timestamp_hook: None,
+    };
+    Ok(verify_checkpoint(&state, &record.checkpoint, options)?.to_json())
+}
+
+/// The categories that read a log which verifies offline.
+fn read(category: &str, bytes: &[u8], input: &Value) -> Option<Result<Value>> {
+    let evaluate: fn(&Bundle, &State, &Value) -> Result<Value> = match category {
+        "accept" | "promote_error" => |bundle, state, input| {
+            let candidate = manifest(input.get("candidate").unwrap_or(&Value::Null))?;
+            let digest = candidate.digest.clone();
+            let options = Options {
+                blobs: (input["verifyBlobs"] == true).then_some(&bundle.blobs),
+                expected_id: None,
+            };
+            append(state, candidate, opt_integer(input, "nowMs")?, options)?;
+            Ok(json!({"digest": digest}))
+        },
+        "gates" => |_, state, input| {
+            let digest = text(input, "stageDigest", is_digest)?;
+            evaluate_stage_gates(state, digest, integer(input, "asOfMs")?)
+        },
+        "durable" => |_, state, input| {
+            let collected = digests(input, "collect")?;
+            let log = bundle::collect(state, &collected)?;
+            let state = verify_repository(&log, Options::default())?;
+            let state = at_position(&state, input)?;
+            Ok(json!({
+                "durableCount": state.durable_order().len(),
+                "durableOrder": state.durable_order(),
+                "fingerprint": state.fingerprint().to_json(),
+            }))
+        },
+        "fingerprint" => |_, state, input| Ok(at_position(state, input)?.fingerprint().to_json()),
+        "timeline" => |_, state, input| timeline(state, input),
+        "diff" => |_, state, input| {
+            let (from, to) = (
+                text(input, "from", is_digest)?,
+                text(input, "to", is_digest)?,
+            );
+            diff(state, from, to, input.get("bounds"))
+        },
+        "blame" => |_, state, input| {
+            blame(
+                state,
+                &input["subject"],
+                &input["pathOrRange"],
+                input.get("bounds"),
+            )
+        },
+        "explain" => explain_request,
+        "log_entries" => |_, state, input| {
+            let name = text(input, "ref", |_| true)?;
+            let (start, end) = (integer(input, "start")?, integer(input, "end")?);
+            Ok(json!({"entries": state.log_entries(name, start, end)?}))
+        },
+        _ => return None,
+    };
+    Some((|| {
+        let bundle = Bundle::decode(bytes)?;
+        let options = Options {
+            blobs: None,
+            expected_id: opt_text(input, "expectedId", is_repo_id)?
+                .filter(|_| !matches!(category, "explain" | "timeline")),
+        };
+        let state = verify_repository(&bundle.artifacts, options)?;
+        evaluate(&bundle, &state, input)
+    })())
+}
+
+fn at_position(state: &State, input: &Value) -> Result<State> {
+    let Some(seq) = opt_integer(input, "atSeq")? else {
+        return Ok(state.clone());
+    };
+    valid(seq >= 1, "atSeq is at least 1")?;
+    Ok(state.at_seq(seq))
+}
+
+fn explain_request(bundle: &Bundle, state: &State, input: &Value) -> Result<Value> {
+    let pin = pin(input)?;
+    let verified = bundle
+        .checkpoints
+        .last()
+        .map(|record| {
+            let earlier = &bundle.checkpoints[..bundle.checkpoints.len() - 1];
+            let intermediates: Vec<Value> =
+                earlier.iter().map(|c| c.checkpoint.raw.clone()).collect();
+            let options = CheckpointOptions {
+                pin: pin.as_ref(),
+                intermediates: &intermediates,
+                timestamp_hook: None,
+            };
+            verify_checkpoint(&state.at_seq(record.at_seq), &record.checkpoint, options)
+        })
+        .transpose()?;
+    let blobs: Option<&Blobs> = (input["metadataOnly"] != true).then_some(&bundle.blobs);
+    explain(
+        state,
+        &ExplainInput {
+            subject: &input["subject"],
+            as_of_ms: integer(input, "asOfMs")?,
+            source: opt_text(input, "source", |s| {
+                matches!(s, "local" | "bundle" | "remote")
+            })?
+            .unwrap_or("bundle"),
+            expected_id: opt_text(input, "expectedId", is_repo_id)?,
+            checkpoint: verified.as_ref().map(|checkpoint| CheckpointStatus {
+                verified: true,
+                digest: Some(&checkpoint.digest),
+                version: Some(checkpoint.version),
+                pinned: pin.is_some(),
+            }),
+            bounds: input.get("bounds"),
+            blobs,
+        },
+    )
+}
+
+/// Submits artifacts one by one and reports each outcome, for differential fuzzing (§22.4).
+/// A rejected artifact leaves the state unchanged and the run continues.
+///
+/// `input.artifacts` holds artifacts as values or as raw text. They follow those of the bundle, when
+/// one is given. `input.nowMs`, when present, makes every submission live.
+fn replay(bytes: Option<&[u8]>, input: &Value) -> Result<Value> {
+    let (mut state, blobs) = match bytes {
+        Some(bytes) => {
+            let bundle = Bundle::decode(bytes)?;
+            let state = verify_repository(&bundle.artifacts, Options::default())?;
+            (state, bundle.blobs)
+        }
+        None => (State::default(), Blobs::new()),
+    };
+    let now = opt_integer(input, "nowMs")?;
+    let options = Options {
+        blobs: (input["verifyBlobs"] == true).then_some(&blobs),
+        expected_id: opt_text(input, "expectedId", is_repo_id)?,
+    };
+    let mut results = Vec::new();
+    for artifact in input["artifacts"].as_array().into_iter().flatten() {
+        let outcome = manifest(artifact).and_then(|candidate| {
+            let digest = candidate.digest.clone();
+            Ok((digest, append(&state, candidate, now, options)?))
+        });
+        results.push(match outcome {
+            Ok((digest, next)) => {
+                state = next;
+                json!({
+                    "ok": true,
+                    "digest": digest,
+                    "stateFingerprint": state.fingerprint().state_fingerprint,
+                })
+            }
+            Err(error) => error.to_json(),
+        });
+    }
+    let mut out = json!({"results": results});
+    if !state.is_empty() {
+        out["fingerprint"] = state.fingerprint().to_json();
+    }
+    Ok(out)
 }

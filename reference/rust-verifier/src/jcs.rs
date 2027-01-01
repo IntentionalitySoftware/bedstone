@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::error::{Code, Result, err};
+use sha2::{Digest, Sha256};
 
 /// Serializes `value` as RFC 8785 canonical JSON.
 pub fn canonicalize(value: &Value) -> String {
@@ -11,10 +11,22 @@ pub fn canonicalize(value: &Value) -> String {
     out
 }
 
-/// Parses `text` as JSON.
-pub fn parse(text: &str) -> Result<Value> {
-    serde_json::from_str(text)
-        .or_else(|e| err(Code::InvalidManifest, format!("malformed JSON: {e}")))
+pub fn sha256(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(sha256(bytes))
+}
+
+/// SHA-256 of the canonical form of `value`, as 64 lowercase hex characters.
+pub fn digest(value: &Value) -> String {
+    sha256_hex(canonicalize(value).as_bytes())
+}
+
+/// The prefixed form that fingerprints and running digests use (§2.3).
+pub fn fingerprint(value: &Value) -> String {
+    format!("sha256:{}", digest(value))
 }
 
 /// Orders keys by UTF-16 code unit, which differs from code-point order above U+FFFF.
@@ -139,6 +151,11 @@ fn shortest_digits(n: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json::{MAX_DEPTH, parse_strict};
+
+    fn parse(text: &str) -> crate::error::Result<Value> {
+        parse_strict(text, MAX_DEPTH)
+    }
 
     #[test]
     fn numbers_match_rfc8785_appendix_b() {

@@ -1,26 +1,38 @@
-//! Deterministic `explain` (`schemaVersion: 1`).
+//! Deterministic `explain`, `schemaVersion: 2` (§19).
+
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
-use crate::bundle::Blobs;
-use crate::checkpoint::VerifiedCheckpoint;
-use crate::diff::{Bounds, Content, Diff, diff_trees, load, path_order};
-use crate::error::{Code, Result, ensure, err};
-use crate::gates::{self, Evidence, target_ref, unique};
-use crate::manifest::Kind;
-use crate::state::{Attribution, Entry, State};
+use crate::changes::{Bounds, Changes, describe};
+use crate::error::{Code, Result, ensure};
+use crate::gates::{Candidates, Context, StageGates};
+use crate::history::resolve;
+use crate::manifest::{Body, Content, Delegation, Kind, Promote, RefMode};
+use crate::policy::Policy;
+use crate::state::{Entry, State};
+use crate::verify::Blobs;
 
+/// What the caller established about a checkpoint (§15).
+#[derive(Clone, Copy, Debug)]
+pub struct CheckpointStatus<'a> {
+    pub verified: bool,
+    pub digest: Option<&'a str>,
+    pub version: Option<u64>,
+    pub pinned: bool,
+}
+
+#[derive(Clone, Copy)]
 pub struct ExplainInput<'a> {
-    pub subject: &'a str,
+    /// `{ digest }` or `{ ref }`.
+    pub subject: &'a Value,
     pub as_of_ms: u64,
+    /// `local`, `bundle`, or `remote`.
     pub source: &'a str,
     pub expected_id: Option<&'a str>,
-    /// A checkpoint already verified against this state.
-    pub checkpoint: Option<&'a VerifiedCheckpoint>,
-    pub pinned: bool,
-    /// `None` yields a metadata-only explanation.
+    pub checkpoint: Option<CheckpointStatus<'a>>,
+    pub bounds: Option<&'a Value>,
     pub blobs: Option<&'a Blobs>,
-    pub bounds: Bounds,
 }
 
 /// A JSON object that skips absent members.
@@ -41,635 +53,560 @@ impl Object {
     }
 }
 
-/// The parts of a result that vary by artifact kind.
+/// The parts of a result that vary by kind.
 #[derive(Default)]
-struct Body {
+struct Explained {
     evaluation: &'static str,
+    policy: String,
     basis: Object,
     status: &'static str,
     gates: Vec<Value>,
+    implicit_gate: Option<Value>,
     next_actions: Vec<Value>,
-    diff: Diff,
-    /// `promotion`, `decision`, and `details`.
+    changes: Changes,
+    entries: Vec<Value>,
+    /// `promotion`, `decision`, or `details`.
     extra: Object,
 }
 
+/// `explainArtifact`.
 pub fn explain(state: &State, input: &ExplainInput<'_>) -> Result<Value> {
+    let bounds = Bounds::parse(input.bounds)?;
     ensure(
-        input.expected_id.is_none_or(|id| id == state.bedstone_id),
+        input.expected_id.is_none_or(|id| id == state.repo_id()),
         Code::DigestMismatch,
-        "repository does not match the expected identity",
+        "the repository is not the expected one",
     )?;
     let (entry, requested_ref) = resolve(state, input.subject)?;
-    let explainer = Explainer { state, input };
-    let mut body = match entry.manifest.kind {
-        Kind::Stage => explainer.stage(entry)?,
-        Kind::Promote => explainer.promotion(entry)?,
-        Kind::Approval => explainer.decision(entry)?,
-        Kind::Inception | Kind::Commit | Kind::Policy => explainer.branch(entry)?,
-        Kind::TicketDelta | Kind::Note | Kind::Alert => explainer.record(entry),
+    let explainer = Explainer {
+        state,
+        as_of: input.as_of_ms,
+        blobs: input.blobs,
+        bounds,
     };
+    let mut explained = explainer.explain(entry)?;
 
+    let checkpoint = input.checkpoint;
     let mut basis = Object::default();
     basis
         .set("source", input.source)
-        .set("evaluation", body.evaluation)
+        .set("evaluation", explained.evaluation)
         .set("asOfMs", input.as_of_ms)
-        .set("bedstoneId", state.bedstone_id.as_str())
+        .set("repoId", state.repo_id())
         .set("repositoryVerified", true)
         .set("expectedIdMatched", input.expected_id.map(|_| true))
         .set(
             "checkpoint",
-            if input.checkpoint.is_some() {
-                "verified"
-            } else {
-                "absent"
+            match checkpoint {
+                None => "absent",
+                Some(c) if c.verified => "verified",
+                Some(_) => "present_unverified",
             },
         )
-        .maybe(
-            "checkpointDigest",
-            input.checkpoint.map(|c| c.digest.as_str()),
-        )
-        .maybe("checkpointVersion", input.checkpoint.map(|c| c.version))
+        .maybe("checkpointDigest", checkpoint.and_then(|c| c.digest))
+        .maybe("checkpointVersion", checkpoint.and_then(|c| c.version))
         .set(
             "freshness",
-            match (input.checkpoint, input.pinned) {
-                (None, _) => "unknown",
-                (Some(_), true) => "pinned",
-                (Some(_), false) => "unpinned",
+            match checkpoint.filter(|c| c.verified) {
+                None => "unknown",
+                Some(c) if c.pinned => "pinned",
+                Some(_) => "unpinned",
             },
+        )
+        .set("stateFingerprint", state.fingerprint().state_fingerprint)
+        .set("evaluatedPolicy", explained.policy.as_str())
+        .set(
+            "policySignerKeyIds",
+            state.logged(&explained.policy).manifest.author_key_ids(),
         );
-    basis.0.append(&mut body.basis.0);
+    basis.0.append(&mut explained.basis.0);
 
     let mut result = Object::default();
     result
-        .set("schemaVersion", 1)
+        .set("schemaVersion", 2)
         .set("subject", subject(state, entry, requested_ref))
         .set("basis", basis.0)
-        .set("changes", body.diff.changes)
-        .set("status", body.status)
-        .set("gates", body.gates)
-        .set("nextActions", body.next_actions)
-        .set("evidenceGaps", body.diff.evidence_gaps)
-        .set("truncated", body.diff.truncated)
+        .set("status", explained.status)
+        .set("durable", state.is_durable(entry.digest()))
+        .set("changes", explained.changes.changes)
+        .set("entries", explained.entries)
+        .set("gates", explained.gates)
+        .maybe("implicitGate", explained.implicit_gate)
+        .set("nextActions", explained.next_actions)
+        .set("evidenceGaps", explained.changes.evidence_gaps)
+        .set("truncated", explained.changes.truncated)
         .set("extensions", json!({}));
-    result.0.append(&mut body.extra.0);
+    result.0.append(&mut explained.extra.0);
     Ok(Value::Object(result.0))
 }
 
-/// Resolves an exact digest, then an exact ref, then an unambiguous digest prefix.
-/// A ref name that is also a prefix of another artifact's digest is ambiguous, and a full-length
-/// digest never names a ref.
-fn resolve<'a>(state: &'a State, subject: &'a str) -> Result<(&'a Entry, Option<&'a str>)> {
-    ensure(
-        !subject.trim().is_empty(),
-        Code::InvalidManifest,
-        "subject is empty",
-    )?;
-    if let Some(entry) = state.get(subject) {
-        return Ok((entry, None));
-    }
-    let is_hex = subject
-        .bytes()
-        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    let mut matches = state
-        .entries()
-        .iter()
-        .filter(|e| is_hex && (4..=63).contains(&subject.len()) && e.digest.starts_with(subject));
-    let reference = state
-        .refs
-        .get(subject)
-        .filter(|_| !(is_hex && subject.len() == 64));
-    if let Some(head) = reference {
-        ensure(
-            !matches.any(|e| e.digest != *head),
-            Code::InvalidManifest,
-            format!("{subject} is both a ref name and a prefix of another digest"),
-        )?;
-        return Ok((
-            state.get(head).expect("refs name logged artifacts"),
-            Some(subject),
-        ));
-    }
-    match (matches.next(), matches.next()) {
-        (Some(entry), None) => Ok((entry, None)),
-        (Some(_), Some(_)) => err(
-            Code::InvalidManifest,
-            format!("digest prefix {subject} is ambiguous"),
-        ),
-        _ => err(
-            Code::BindingMismatch,
-            format!("{subject} is not in verified history"),
-        ),
-    }
-}
-
-fn author_ids(entry: &Entry) -> Vec<&str> {
-    unique(entry.signatures.iter().map(|s| &s.signer_id))
-}
-
-fn delegation(entry: &Entry) -> Option<Value> {
-    let Attribution {
-        issuer_id,
-        delegate_id,
-        cert_digest,
-        claims,
-    } = entry
-        .signatures
-        .iter()
-        .find_map(|s| s.delegation.as_ref())?;
-    let mut out = Object::default();
-    out.set("issuerId", issuer_id.as_str())
-        .set("delegateId", delegate_id.as_str())
-        .set("certDigest", cert_digest.as_str())
-        .maybe("claims", claims.as_ref().map(|c| json!(c)));
-    Some(Value::Object(out.0))
-}
-
-fn subject(state: &State, entry: &Entry, requested_ref: Option<&str>) -> Value {
+fn subject(state: &State, entry: &Entry, requested_ref: Option<String>) -> Value {
     let manifest = &entry.manifest;
-    let target = match manifest.kind {
-        Kind::Stage => Some(target_ref(entry)),
-        Kind::Approval => manifest
-            .target_digest
-            .as_deref()
-            .and_then(|digest| state.get(digest))
-            .filter(|target| target.manifest.kind == Kind::Stage)
-            .map(target_ref),
-        _ => None,
-    };
-    let reference = if manifest.kind == Kind::Inception {
-        Some("main")
-    } else {
-        manifest.reference.as_deref()
-    };
     let mut out = Object::default();
     out.set("kind", manifest.kind.name())
-        .set("digest", entry.digest.as_str())
+        .set("digest", entry.digest())
         .set("seq", entry.seq)
         .set("signedAt", manifest.signed_at)
-        .maybe("requestedRef", requested_ref)
-        .maybe("targetRef", target)
-        .maybe("ref", reference)
-        .maybe("stageId", manifest.stage_id.as_deref())
-        .maybe("stageDigest", manifest.stage_digest.as_deref())
-        .maybe("targetDigest", manifest.target_digest.as_deref())
-        .set("authorIds", author_ids(entry))
-        .maybe("delegation", delegation(entry));
+        .set("authorKeyIds", manifest.author_key_ids())
+        .maybe("delegation", state.attribution(entry, true))
+        .maybe("requestedRef", requested_ref);
+    if let Some((name, mode)) = manifest.target() {
+        out.set("ref", name).set("refMode", mode.name());
+    }
+    match &manifest.body {
+        Body::Stage(stage) => {
+            out.maybe("stageId", stage.stage_id.as_deref())
+                .maybe("sourceStages", stage.source_stages.clone());
+        }
+        Body::Approval { target_digest, .. } => {
+            out.set("targetDigest", target_digest.as_str());
+        }
+        Body::Record(record) => {
+            out.set("topic", record.topic.as_str())
+                .maybe("series", record.series.as_deref());
+        }
+        _ => {}
+    }
     Value::Object(out.0)
 }
 
 struct Explainer<'a> {
     state: &'a State,
-    input: &'a ExplainInput<'a>,
+    as_of: u64,
+    blobs: Option<&'a Blobs>,
+    bounds: Bounds,
 }
 
-impl Explainer<'_> {
-    fn set_policy(&self, basis: &mut Object, digest: &str) {
-        let policy = self
-            .state
-            .get(digest)
-            .expect("governing policies are logged");
-        basis
-            .set("evaluatedPolicy", digest)
-            .set("policySignerIds", author_ids(policy));
-    }
-
-    fn diff_from(&self, base: Option<&str>, entry: &Entry) -> Result<Diff> {
-        let before = base
-            .and_then(|digest| self.state.get(digest))
-            .and_then(|e| e.tree.as_ref());
-        diff_trees(
-            before,
-            entry.tree.as_ref(),
-            self.input.blobs,
-            &self.input.bounds,
-        )
-    }
-
-    fn stage(&self, stage: &Entry) -> Result<Body> {
-        match self.state.promotion_of(&stage.digest) {
-            Some(promote) => self.historical_promotion(stage, promote),
-            None => self.open_stage(stage),
+impl<'a> Explainer<'a> {
+    fn explain(&self, entry: &'a Arc<Entry>) -> Result<Explained> {
+        match &entry.manifest.body {
+            Body::Stage(_) => match self.state.promoted_by(entry.digest()) {
+                Some(promote) => {
+                    let promote = self.state.logged(promote);
+                    self.promotion(entry, entry, promote)
+                }
+                None => self.open_stage(entry),
+            },
+            Body::Promote(promote) => {
+                let stage = self.state.logged(&promote.source_stages[0]);
+                self.promotion(entry, stage, entry)
+            }
+            Body::Commit { .. } => self.commit(entry),
+            Body::Approval { .. } => Ok(self.decision(entry)),
+            Body::Inception { policy, .. } | Body::Policy { policy } => self.policy(entry, policy),
+            Body::Record(_) => Ok(self.record(entry)),
+            Body::Delegation(delegation) => Ok(self.delegation(entry, delegation)),
+            Body::Revocation {
+                key_ids,
+                delegations,
+            } => Ok(self.revocation(entry, key_ids, delegations)),
         }
     }
 
-    fn open_stage(&self, stage: &Entry) -> Result<Body> {
-        let (state, as_of) = (self.state, self.input.as_of_ms);
-        let reference = target_ref(stage);
-        let base = stage
-            .manifest
-            .base_commit
-            .as_deref()
-            .expect("stages carry base_commit");
-        let head = state.refs.get(reference).map(String::as_str);
-        let times = [as_of];
-        let evidence = Evidence::open(state, stage, &times);
-        let evaluation = gates::evaluate(state, state.active_policy(), reference, &evidence);
+    /// The tree changes or appended entries of `entry` (§19.4).
+    fn content(&self, entry: &Entry, base: Option<&str>, out: &mut Explained) -> Result<()> {
+        if !matches!(entry.manifest.target(), Some((_, RefMode::Log))) {
+            let before = base.and_then(|digest| self.state.tree(self.state.logged(digest)));
+            let after = self.state.tree(entry);
+            out.changes = describe(before, after, self.blobs, &self.bounds)?;
+            return Ok(());
+        }
+        let appended = self.state.appended(entry);
+        let first = self.first_index(entry);
+        out.changes.truncated = appended.len() as u64 > self.bounds.max_changes;
+        let cap = usize::try_from(self.bounds.max_changes).unwrap_or(usize::MAX);
+        out.entries = appended
+            .iter()
+            .take(cap)
+            .enumerate()
+            .map(|(i, item)| {
+                let mut line = item.to_json();
+                if let Some(first) = first {
+                    line["index"] = (first + i as u64).into();
+                }
+                line
+            })
+            .collect();
+        Ok(())
+    }
 
-        let restage = || {
-            head.map(|head| json!({"kind": "restage", "ref": reference, "head": head}))
-                .into_iter()
-                .collect()
+    /// The index on its ref of a log artifact's first entry. Absent for an open stage.
+    fn first_index(&self, entry: &Entry) -> Option<u64> {
+        let state = self.state;
+        let landed = match entry.kind() {
+            Kind::Stage => state.logged(state.promoted_by(entry.digest())?),
+            _ => state.logged(entry.digest()),
         };
-        let (status, next_actions) = if superseded(state, stage) {
-            ("superseded", restage())
-        } else if stage.expired_at(as_of) {
-            ("expired", restage())
-        } else if head.is_some_and(|head| head != base) {
-            ("head_advanced", restage())
-        } else if evaluation.rejected() {
-            ("rejected", Vec::new())
-        } else if !evaluation.ready() {
-            let request = |scope: &&str| json!({"kind": "request_approval", "scope": scope});
-            (
-                "awaiting_approval",
-                evaluation.missing_scopes().iter().map(request).collect(),
-            )
-        } else {
-            (
-                "ready_to_promote",
-                vec![json!({"kind": "promote", "stageDigest": stage.digest})],
-            )
-        };
-
-        let mut basis = Object::default();
-        basis
-            .set("baseCommit", base)
-            .set("headMatchesBase", head == Some(base))
-            .set("stagePolicy", stage.governing_policy.as_str())
-            .maybe("head", head);
-        self.set_policy(&mut basis, &state.active_policy_digest);
-        Ok(Body {
-            evaluation: "open_stage",
-            basis,
-            status,
-            gates: evaluation
-                .gates
+        let (_, first) = state.log_chain(landed).pop()?;
+        let before: usize = match landed.manifest.as_promote() {
+            Some(promote) if entry.kind() == Kind::Stage => promote
+                .source_stages
                 .iter()
-                .map(gates::GateStatus::to_explain_json)
-                .collect(),
+                .take_while(|digest| *digest != entry.digest())
+                .map(|digest| state.appended(state.logged(digest)).len())
+                .sum(),
+            _ => 0,
+        };
+        Some(first + before as u64)
+    }
+
+    fn open_stage(&self, entry: &Entry) -> Result<Explained> {
+        let state = self.state;
+        let stage = entry.as_stage();
+        let (name, base) = (stage.target_ref.as_str(), stage.base_commit.as_str());
+        let is_tree = matches!(stage.content, Content::Tree { .. });
+        let head = state.head(name);
+        let gates = StageGates::new(Context {
+            state,
+            policy: state.active_policy(),
+            stage: entry,
+            at: self.as_of,
+            now: None,
+            candidates: Candidates::All,
+        });
+        let integrated_by = state.integrated_by(entry.digest());
+        let superseded = is_tree
+            && state.entries().iter().any(|other| {
+                other.seq > entry.seq
+                    && other.manifest.as_promote().is_some_and(|promote| {
+                        promote.reference == name && promote.parents.iter().any(|p| p == base)
+                    })
+            });
+        let expired = stage
+            .ttl_ms
+            .is_some_and(|ttl| entry.signed_at() + ttl <= self.as_of);
+
+        let mut restage = json!({"kind": "restage", "ref": name});
+        if let Some(head) = head {
+            restage["head"] = head.into();
+        }
+        let missing = gates.missing_scopes();
+        let (status, next_actions) = if integrated_by.is_some() {
+            ("integrated", vec![])
+        } else if superseded {
+            ("superseded", vec![restage])
+        } else if expired {
+            ("expired", vec![restage])
+        } else if is_tree && head.is_some_and(|head| head != base) {
+            ("head_advanced", vec![restage])
+        } else if gates.is_rejected() {
+            ("rejected", vec![])
+        } else if !missing.is_empty() {
+            let request = |scope| json!({"kind": "request_approval", "scope": scope});
+            ("awaiting_approval", missing.iter().map(request).collect())
+        } else {
+            let promote = json!({"kind": "promote", "stageDigest": entry.digest(), "ref": name});
+            ("ready_to_promote", vec![promote])
+        };
+
+        let mut out = Explained {
+            evaluation: "open_stage",
+            policy: state.active_policy_digest().to_owned(),
+            status,
+            gates: gates.gates_json(),
+            implicit_gate: gates.implicit.as_ref().map(|gate| gate.to_json()),
             next_actions,
-            diff: self.diff_from(Some(base), stage)?,
-            extra: Object::default(),
-        })
+            ..Explained::default()
+        };
+        out.basis
+            .set("baseCommit", base)
+            .maybe("head", head)
+            .set("headMatchesBase", head == Some(base))
+            .set("stagePolicy", entry.policy_digest.as_str())
+            .maybe("integratedBy", integrated_by);
+        self.content(entry, Some(base), &mut out)?;
+        Ok(out)
     }
 
-    fn promotion(&self, promote: &Entry) -> Result<Body> {
-        let stage = promote
+    /// Explains `entry`, a promotion or a stage it landed, as the promotion was decided.
+    fn promotion(&self, entry: &Entry, stage: &Entry, landed: &Entry) -> Result<Explained> {
+        let promote: &Promote = landed
             .manifest
-            .stage_digest
-            .as_deref()
-            .and_then(|digest| self.state.get(digest));
-        self.historical_promotion(stage.expect("promotions name logged stages"), promote)
-    }
-
-    /// Explains a landed promotion purely from the evidence available when it landed.
-    fn historical_promotion(&self, stage: &Entry, promote: &Entry) -> Result<Body> {
-        let policy = self
-            .state
-            .policy(&promote.governing_policy)
-            .expect("governing policies are logged");
-        let reference = promote
-            .manifest
-            .reference
-            .as_deref()
-            .expect("promotions name a ref");
-        let parent = promote.manifest.parents.first().map(String::as_str);
-        let cited = promote.manifest.approval_digests.as_ref();
-        let times = [promote.manifest.signed_at];
-        let evidence = Evidence::promotion(stage, &times, promote.seq, cited);
-        let evaluation = gates::evaluate(self.state, policy, reference, &evidence);
-
-        let mut basis = Object::default();
-        basis
-            .maybe("baseCommit", parent)
-            .set("stagePolicy", stage.governing_policy.as_str())
-            .set("head", promote.digest.as_str());
-        self.set_policy(&mut basis, &promote.governing_policy);
-
+            .as_promote()
+            .expect("the caller passes a promotion");
+        let then = self.state.at_seq(landed.seq);
+        let gates = StageGates::new(Context {
+            state: &then,
+            policy: &landed.policy,
+            stage,
+            at: landed.signed_at(),
+            now: None,
+            candidates: Candidates::Cited(&promote.approval_digests),
+        });
+        let base = stage.as_stage().base_commit.as_str();
+        let mut out = Explained {
+            evaluation: "historical_promotion",
+            policy: landed.policy_digest.clone(),
+            status: "promoted",
+            gates: gates.gates_json(),
+            implicit_gate: gates.implicit.as_ref().map(|gate| gate.to_json()),
+            ..Explained::default()
+        };
+        out.basis
+            .set("baseCommit", base)
+            .set("head", landed.digest())
+            .set("stagePolicy", stage.policy_digest.as_str());
+        let lineage = (!stage.lineage.is_empty()).then(|| stage.lineage.clone());
         let mut promotion = Object::default();
         promotion
-            .set("promoteDigest", promote.digest.as_str())
-            .set("seq", promote.seq)
-            .set("signedAt", promote.manifest.signed_at)
-            .set("resultingRef", reference)
-            .set("stageDigest", stage.digest.as_str())
-            .set("stageAuthorIds", author_ids(stage))
-            .maybe("stageDelegation", delegation(stage))
-            .set("executorIds", author_ids(promote))
-            .set("governingPolicy", promote.governing_policy.as_str())
-            .set(
-                "approvalDigests",
-                promote
-                    .manifest
-                    .approval_digests
-                    .clone()
-                    .unwrap_or_default(),
-            )
-            .maybe("message", promote.manifest.message.as_deref());
-        let mut extra = Object::default();
-        extra.set("promotion", promotion.0);
-        Ok(Body {
-            evaluation: "historical_promotion",
-            basis,
-            status: "promoted",
-            gates: evaluation
-                .gates
-                .iter()
-                .map(gates::GateStatus::to_explain_json)
-                .collect(),
-            next_actions: Vec::new(),
-            diff: self.diff_from(parent, promote)?,
-            extra,
-        })
+            .set("promoteDigest", landed.digest())
+            .set("seq", landed.seq)
+            .set("signedAt", landed.signed_at())
+            .set("resultingRef", promote.reference.as_str())
+            .set("refMode", promote.mode().name())
+            .set("sourceStages", promote.source_stages.clone())
+            .set("stageAuthorKeyIds", stage.manifest.author_key_ids())
+            .maybe("stageDelegation", self.state.attribution(stage, true))
+            .maybe("lineage", lineage)
+            .set("executorKeyIds", landed.manifest.author_key_ids())
+            .set("governingPolicy", landed.policy_digest.as_str())
+            .set("approvalDigests", promote.approval_digests.clone())
+            .maybe("message", promote.message.as_deref());
+        out.extra.set("promotion", promotion.0);
+        self.content(entry, Some(base), &mut out)?;
+        Ok(out)
     }
 
-    fn decision(&self, approval: &Entry) -> Result<Body> {
-        let manifest = &approval.manifest;
-        let verdict = manifest
-            .decision
-            .as_deref()
-            .expect("approvals carry a decision");
-        let target_digest = manifest
-            .target_digest
-            .as_deref()
-            .expect("approvals carry a target");
-        let target = self.state.get(target_digest);
-
-        let stage = target.filter(|target| target.manifest.kind == Kind::Stage);
-
-        let mut body = Body::default();
-        if let Some(stage) = stage {
-            body = self.stage(stage)?;
-            body.extra = Object::default();
-        } else {
-            body.basis
-                .maybe("head", self.state.refs.get("main").map(String::as_str));
-            self.set_policy(&mut body.basis, &approval.governing_policy);
-        }
-        let target_status = stage.map(|_| body.status);
-        body.status = match (target, verdict) {
-            (None, _) => "target_unavailable",
-            (_, "approved") => "approved",
-            _ => "rejected",
+    fn commit(&self, entry: &Entry) -> Result<Explained> {
+        let parent = entry.manifest.parents().first().map(String::as_str);
+        let mut out = Explained {
+            evaluation: "historical_commit",
+            policy: entry.policy_digest.clone(),
+            status: "committed",
+            ..Explained::default()
         };
-        if target.is_none() {
-            body.diff.evidence_gaps.push(json!({
-                "code": "target_unavailable",
-                "subject": target_digest,
-                "message": format!(
-                    "Target artifact {target_digest} is not present in the verified repository history; proposed \
-                     changes are unknown and the reason for its absence cannot be established from this evidence alone."
-                ),
-            }));
-        }
-        body.evaluation = "decision";
+        out.basis
+            .maybe("baseCommit", parent)
+            .set("head", entry.digest());
+        self.content(entry, parent, &mut out)?;
+        Ok(out)
+    }
 
-        let known_gaps = body.diff.evidence_gaps.len();
-        let surviving = self.surviving_ref(stage.map_or("main", target_ref), &mut body.diff)?;
-        if target.is_some() {
-            // Gaps in surviving files are reported only when they are the sole evidence left.
-            body.diff.evidence_gaps.truncate(known_gaps);
+    /// The common shape of artifacts that are explained by their own members.
+    fn artifact(entry: &Entry, status: &'static str, details: Object) -> Explained {
+        let mut extra = Object::default();
+        extra.set("details", details.0);
+        Explained {
+            evaluation: "artifact",
+            policy: entry.policy_digest.clone(),
+            status,
+            extra,
+            ..Explained::default()
         }
-        let signatures = &approval.signatures;
-        let webauthn = signatures.iter().all(|s| s.algorithm == "webauthn-es256");
+    }
+
+    fn policy(&self, entry: &Entry, policy: &Policy) -> Result<Explained> {
+        let state = self.state;
+        let active = entry.digest() == state.active_policy_digest();
+        let revoked = policy
+            .keys
+            .values()
+            .filter(|k| state.is_key_revoked(&k.key));
+        let names = |list: &[crate::crypto::Profile]| -> Vec<String> {
+            list.iter().map(ToString::to_string).collect()
+        };
+        let by_kind = policy.allowed_key_types_by_kind.as_ref().map(|map| {
+            let members = map
+                .iter()
+                .map(|(kind, list)| (kind.clone(), json!(names(list))));
+            Value::Object(members.collect())
+        });
+        let replacement = state
+            .entries()
+            .iter()
+            .find(|other| other.kind() == Kind::Policy && other.policy_digest == entry.digest());
+        let mut details = Object::default();
+        details
+            .set("keyIds", policy.keys.keys().cloned().collect::<Vec<_>>())
+            .set(
+                "revokedKeyIds",
+                revoked.map(|k| k.id.clone()).collect::<Vec<_>>(),
+            )
+            .set("allowedKeyTypes", names(&policy.allowed_key_types))
+            .maybe("allowedKeyTypesByKind", by_kind)
+            .maybe("replacedBy", replacement.map(|other| other.digest()));
+        let status = if active { "active" } else { "historical" };
+        let mut out = Self::artifact(entry, status, details);
+        if entry.kind() == Kind::Inception {
+            self.content(entry, None, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn record(&self, entry: &Entry) -> Explained {
+        let record = entry
+            .manifest
+            .as_record()
+            .expect("the caller passes a record");
+        let lane = record.series.as_ref().and_then(|series| {
+            let lane = self.state.lane(&record.topic, series)?;
+            let mut position = 1;
+            let mut at = record;
+            while let Some(prev) = &at.prev_record_digest {
+                at = self.state.logged(prev).manifest.as_record()?;
+                position += 1;
+            }
+            Some(json!({"head": lane.head, "length": lane.length, "position": position}))
+        });
+        let mut details = Object::default();
+        details
+            .maybe("schema", record.schema.as_deref())
+            .set("targetDigests", record.target_digests.clone())
+            .set("pinned", entry.pins.clone())
+            .set("attachments", record.attachments.clone())
+            .maybe("lane", lane);
+        Self::artifact(entry, "recorded", details)
+    }
+
+    fn delegation(&self, entry: &Entry, delegation: &Delegation) -> Explained {
+        let state = self.state;
+        let inactive = self.inactive_reason(entry, delegation);
+        let status = if state.is_delegation_revoked(entry) {
+            "revoked"
+        } else if self.as_of >= delegation.expires_at {
+            "expired"
+        } else if inactive.is_some() {
+            "inactive"
+        } else {
+            "active"
+        };
+        let issuer = state.issuer_at_issue(entry);
+        let revoked_by = state
+            .entries()
+            .iter()
+            .find(|other| match &other.manifest.body {
+                Body::Revocation {
+                    key_ids,
+                    delegations,
+                } => {
+                    delegations.iter().any(|digest| digest == entry.digest())
+                        || key_ids.iter().any(|id| {
+                            let materials = &other.policy.keys[id].key.materials;
+                            materials.iter().any(|m| issuer.key.materials.contains(m))
+                        })
+                }
+                _ => false,
+            });
+        let kinds: Vec<&str> = delegation.allowed_kinds.iter().map(|k| k.name()).collect();
+        let mut details = Object::default();
+        details
+            .set("issuerKeyId", delegation.issuer_key_id.as_str())
+            .set("delegateKeyId", delegation.delegate_key_id.as_str())
+            .set(
+                "delegateProfile",
+                delegation.delegate_key.profile.to_string(),
+            )
+            .set("allowedKinds", kinds)
+            .set("notBefore", delegation.not_before)
+            .set("expiresAt", delegation.expires_at)
+            .maybe("claims", delegation.claims.clone())
+            .maybe("revokedBy", revoked_by.map(|other| other.digest()))
+            .maybe("inactiveReason", inactive.filter(|_| status == "inactive"));
+        let mut out = Self::artifact(entry, status, details);
+        state.active_policy_digest().clone_into(&mut out.policy);
+        out
+    }
+
+    /// Why the delegation cannot be used under the active policy now (§19.3).
+    fn inactive_reason(&self, entry: &Entry, delegation: &Delegation) -> Option<&'static str> {
+        let policy = self.state.active_policy();
+        let Some(issuer) = policy.keys.get(&delegation.issuer_key_id) else {
+            return Some("issuer_missing");
+        };
+        let at_issue = self.state.issuer_at_issue(entry);
+        let delegate = delegation.delegate_key.profile;
+        if issuer.key.fingerprint != at_issue.key.fingerprint {
+            Some("issuer_rotated")
+        } else if !issuer.holds_any(policy.operational_roles(Kind::Delegation)) {
+            Some("delegation_role_removed")
+        } else if !policy.allows(issuer.key.profile, Kind::Delegation.name())
+            || !delegation
+                .allowed_kinds
+                .iter()
+                .any(|kind| policy.allows(delegate, kind.name()))
+        {
+            Some("key_type_not_allowed")
+        } else if !issuer.in_window(self.as_of) {
+            Some("issuer_outside_window")
+        } else if self.as_of < delegation.not_before {
+            Some("not_yet_valid")
+        } else {
+            None
+        }
+    }
+
+    fn revocation(&self, entry: &Entry, key_ids: &[String], delegations: &[String]) -> Explained {
+        let before = self.state.at_seq(entry.seq - 1);
+        let after = self.state.at_seq(entry.seq);
+        let mut cascaded: Vec<&str> = before
+            .entries()
+            .iter()
+            .filter(|other| {
+                other.kind() == Kind::Delegation
+                    && !before.is_delegation_revoked(other)
+                    && after.is_delegation_revoked(other)
+                    && !delegations.iter().any(|digest| digest == other.digest())
+            })
+            .map(|other| other.digest())
+            .collect();
+        cascaded.sort_unstable();
+        let mut details = Object::default();
+        details
+            .set("keyIds", key_ids.to_vec())
+            .set("delegations", delegations.to_vec())
+            .set("cascadedDelegations", cascaded);
+        Self::artifact(entry, "recorded", details)
+    }
+
+    fn decision(&self, entry: &Entry) -> Explained {
+        let Body::Approval {
+            target_digest,
+            approved,
+            scope,
+            comment,
+        } = &entry.manifest.body
+        else {
+            unreachable!("the caller passes an approval");
+        };
+        let verdict = if *approved { "approved" } else { "rejected" };
+        let target = self.state.logged(target_digest);
+        let signer = entry
+            .signer_key(0)
+            .expect("an approval is signed by a policy key");
         let mut decision = Object::default();
         decision
             .set("verdict", verdict)
-            .maybe("scope", manifest.scope.as_deref())
-            .set("targetDigest", target_digest)
-            .set("targetPresent", target.is_some())
-            .maybe("targetKind", target.map(|t| t.manifest.kind.name()))
-            .maybe("targetStatus", target_status)
-            .maybe("comment", manifest.comment.as_deref())
-            .set("approverIds", author_ids(approval))
-            .set(
-                "algorithm",
-                if webauthn {
-                    "webauthn-es256"
-                } else {
-                    "ed25519"
-                },
-            )
-            .set("deviceBound", signatures.iter().all(|s| s.device_bound))
-            .maybe("survivingRef", surviving);
-        body.extra.set("decision", decision.0);
-        Ok(body)
-    }
-
-    /// Shows the files that remain at the head of `reference`, or of `main` if it does not exist,
-    /// noting any gaps in `diff`.
-    fn surviving_ref(&self, reference: &str, diff: &mut Diff) -> Result<Option<Value>> {
-        let refs = &self.state.refs;
-        let reference = if refs.contains_key(reference) {
-            reference
-        } else {
-            "main"
-        };
-        let Some(head) = refs
-            .get(reference)
-            .and_then(|digest| self.state.get(digest))
-        else {
-            return Ok(None);
-        };
-        let bounds = &self.input.bounds;
-        let mut files: Vec<_> = head.tree.iter().flatten().collect();
-        files.sort_by(|a, b| path_order(a.0, b.0));
-        diff.truncated |= files.len() > bounds.max_changes;
-        let mut shown = Vec::new();
-        for (path, entry) in files.into_iter().take(bounds.max_changes) {
-            let mut content = load(path, entry, self.input.blobs, bounds)?;
-            if matches!(content, Content::Text(_)) && entry.size > bounds.max_text_patch_bytes {
-                content = Content::Omitted("oversized");
-            }
-            let mut file = Object::default();
-            file.set("path", path.as_str())
-                .set("sha256", entry.sha256.as_str())
-                .set("size", entry.size);
-            match content {
-                Content::Json(value, _) => file.set("json", value),
-                Content::Text(text) => file.set("text", text),
-                Content::Omitted(reason) => {
-                    diff.truncated |= reason == "oversized";
-                    if reason == "blob_unavailable" {
-                        diff.evidence_gaps.push(json!({
-                            "code": reason,
-                            "path": path,
-                            "sha256": entry.sha256,
-                            "message": format!(
-                                "Surviving file \"{path}\" on ref \"{reference}\" was omitted in metadata-only view; only its hash is reported."
-                            ),
-                        }));
-                    }
-                    file.set("omittedReason", reason)
-                }
-            };
-            shown.push(Value::Object(file.0));
+            .maybe("scope", scope.as_deref())
+            .set("targetDigest", target_digest.as_str())
+            .set("targetKind", target.kind().name())
+            .maybe("targetStatus", self.stage_status(target))
+            .maybe("comment", comment.as_deref())
+            .set("approverKeyId", signer.id.as_str())
+            .set("profile", signer.key.profile.to_string())
+            .set("deviceBound", entry.is_device_bound());
+        let mut extra = Object::default();
+        extra.set("decision", decision.0);
+        Explained {
+            evaluation: "decision",
+            policy: entry.policy_digest.clone(),
+            status: verdict,
+            extra,
+            ..Explained::default()
         }
-        Ok(Some(
-            json!({"ref": reference, "head": head.digest, "files": shown}),
-        ))
     }
 
-    fn branch(&self, entry: &Entry) -> Result<Body> {
-        let manifest = &entry.manifest;
-        let parent = manifest.parents.first().map(String::as_str);
-        let mut basis = Object::default();
-        basis
-            .maybe("baseCommit", parent)
-            .set("head", entry.digest.as_str());
-        self.set_policy(&mut basis, &entry.governing_policy);
-
-        let mut body = Body {
-            evaluation: "artifact",
-            basis,
-            status: "committed",
-            ..Body::default()
-        };
-        let mut details = Object::default();
-        match manifest.kind {
-            Kind::Commit => {
-                body.evaluation = "historical_commit";
-                body.diff = self.diff_from(parent, entry)?;
-                details
-                    .set("parents", manifest.parents.clone())
-                    .maybe("treeDigest", manifest.tree_digest.as_deref())
-                    .maybe("message", manifest.message.as_deref())
-                    .maybe("trailers", manifest.trailers.as_ref().map(|t| json!(t)));
-            }
-            Kind::Inception => {
-                body.diff = self.diff_from(None, entry)?;
-                details
-                    .maybe("rpId", manifest.rp_id.as_deref())
-                    .maybe("allowedOrigins", manifest.allowed_origins.clone())
-                    .maybe("metadata", manifest.metadata.as_ref().map(|m| json!(m)));
-                self.policy_details(entry, &mut details);
-            }
-            _ => {
-                let active = entry.digest == self.state.active_policy_digest;
-                body.status = if active { "active" } else { "historical" };
-                let policy = manifest.policy.as_ref().expect("policies carry a policy");
-                let revoked: Vec<&str> = policy
-                    .signers
-                    .values()
-                    .filter(|s| s.revoked || s.revoked_at.is_some())
-                    .map(|s| s.id.as_str())
-                    .collect();
-                details
-                    .set("policyDigest", entry.digest.as_str())
-                    .maybe("ref", manifest.reference.as_deref())
-                    .maybe("reason", manifest.reason.as_deref())
-                    .set("revokedSignerIds", revoked);
-                self.policy_details(entry, &mut details);
-                for name in ["approvalGateExecutorRoles", "checkpointPolicy"] {
-                    details.maybe(name, entry.raw_policy.get(name).cloned());
-                }
-            }
+    /// The status `explain` gives a stage, without reading any of its blobs.
+    fn stage_status(&self, entry: &Entry) -> Option<&'static str> {
+        if entry.kind() != Kind::Stage {
+            return None;
         }
-        body.extra.set("details", details.0);
-        Ok(body)
-    }
-
-    fn policy_details(&self, entry: &Entry, details: &mut Object) {
-        let policy = entry
-            .manifest
-            .policy
-            .as_ref()
-            .expect("caller passes a policy carrier");
-        let raw = &entry.raw_policy;
-        details
-            .set(
-                "signerIds",
-                policy.signers.keys().cloned().collect::<Vec<_>>(),
-            )
-            .maybe("promotionQuorum", raw.get("promotionQuorum").cloned())
-            .set(
-                "approvalGates",
-                raw.get("approvalGates")
-                    .cloned()
-                    .unwrap_or_else(|| json!([])),
-            );
-    }
-
-    fn record(&self, entry: &Entry) -> Body {
-        let manifest = &entry.manifest;
-        let mut status = "recorded";
-        let mut details = Object::default();
-        details.maybe("title", manifest.title.as_deref());
-        match manifest.kind {
-            Kind::Note => details
-                .maybe("body", manifest.body.as_deref())
-                .set(
-                    "targetDigests",
-                    manifest.target_digests.clone().unwrap_or_default(),
-                )
-                .set("tags", manifest.tags.clone().unwrap_or_default()),
-            Kind::Alert => {
-                let resolves =
-                    |e: &&Entry| e.manifest.resolves_alert.as_deref() == Some(&entry.digest);
-                let resolution = self.state.entries().iter().rev().find(resolves);
-                status = if resolution.is_some() {
-                    "resolved"
-                } else {
-                    "active"
-                };
-                details
-                    .set("resolved", resolution.is_some())
-                    .maybe("resolvedByDigest", resolution.map(|e| e.digest.as_str()))
-                    .maybe("severity", manifest.severity.as_deref())
-                    .maybe("code", manifest.code.as_deref())
-                    .maybe("message", manifest.message.as_deref())
-                    .maybe("targetDigests", manifest.target_digests.clone())
-                    .maybe("evidenceRef", manifest.evidence_ref.as_deref())
-                    .maybe("resolvesAlert", manifest.resolves_alert.as_deref())
-            }
-            _ => details
-                .maybe("ticketId", manifest.ticket_id.as_deref())
-                .maybe("deltaStatus", manifest.status.as_deref())
-                .set(
-                    "currentTicketStatus",
-                    self.ticket_status(manifest.ticket_id.as_deref()),
-                )
-                .maybe("fields", manifest.fields.clone())
-                .maybe("comment", manifest.comment.as_deref())
-                .maybe("linkedDigests", manifest.linked_digests.clone())
-                .maybe("prevTicketDelta", manifest.prev_ticket_delta.as_deref()),
+        if self.state.promoted_by(entry.digest()).is_some() {
+            return Some("promoted");
+        }
+        let unread = Self {
+            blobs: None,
+            ..*self
         };
-        let mut body = Body {
-            evaluation: "artifact",
-            status,
-            ..Body::default()
-        };
-        self.set_policy(&mut body.basis, &entry.governing_policy);
-        body.extra.set("details", details.0);
-        body
+        unread.open_stage(entry).ok().map(|stage| stage.status)
     }
-}
-
-impl Explainer<'_> {
-    /// The ticket's latest logged status. Tickets start open.
-    fn ticket_status(&self, ticket_id: Option<&str>) -> &str {
-        let deltas = self
-            .state
-            .entries()
-            .iter()
-            .rev()
-            .filter(|e| e.manifest.ticket_id.as_deref() == ticket_id);
-        deltas
-            .filter_map(|e| e.manifest.status.as_deref())
-            .next()
-            .unwrap_or("open")
-    }
-}
-
-/// Whether a competing stage was promoted from the same base onto a ref this stage could land on.
-fn superseded(state: &State, stage: &Entry) -> bool {
-    let target = &stage.manifest.target_ref;
-    state.entries().iter().any(|other| {
-        other.seq > stage.seq
-            && other.manifest.kind == Kind::Promote
-            && other.manifest.parents.first() == stage.manifest.base_commit.as_ref()
-            && (target.is_none() || *target == other.manifest.reference)
-    })
 }
