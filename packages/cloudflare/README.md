@@ -42,6 +42,12 @@ binding = "BEDSTONE_EVENTS"
 queue = "bedstone-events"
 ```
 
+In a TypeScript project, the types of this package name the globals of the Workers runtime, such as `DurableObjectNamespace` and `R2Bucket`. Install `@cloudflare/workers-types` and name it in `tsconfig.json`, or the compiler reports them as unknown:
+
+```json
+{ "compilerOptions": { "lib": ["ES2023"], "types": ["@cloudflare/workers-types"] } }
+```
+
 **The `webcrypto_modern_algorithms` flag is required.** ML-DSA-65 needs it, on workerd 1.20260929.1 or later. Without it the host still runs, reports `ml-dsa-65: false` in `GET /health`, and refuses artifacts that need that key type with `UnsupportedAlgorithm` (501). It never calls their signatures invalid.
 
 Then set the secret that access tokens are signed with, at least 32 bytes:
@@ -65,7 +71,7 @@ wrangler secret put BEDSTONE_TOKEN_HMAC_SECRET
 
 A repository lives under `/repos/{repo}/`. `{repo}` is its `RepoId`, or an alias that matches `^[a-z0-9][a-z0-9-]{0,62}$`. A repository created under an alias answers to its `RepoId` too, for tokens and for paths. The host holds each repository once: creating it again under another name is refused with `DuplicateArtifact` (409).
 
-To create one, upload the blobs of the inception artifact with `PUT /blobs`, then send the artifact to `POST /inception`. Uploads work before the repository exists.
+To create one, upload the blobs of the inception artifact with `PUT /blobs`, then send the artifact to `POST /inception`. Uploads work before the repository exists, and so does `GET /resources`, which then reports that nothing is used.
 
 ## Access tokens
 
@@ -83,14 +89,15 @@ const token = await issueTokenHs256(
 
 - A token is for one repository, by `repoKey` (the name in the path), by `repoId`, or by both. To create a repository under an alias it needs `repoKey`.
 - The scopes are `read`, `stage`, `approve`, `record`, `promote`, `telemetry`, and `admin`. None contains another. An `admin` token can collect, rebuild, erase, and issue tokens, and cannot read, upload, or submit.
-- `refs` and `pathPrefixes` confine a token further (§21.8).
+- `refs` and `pathPrefixes` confine a token further (§21.8). With `pathPrefixes`, a stage, commit, or promotion must also build on an artifact of a listed ref. One that builds on anything else is `Forbidden`, exactly as if the digest did not exist, so a confined token learns nothing about other refs.
+- `issueTokenHs256` and `issueTokenEd25519` throw on input that can never make a token: a `TypeError` for a malformed claim, and a `HostConfigError` for a secret under 32 bytes. `createToken` of `@bedstone/rivet` returns a `Result` for the same mistakes, so wrap the call if you issue tokens from input you do not control.
 
 Tokens limit who may use the host. They never stand in for a signature.
 
 ## What it guarantees
 
 - **One order.** Artifacts are appended one at a time. An artifact, its projections, the new state fingerprint, and its outbox event are written in one transaction.
-- **Containment first.** A `revocation` or a `policy` is never refused for a rate or a quota, has its own operation slots, and goes ahead of other waiting writes.
+- **Containment first.** A `revocation` or a `policy` is never refused for a rate, a quota, or the storage budget, has its own operation slots, and goes ahead of other waiting writes. Ordinary writes stop where the recovery reserve begins, a delegation among them, and `capacityBand` is `critical` from there. A promotion may use three quarters of the reserve.
 - **R2 never holds up the log.** The host asks R2 about blobs while other writes proceed, then verifies the artifact again if the log changed.
 - **Collection changes no conclusion.** Only stages that are not durable and have expired are collected, together with what depends on them. A stage waits while an unexpired stage integrates it. Every past fingerprint stays the same.
 - **Reads are bounded.** Answers, and the blobs read to compute them, count against `maxInFlightBytes`. `maxDiffChanges`, `maxDiffJsonBytes`, and `maxDiffPatchBytes` are the most that a `GET /diff?content=true` or `GET /explain` may ask for; more is `PayloadTooLarge` (413). One `GET /stages` looks at 1,000 stages at most, so follow `nextAfterSeq` until it is absent, even after a short page.

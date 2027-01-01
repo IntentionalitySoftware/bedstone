@@ -19,7 +19,11 @@ const fileName = CATALOG_META.path.split("/").at(-1);
 const importCode = `import catalog from "@bedstone/core/tools.json" with { type: "json" };
 
 const stage = catalog.tools.find(({ name }) => name === "bedstone_stage");
-console.log(stage.inputSchema, stage.outputSchema, catalog.$defs.StageArtifact);`;
+
+// The schemas of a tool point into the definitions at the root of the catalog. A validator
+// or a tool registry that takes one schema at a time needs them alongside (draft 2020-12).
+const inputSchema = { ...stage.inputSchema, $defs: catalog.$defs };
+const outputSchema = { ...stage.outputSchema, $defs: catalog.$defs };`;
 
 const submissionJson = `{
   "digest": "<64 hex characters>",
@@ -138,6 +142,12 @@ const pinJson = `{
       </p>
     </div>
     <CodeBlock label="Or import it" code={importCode} />
+    <p style="margin-top: 16px;">
+      The catalog is one JSON Schema document. On its own, the <code>inputSchema</code> or
+      <code>outputSchema</code> of a tool is a fragment of it: its references, such as
+      <code>#/$defs/StageArtifact</code>, resolve only next to the root <code>$defs</code>. Pass the
+      two schemas built above to an MCP server or a validator, not the fragments.
+    </p>
     <ul>
       <li><strong>Artifact kinds ({ARTIFACT_KINDS.length}):</strong> {ARTIFACT_KINDS.map((k, i) => (<>{i > 0 && ", "}<code>{k}</code></>))}</li>
       <li><strong>Roles ({ROLES.length}):</strong> {ROLES.map((r, i) => (<>{i > 0 && ", "}<code>{r}</code></>))}</li>

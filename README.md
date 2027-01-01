@@ -16,7 +16,7 @@ This is version 0.3. It does not read v0.2 repositories, bundles, or tokens.
 | [`@bedstone/cli`](packages/cli/README.md) | The `bedstone` command: local repositories, both hosts, and offline verification |
 | [`reference/rust-verifier/`](reference/rust-verifier/README.md) | An independent verifier in Rust, written from the specification alone |
 
-[`specs/v0.3.md`](specs/v0.3.md) defines the protocol, and [`conformance/v0.3/`](conformance/v0.3/README.md) holds 1,070 test vectors for it. The TypeScript and Rust implementations share no code and pass every vector.
+[`specs/v0.3.md`](specs/v0.3.md) defines the protocol, and [`conformance/v0.3/`](conformance/v0.3/README.md) holds 1,075 test vectors for it. The TypeScript and Rust implementations share no code and pass every vector.
 
 ## Quickstart
 
@@ -35,8 +35,8 @@ bedstone init
 bedstone policy admit builder --roles stage --generate
 
 echo '{"channel":"stable"}' > release.json
-bedstone stage --file release.json --key builder --summary "Add the release"
-bedstone promote <stage digest> --key founder
+STAGE=$(bedstone stage --file release.json --key builder --summary "Add the release" --json | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).digest")
+bedstone promote "$STAGE" --key founder
 
 bedstone export --out repo.ndjson
 bedstone verify repo.ndjson
@@ -79,7 +79,7 @@ Nine kinds of signed artifact make up a repository:
 
 Each classical type can be paired with an ML-DSA-65 key as one hybrid key. `bedstone keygen` prints how long each choice stays acceptable under the NIST transition schedule as revised on December 30, 2026. That schedule is guidance. What a repository accepts is decided by its policy, with `allowedKeyTypes` and `allowedKeyTypesByKind`.
 
-Node.js 24 and Bun verify all five types. Cloudflare Workers need the `webcrypto_modern_algorithms` compatibility flag for ML-DSA-65.
+Node.js 24.7 or later and Bun verify all five types. Cloudflare Workers need the `webcrypto_modern_algorithms` compatibility flag for ML-DSA-65.
 
 ## Development
 

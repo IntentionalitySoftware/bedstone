@@ -149,11 +149,14 @@ bedstone export --out release.ndjson
 # Consumer: verify offline, and insist on the repository you expect
 bedstone verify release.ndjson --expected-id bedstone:<inception digest>
 
-# With signed checkpoints, also prove that nothing was left out or rolled back.
-# The pin file remembers the last checkpoint for next time.
+# With signed checkpoints, also prove that nothing was left out or rolled back, up to
+# the position the checkpoint was signed at. The pin file remembers it for next time.
 bedstone verify release.ndjson \
   --expected-id bedstone:<inception digest> \
-  --require-checkpoint --pin-file release.pin.json`;
+  --require-checkpoint --pin-file release.pin.json --json > verified.json
+
+# The bundle is attested as complete only when the checkpoint reaches its end
+jq -e '.attestedThroughSeq == .toSeq' verified.json`;
 ---
 
 <GuideLayout
@@ -264,14 +267,22 @@ bedstone verify release.ndjson \
     </p>
     <p>
       <strong>How it works:</strong> The repository ID pins the origin. A signed checkpoint covers
-      every permanent artifact in order, and the pin file makes the next verification refuse an
-      older or different history.
+      every permanent artifact in order up to the position it was signed at, and the pin file makes
+      the next verification refuse an older or different history.
+    </p>
+    <p>
+      A checkpoint may be older than the end of the bundle: <code>--require-checkpoint</code> passes
+      as soon as one verifies. The result says how far it reaches as
+      <code>attestedThroughSeq</code>, next to <code>toSeq</code>. For a release, require that the
+      two are equal, and that the checkpoint is as recent as you need or that the head fingerprint
+      comes from a source you trust (<code>--expect-fingerprint</code>).
     </p>
     <CodeBlock label="Hand over a bundle" code={offlineHandoff} />
     <p style="margin-top: 20px;">
       The <a href="/deploy/#checkpoints">Cloudflare guide</a> sets up a host that signs checkpoints.
-      To defend against the host too, give at least one checkpoint key to someone else, as
-      <a href="/security/#checkpoint-boundary">Security</a> explains.
+      To defend against the host too, make the checkpoint quorum need a key that someone else
+      holds, as <a href="/security/#checkpoint-boundary">Security</a> explains. A key that is only
+      listed, while the host's own keys already meet the quorum, adds nothing.
     </p>
   </section>
 

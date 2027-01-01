@@ -76,16 +76,18 @@ bedstone submit draft.json --key founder --signature-file reviewer.sig.json
 
 ```bash
 export BEDSTONE_TOKEN=...
-bedstone init --remote https://host.example/repos/demo
-bedstone stage --file release.json --remote https://host.example/repos/demo
-bedstone sync --remote https://host.example/repos/demo --dir ./copy
+REPO=$(bedstone init --remote https://host.example/repos/demo --json | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).repoId")
+bedstone stage --file release.json --remote https://host.example/repos/demo --expected-id "$REPO"
+bedstone sync --remote https://host.example/repos/demo --dir ./copy --expected-id "$REPO"
 ```
 
+- Start in a directory that holds no repository yet: `init --remote` puts the founding key there.
+- `init` prints the ID of the repository it created. Keep it, and pass it as `--expected-id` from then on: a host that serves any other repository under that URL is refused. `init --expected-id` itself refuses, before it writes or sends anything, when the repository it would create has another ID.
 - Reads print the host's answer. With `--verify-remote` or `--expected-id <repoId>`, the CLI downloads the log, verifies it, and computes the answer itself.
 - Before a write, the CLI verifies the log and checks the artifact against it. The private key stays on your machine.
-- `sync` fetches only what follows the last position. The copy is read-only: write with `--remote`, then sync again.
-- A host that stops answering is given up after 30 seconds without data (`--timeout-ms`). An answer may have 64 MiB, and a bundle 1 GiB (`--max-response-bytes`). Redirects are not followed, so pass the address of the host itself.
-- `sync --full` repairs a damaged copy, and only from the repository that the copy held.
+- `sync` fetches only what follows the last position. The copy is read-only: write with `--remote`, then sync again. `sync` refuses a store that `init` created on this machine, because applying a bundle there would turn it into a read-only copy and could discard what only it holds. Give the copy a directory of its own with `--dir`.
+- A host that sends nothing for 45 seconds is given up (`--timeout-ms`). The same limit covers sending a request, so raise it to upload large blobs over a slow line. An answer may have 64 MiB, and a bundle 1 GiB (`--max-response-bytes`). Redirects are not followed, so pass the address of the host itself.
+- `sync --full` repairs a damaged copy, and only from the repository that the copy held. It keeps the checkpoints that the copy had verified when the log is still numbered the same way.
 - The URL can have a path prefix and query parameters, such as `https://example.com/gateway/request?token=...`. The CLI sends the parameters with every request and hides their values in its errors. If an endpoint sets the same parameter, the endpoint's value is used. URLs often end up in shell history and server logs, so prefer `BEDSTONE_TOKEN` for secrets.
 
 ### Checkpoints
@@ -98,6 +100,14 @@ bedstone verify repo.ndjson --expect-fingerprint <fingerprint>
 ```
 
 The pin file remembers the last checkpoint, so that an older or a different log is refused next time. When the policy defines checkpoints, `verify` fails on a bundle without one unless you pass `--allow-missing-checkpoint`.
+
+A checkpoint says that nothing is missing up to the position it was signed at, and that may be before the end of the bundle. `verify --json` prints both as `attestedThroughSeq` and `toSeq`. Treat a bundle as complete only when the two are equal, and the checkpoint is as recent as you require or the fingerprint comes from somewhere you trust. A checkpoint is also worth only as much as its quorum: a witness that is independent of the host counts when the policy's `checkpointPolicy` needs its signature (`k`), not when it is merely listed among the keys.
+
+`bedstone checkpoint --after-version <n>` prints one page, `{ "checkpoints": [...], "nextAfterVersion"?: n }`, from a store, a bundle, and a host alike. Ask again with `nextAfterVersion` while it is present.
+
+### One store, several processes
+
+Commands that write to the same `.bedstone/` take turns. Each waits up to 15 seconds for the one before it, checks its artifact again against what that one wrote, and appends at the next position, so two writers never share one. A command that cannot get its turn, or whose artifact no longer fits, fails without writing and can be run again.
 
 ## Programmatic use
 

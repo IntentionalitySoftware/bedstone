@@ -55,7 +55,7 @@ const routes = [
     rows: [
       ["GET /bundle", "read", "A full bundle, or with sinceSeq, logId, and baseStateFingerprint a delta"],
       ["GET /checkpoint", "read", "The latest signed checkpoint"],
-      ["GET /checkpoints", "read", "Checkpoints after afterVersion, oldest first"],
+      ["GET /checkpoints", "read", "One page of checkpoints after afterVersion, oldest first: { checkpoints, nextAfterVersion? }"],
     ],
   },
   {

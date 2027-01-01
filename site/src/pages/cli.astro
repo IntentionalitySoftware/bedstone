@@ -24,7 +24,7 @@ const globalOptions = [
   ["--bundle <file>", "Read from a bundle instead of the store. Use - for standard input."],
   ["--remote <url>", "Use a host: the base URL of one repository, such as https://host/repos/my-repo."],
   ["--token <token>", "Access token for --remote. Prefer the BEDSTONE_TOKEN variable, which stays out of shell history."],
-  ["--timeout-ms <ms>", "Longest wait for an answer of --remote, and for each further part of it. Default: 30000."],
+  ["--timeout-ms <ms>", "Longest wait for an answer of --remote, and for each further part of it. It also covers sending a request, such as a blob. Default: 45000."],
   ["--max-response-bytes <n>", "Largest answer to take from --remote. Default: 64 MiB, and 1 GiB for a bundle."],
   ["--verify-remote", "Compute reads from a verified copy of the remote log instead of taking the host's answer."],
   ["--expected-id <id>", "Fail unless the repository has this ID. Implies --verify-remote."],
@@ -107,11 +107,17 @@ bedstone approve "$STAGE" --scope security --key sec-lead --comment "Reviewed"
 # Land it
 bedstone promote "$STAGE" --message "Add the runbook"`;
 
-const integrateCode = String.raw`# What would merge cleanly?
+const integrateCode = String.raw`# Three proposals that touch different files
+for region in eu us ap; do echo "{ \"region\": \"$region\" }" > "$region.json"; done
+A=$(bedstone stage --file regions/eu.json=eu.json --summary "Add eu" --json | jq -r .digest)
+B=$(bedstone stage --file regions/us.json=us.json --summary "Add us" --json | jq -r .digest)
+C=$(bedstone stage --file regions/ap.json=ap.json --summary "Add ap" --json | jq -r .digest)
+
+# What would merge cleanly?
 bedstone integrate "$A" "$B" "$C" --dry-run
 
 # Build one stage on the current head from those three
-bedstone integrate "$A" "$B" "$C" --summary "Combined update" --key integrator`;
+MERGED=$(bedstone integrate "$A" "$B" "$C" --summary "Combined update" --json | jq -r .digest)`;
 
 const recordCode = String.raw`# A note on a commit, a promotion, or any other permanent artifact
 HEAD=$(bedstone refs --json | jq -r '.refs[] | select(.ref == "main").head')
@@ -126,7 +132,7 @@ bedstone record --topic receipt --schema example.test-report.v1 \
   --payload '{"suite":"integration","passed":412}' --attach report.html`;
 
 const signCode = String.raw`# 1. The author names every signer, writes a draft, and tells the others its digest
-bedstone promote "$STAGE" --key founder --signer release-bot --prepare draft.json
+bedstone promote "$MERGED" --key founder --signer release-bot --prepare draft.json
 DIGEST=$(jq -r .digest draft.json)
 
 # 2. The other signer checks and signs it, on their own machine
@@ -162,12 +168,17 @@ bedstone verify repo.ndjson --expect-fingerprint "$FINGERPRINT"`;
 const hostCode = String.raw`export BEDSTONE_TOKEN=...
 export REPO_URL=https://bedstone.example.workers.dev/repos/my-repo
 
-bedstone init --remote "$REPO_URL" --initial-dir workspace
-bedstone stage --from workspace --remote "$REPO_URL"
+# A repository on a host starts in a directory of its own. Keep the ID that init prints:
+# with --expected-id, a host that serves any other repository at this URL is refused.
+mkdir hosted && cd hosted
+mkdir workspace && echo '# Hosted' > workspace/README.md
+REPO_ID=$(bedstone init --remote "$REPO_URL" --initial-dir workspace --json | jq -r .repoId)
+echo 'A second line' >> workspace/README.md
+bedstone stage --from workspace --remote "$REPO_URL" --expected-id "$REPO_ID"
 bedstone stages --remote "$REPO_URL"
 
-# A read-only local copy. Each run fetches and verifies what is new.
-bedstone sync --remote "$REPO_URL" --dir ./replica
+# A read-only local copy in its own directory. Each run fetches and verifies what is new.
+bedstone sync --remote "$REPO_URL" --dir ./replica --expected-id "$REPO_ID"
 
 # About the host itself
 bedstone health --remote "$REPO_URL"
@@ -176,8 +187,10 @@ bedstone resources --remote "$REPO_URL"`;
 const programmaticCode = `import { runCli } from "@bedstone/cli";
 
 const { exitCode, json } = await runCli(["verify", "repo.ndjson", "--json"]);
-if (exitCode !== 0) throw new Error(json.error.code);
-console.log(json.repoId, json.fingerprint.stateFingerprint);`;
+// \`json\` is what --json printed. Its type is unknown, so say what you expect of it.
+if (exitCode !== 0) throw new Error((json as { error: { code: string } }).error.code);
+const { repoId, fingerprint } = json as { repoId: string; fingerprint: { stateFingerprint: string } };
+console.log(repoId, fingerprint.stateFingerprint);`;
 ---
 
 <GuideLayout

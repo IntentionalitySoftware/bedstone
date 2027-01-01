@@ -15,11 +15,12 @@ bedstone policy admit agent --roles stage --generate
 # 3. Propose a file as a stage (main stays as it was)
 mkdir config
 echo '{ "maxConcurrency": 16 }' > config/limits.json
-bedstone stage --file config/limits.json --key agent --summary "Set the limit"
+STAGE=$(bedstone stage --file config/limits.json --key agent --summary "Set the limit" --json \
+  | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).digest")
 
 # 4. See what it changes, then land it on main
-bedstone explain <stage digest>
-bedstone promote <stage digest> --key founder
+bedstone explain "$STAGE"
+bedstone promote "$STAGE" --key founder
 
 # 5. Export one file and verify all of it offline
 bedstone export --out release.ndjson
@@ -31,9 +32,6 @@ Created key founder (ml-dsa-65)
 Appended policy 60f1b2b2...
   keyId: agent
   profile: ml-dsa-65
-
-Appended stage 49d38b1a...
-  targetRef: main
 
 status: ready_to_promote (not durable)
 authors: agent

@@ -69,19 +69,21 @@ export BEDSTONE_TOKEN="$(node token.mjs demo read stage approve record promote)"
 
 # 1. Create the repository on the host. The founding key stays in .bedstone/keys/.
 mkdir -p workspace/config && echo '{ "maxConcurrency": 16 }' > workspace/config/limits.json
-bedstone init --remote "$REPO_URL" --initial-dir workspace --rp-id example.com
+REPO_ID=$(bedstone init --remote "$REPO_URL" --initial-dir workspace --rp-id example.com \
+  --json | jq -r .repoId)
 
-# 2. Register an agent key, propose a change with it, and land it
-bedstone policy admit agent --roles stage --generate --remote "$REPO_URL"
+# 2. Register an agent key, propose a change with it, and land it. With --expected-id,
+#    every command refuses a host that serves any other repository at this URL.
+bedstone policy admit agent --roles stage --generate --remote "$REPO_URL" --expected-id "$REPO_ID"
 echo '{ "maxConcurrency": 32 }' > workspace/config/limits.json
 STAGE=$(bedstone stage --from workspace --key agent --summary "Raise the limit" \
-  --remote "$REPO_URL" --json | jq -r .digest)
-bedstone explain "$STAGE" --remote "$REPO_URL"
-bedstone promote "$STAGE" --remote "$REPO_URL"
+  --remote "$REPO_URL" --expected-id "$REPO_ID" --json | jq -r .digest)
+bedstone explain "$STAGE" --remote "$REPO_URL" --expected-id "$REPO_ID"
+bedstone promote "$STAGE" --remote "$REPO_URL" --expected-id "$REPO_ID"
 
 # 3. Export it and verify it without the host
-bedstone export --remote "$REPO_URL" --out demo.ndjson
-bedstone verify demo.ndjson`;
+bedstone export --remote "$REPO_URL" --expected-id "$REPO_ID" --out demo.ndjson
+bedstone verify demo.ndjson --expected-id "$REPO_ID"`;
 
 const checkpointWalkthrough = String.raw`# 1. Create a key for the host and give it to the Worker as a secret
 bedstone keygen host --out host-key.json

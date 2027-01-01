@@ -4,7 +4,7 @@ import "@fontsource/geist-mono/400.css";
 import "@fontsource/geist-mono/500.css";
 import "@fontsource/geist-mono/600.css";
 import "../styles/base.css";
-import { FOOTER_NAV, GITHUB_URL, SITE_URL, TOP_NAV, isTopNavActive } from "../lib/nav";
+import { DOCS_SIDEBAR_GROUPS, FOOTER_NAV, GITHUB_URL, SITE_URL, TOP_NAV, isTopNavActive } from "../lib/nav";
 
 interface Props {
   title: string;
@@ -129,15 +129,23 @@ const structuredData = {
             <span></span>
           </summary>
           <nav aria-label="Mobile navigation">
-            {TOP_NAV.map((item) => (
-              <a
-                href={item.href}
-                class={isTopNavActive(item, canonicalPath) ? "active" : undefined}
-              >
-                {item.label}
-              </a>
+            <a href="/" class={canonicalPath === "/" ? "active" : undefined}>Overview</a>
+            {DOCS_SIDEBAR_GROUPS.map((group) => (
+              <div class="mobile-menu-group" role="group" aria-label={group.title}>
+                <p class="mobile-menu-title">{group.title}</p>
+                {group.items.map((item) => (
+                  <a
+                    href={item.href}
+                    class={canonicalPath === item.href ? "active" : undefined}
+                    aria-current={canonicalPath === item.href ? "page" : undefined}
+                    target={item.external ? "_blank" : undefined}
+                    rel={item.external ? "noreferrer" : undefined}
+                  >
+                    {item.label}{item.external ? " ↗" : ""}
+                  </a>
+                ))}
+              </div>
             ))}
-            <a href={GITHUB_URL} target="_blank" rel="noreferrer">GitHub ↗</a>
           </nav>
         </details>
       </div>
@@ -188,6 +196,28 @@ const structuredData = {
           btn.textContent = "Select";
         }
       });
+
+      // A table that is wider than the page says so, and can be scrolled from the keyboard.
+      const markWideTables = () => {
+        for (const wrap of document.querySelectorAll(".guide-table-wrap")) {
+          const isWide = wrap.scrollWidth > wrap.clientWidth + 1;
+          wrap.classList.toggle("is-scrollable", isWide);
+          wrap.classList.toggle("is-scrolled-end", isWide && wrap.scrollLeft + wrap.clientWidth >= wrap.scrollWidth - 1);
+          if (isWide) {
+            wrap.setAttribute("tabindex", "0");
+            wrap.setAttribute("role", "region");
+            wrap.setAttribute("aria-label", "Table, scroll sideways to see all of it");
+          } else {
+            for (const name of ["tabindex", "role", "aria-label"]) wrap.removeAttribute(name);
+          }
+        }
+      };
+      markWideTables();
+      window.addEventListener("resize", markWideTables);
+      window.addEventListener("load", markWideTables);
+      document.addEventListener("scroll", (event) => {
+        if (event.target instanceof Element && event.target.classList.contains("guide-table-wrap")) markWideTables();
+      }, true);
     </script>
   </body>
 </html>

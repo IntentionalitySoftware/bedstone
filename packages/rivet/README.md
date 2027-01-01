@@ -80,7 +80,7 @@ Every request except `GET /health` needs a token: in the connection `params` for
 
 - **A token is for one repository.** It names the repository with `repoKey` (from `repoKeyForActor(key)`), with `repoId`, or with both. Before the inception only `repoKey` can match, so a token to create a repository needs it.
 - **No scope contains another.** `read` covers the reads, `stage`, `approve`, and `record` submit one kind of artifact each, and `promote` submits every other kind. `PUT /blobs` takes any of `stage`, `record`, and `promote`. `telemetry` reads the counters. `admin` collects, rebuilds, issues tokens, and erases, and can neither read nor submit.
-- **`refs` and `pathPrefixes` confine a token further.** What the host cannot tell to be inside is refused.
+- **`refs` and `pathPrefixes` confine a token further.** What the host cannot tell to be inside is refused. With `pathPrefixes`, a stage, commit, or promotion must also build on an artifact of a listed ref, and one that builds on anything else is `Forbidden` exactly as if the digest did not exist.
 
 `tokens.hmacSecret` can be a list, so that you can rotate a secret: the first one signs and all of them verify. With `tokens.ed25519PublicKeys` the host verifies tokens whose private key it never sees. `POST /tokens` needs an `hmacSecret`, and never issues an `admin` token.
 
@@ -216,7 +216,7 @@ An unknown or mistyped limit throws `ResourceLimitsConfigError` when the actor i
 
 ## Waking up
 
-An actor that wakes reads its whole log from SQLite. It does not verify the log again when its `verified_log` marker shows that this version of the package already verified or accepted exactly these rows. The marker holds the version, `logId`, `lastSeq`, the state fingerprint, and a SHA-256 digest over every stored row. If any of them differs, and after an upgrade, the actor verifies the log in full. `POST /verify-and-rebuild` always does.
+An actor that wakes reads its whole log from SQLite. It does not verify the log again when its `verified_log` marker shows that this version of the package, with the installed version of `@bedstone/core`, already verified or accepted exactly these rows. The marker holds both versions, `logId`, `lastSeq`, the state fingerprint, and a SHA-256 digest over every stored row. If any of them differs, and after an upgrade of either package, the actor verifies the log in full. `POST /verify-and-rebuild` always does.
 
 Time from a request to a sleeping actor until its answer, on one development machine with the local engine, Ed25519 signatures, and two files per tree (median of five):
 
@@ -229,7 +229,7 @@ Time from a request to a sleeping actor until its answer, on one development mac
 A revocation sent to the sleeping actor with 8,001 artifacts was accepted after 359 ms.
 
 - **A wake is still linear in the length of the log,** at about 45 µs for each small artifact here. Most of that is reading rows from the engine's storage. Large trees written in full and post-quantum signatures make the rows larger and the wake slower.
-- **Plan for the first wake after an upgrade,** which verifies in full, at about 0.8 ms for each small artifact here and several times that for hybrid keys or large trees. RivetKit ends an action after 300 seconds. Measure a repository with hundreds of thousands of artifacts before you upgrade it.
+- **Plan for the first wake after an upgrade** of this package or of `@bedstone/core`, which verifies in full, at about 0.8 ms for each small artifact here and several times that for hybrid keys or large trees. RivetKit ends an action after 300 seconds. Measure a repository with hundreds of thousands of artifacts before you upgrade it.
 - **The marker finds damage, and not an attacker.** Whoever can write to the actor's database can also write a matching marker. To check a host that you do not trust, export a bundle and verify it elsewhere.
 
 ## Links
