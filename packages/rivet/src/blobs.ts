@@ -1,269 +1,321 @@
-import {
-  err,
-  isValidSha256Hex,
-  ok,
-  sha256Hex,
-  type BedstoneError,
-  type BlobStorePort,
-  type CryptoPort,
-  type Result,
-} from "@bedstone/core";
-import type { BedstoneBlobStore, BlobStoreHead } from "./blob-store.js";
-import type { SqlExecutor } from "./sql.js";
+import { compareCodeUnits, namedBlobs, ok, sha256Hex, utf8Decode, type Artifact, type BedstoneError, type Result } from "@bedstone/core";
+import type { BedstoneBlobStore } from "./blob-store.js";
+import { blobUnavailable, refuse, type Refusal } from "./errors.js";
+import type { Budgets } from "./limits.js";
+import type { Release } from "./rates.js";
+import type { BedstoneDatabase } from "./sql.js";
 
-/** A blob store call failed for a host reason (network, throttling, outage); never evidence that a blob or artifact is invalid. */
-export class BlobStoreUnavailableError extends Error {
-  constructor(operation: string, cause: unknown) {
-    super(`Blob store ${operation} failed`, { cause });
-    this.name = "BlobStoreUnavailableError";
+/** A blob store call failed, for example in an outage. It is never evidence that a blob or an artifact is invalid. */
+export class BlobStoreError extends Error {
+  constructor(
+    readonly operation: "get" | "head" | "put" | "delete",
+    readonly sha256: string,
+    cause: unknown,
+  ) {
+    super(`The blob store failed to ${operation} ${sha256}`, { cause });
+    this.name = "BlobStoreError";
+  }
+
+  get isWrite(): boolean {
+    return this.operation === "put";
   }
 }
 
-async function callBlobStore<T>(
-  operation: string,
-  call: () => Promise<T>,
-): Promise<T> {
-  try {
-    return await call();
-  } catch (cause) {
-    throw new BlobStoreUnavailableError(operation, cause);
-  }
+interface BlobRow {
+  readonly id: number;
+  readonly sha256: string;
+  readonly size: number;
+  readonly external: number;
+  readonly stored: number;
+  readonly version: string | null;
+  readonly named: number;
+}
+
+const MAX_PARALLEL_CALLS = 16;
+
+/** Runs `run` over `items`, a bounded number at a time. After a failure nothing new starts, and it rejects once all have settled. */
+export async function forEachParallel<T>(items: readonly T[], run: (item: T) => Promise<void>): Promise<void> {
+  const failures: unknown[] = [];
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < items.length && failures.length === 0) await run(items[next++]!).catch((error) => void failures.push(error));
+  };
+  await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL_CALLS, items.length) }, worker));
+  if (failures.length > 0) throw failures[0];
+}
+
+/** The text of a blob that can be searched, or undefined for binary content. */
+export function searchableText(bytes: Uint8Array): string | undefined {
+  const text = bytes.includes(0) ? undefined : utf8Decode(bytes);
+  return text?.ok ? text.value : undefined;
 }
 
 /**
- * One repository's view of the external blob store, or an always-empty view in inline-only mode. Keys carry the actor
- * id: two actors can hold the same inception in one store, and neither may collect the other's blobs.
+ * The blobs of one repository, in SQLite up to `inlineBlobMaxBytes` and in the blob store above it. Every byte is hashed
+ * on the way in, so a row with `stored = 1` means that the blob was there. Blob store calls never run in a transaction.
  */
-export class ExternalBlobs {
+export class RepositoryBlobs {
+  /** Blobs that a request in progress relies on. Collection leaves them alone. */
+  private readonly pins = new Map<string, number>();
+  /** External blobs that collection is deciding on. A writer pins a blob first and then waits for its entry to clear. */
+  private readonly deleting = new Map<string, Promise<void>>();
+
   constructor(
-    private readonly store: BedstoneBlobStore | null,
+    private readonly sql: BedstoneDatabase,
+    private readonly store: BedstoneBlobStore | undefined,
+    /** Two actors can share one store, and neither may collect the other's blobs. */
     private readonly namespace: string,
+    private readonly budgets: Budgets,
   ) {}
 
-  get enabled(): boolean {
-    return this.store !== null;
-  }
-
-  key(bedstoneId: string, sha256: string): string {
-    return `blobs/${this.namespace}/${bedstoneId}/${sha256}`;
-  }
-
-  async read(
-    bedstoneId: string,
+  private async call<T>(
+    operation: BlobStoreError["operation"],
     sha256: string,
-  ): Promise<{ readonly bytes: Uint8Array; readonly version?: string } | null> {
-    const { store } = this;
-    if (store === null) return null;
-    return callBlobStore("get", () => store.get(this.key(bedstoneId, sha256)));
-  }
-
-  async head(bedstoneId: string, sha256: string): Promise<BlobStoreHead | null> {
-    const { store } = this;
-    if (store === null) return null;
-    return callBlobStore("head", () => store.head(this.key(bedstoneId, sha256)));
-  }
-
-  async put(
-    bedstoneId: string,
-    sha256: string,
-    bytes: Uint8Array,
-  ): Promise<{ readonly blobKey: string; readonly version?: string }> {
-    const { store } = this;
-    if (store === null) {
-      throw new Error("An external blob was written without a blob store");
+    run: (store: BedstoneBlobStore, key: string) => Promise<T>,
+  ): Promise<T> {
+    if (!this.store) throw new BlobStoreError(operation, sha256, new Error("No blob store is configured"));
+    try {
+      return await run(this.store, `blobs/${this.namespace}/${sha256}`);
+    } catch (cause) {
+      throw new BlobStoreError(operation, sha256, cause);
     }
-    const blobKey = this.key(bedstoneId, sha256);
-    const stored = await callBlobStore("put", () => store.put(blobKey, bytes, { sha256 }));
-    return {
-      blobKey,
-      ...(stored?.version !== undefined ? { version: stored.version } : {}),
+  }
+
+  /** Keeps blobs from being collected, and waits for deletions of them that are already under way. */
+  async pin(digests: Iterable<string>): Promise<Release> {
+    const pinned = [...new Set(digests)];
+    for (const sha256 of pinned) this.pins.set(sha256, (this.pins.get(sha256) ?? 0) + 1);
+    for (const sha256 of pinned) await this.deleting.get(sha256);
+    return () => {
+      for (const sha256 of pinned.splice(0)) {
+        const left = this.pins.get(sha256)! - 1;
+        if (left === 0) this.pins.delete(sha256);
+        else this.pins.set(sha256, left);
+      }
     };
   }
 
-  async delete(bedstoneId: string, sha256: string): Promise<void> {
-    const { store } = this;
-    if (store === null) return;
-    await callBlobStore("delete", () => store.delete(this.key(bedstoneId, sha256)));
+  private async rows(digests: readonly string[]): Promise<Map<string, BlobRow>> {
+    const rows = await this.sql.exec<BlobRow>(
+      "SELECT id, sha256, size, external, stored, version, named FROM blobs WHERE sha256 IN (SELECT value FROM json_each(?))",
+      JSON.stringify(digests),
+    );
+    return new Map(rows.map((row) => [row.sha256, row]));
   }
-}
 
-/** Reads through `hex()` because RivetKit returns BLOB columns as `number[]`, about 14 times slower for large blobs. */
-export async function readInlineBlob(
-  sql: SqlExecutor,
-  sha256: string,
-): Promise<Uint8Array | null> {
-  const row = (
-    await sql.exec<{ hex: string }>(
-      "SELECT hex(bytes) AS hex FROM inline_blobs WHERE sha256 = ?",
-      sha256,
-    )
-  )[0];
-  return row === undefined ? null : new Uint8Array(Buffer.from(row.hex, "hex"));
-}
-
-export async function writeInlineBlob(
-  sql: SqlExecutor,
-  sha256: string,
-  bytes: Uint8Array,
-): Promise<void> {
-  await sql.exec(
-    "INSERT OR IGNORE INTO inline_blobs (sha256, bytes) VALUES (?, ?)",
-    sha256,
-    bytes,
-  );
-}
-
-export async function hasInlineBlob(sql: SqlExecutor, sha256: string): Promise<boolean> {
-  const rows = await sql
-    .exec<{ found: number }>(
-      "SELECT 1 AS found FROM inline_blobs WHERE sha256 = ? LIMIT 1",
-      sha256,
-    );
-  return rows.length > 0;
-}
-
-export async function readInlineBlobLength(
-  sql: SqlExecutor,
-  sha256: string,
-): Promise<number | null> {
-  const rows = await sql
-    .exec<{ len: number }>(
-      "SELECT LENGTH(bytes) AS len FROM inline_blobs WHERE sha256 = ? LIMIT 1",
-      sha256,
-    );
-  const row = rows[0];
-  return row ? row.len : null;
-}
-
-/**
- * Runs `fn` over `items` with bounded concurrency. After the first rejection no further item starts, and the
- * returned promise rejects only once every started call has settled, so callers never leave work running behind them.
- */
-export async function mapWithConcurrency<T, R>(
-  items: readonly T[],
-  concurrency: number,
-  fn: (item: T, index: number) => Promise<R>,
-): Promise<R[]> {
-  if (items.length === 0) return [];
-  const limit = Math.max(1, Math.min(Math.trunc(concurrency), items.length));
-  const results = new Array<R>(items.length);
-  let nextIndex = 0;
-  let failure: { readonly error: unknown } | null = null;
-  const workers: Promise<void>[] = [];
-  for (let w = 0; w < limit; w++) {
-    workers.push(
-      (async () => {
-        while (failure === null) {
-          const idx = nextIndex++;
-          if (idx >= items.length) return;
-          try {
-            results[idx] = await fn(items[idx]!, idx);
-          } catch (error) {
-            failure ??= { error };
-          }
-        }
-      })(),
-    );
+  async sizeOf(sha256: string): Promise<number | undefined> {
+    const row = (await this.rows([sha256])).get(sha256);
+    return row?.stored ? row.size : undefined;
   }
-  await Promise.all(workers);
-  const failed = failure as { readonly error: unknown } | null;
-  if (failed !== null) throw failed.error;
-  return results;
-}
 
-/**
- * Fetches a blob from SQLite (inline_blobs) or the external store and strictly verifies its SHA-256 digest.
- * Fails closed with DigestMismatch if the bytes in either tier were tampered with.
- */
-export async function fetchVerifiedBlob(params: {
-  readonly sql: SqlExecutor;
-  readonly external: ExternalBlobs;
-  readonly bedstoneId: string | null;
-  readonly sha256: string;
-  readonly crypto?: CryptoPort;
-}): Promise<
-  Result<
-    { readonly bytes: Uint8Array; readonly storage: "inline" | "external" } | null,
-    BedstoneError
-  >
-> {
-  if (!isValidSha256Hex(params.sha256)) {
-    return err({
-      code: "InvalidManifest",
-      message: `Invalid sha256 hex digest "${params.sha256}"`,
-      path: "sha256",
+  /** The bytes of a blob, or undefined when the host does not have bytes with this digest. */
+  async get(sha256: string): Promise<Uint8Array | undefined> {
+    const row = (await this.rows([sha256])).get(sha256);
+    if (!row?.stored) return undefined;
+    const bytes = row.external
+      ? (await this.call("get", sha256, (store, key) => store.get(key)))?.bytes
+      : await this.readInline(row.id);
+    return bytes && (await sha256Hex(bytes)) === sha256 ? bytes : undefined;
+  }
+
+  /** RivetKit returns BLOB columns as `number[]`, which is many times slower than hex for large blobs. */
+  private async readInline(id: number): Promise<Uint8Array | undefined> {
+    const [row] = await this.sql.exec<{ hex: string }>("SELECT hex(bytes) AS hex FROM inline_blobs WHERE id = ?", id);
+    return row && new Uint8Array(Buffer.from(row.hex, "hex"));
+  }
+
+  /**
+   * The blob check of §7.9, which comes last in core's order, so it can run after `verifyCandidate`. It relies on the
+   * hash that was taken when a blob was written, and reads an external blob again only if its object has changed since.
+   */
+  async check(digest: string, artifact: Artifact): Promise<BedstoneError | undefined> {
+    const named = namedBlobs(artifact);
+    const rows = await this.rows([...new Set(named.map(({ sha256 }) => sha256))]);
+    const gone = new Set<string>();
+    await forEachParallel([...rows.values()].filter(({ external, stored }) => external && stored), async (row) => {
+      const head = await this.call("head", row.sha256, (store, key) => store.head(key));
+      const unchanged = head?.version !== undefined && head.version === row.version && head.size === row.size;
+      if (!unchanged && (!head || !(await this.get(row.sha256)))) gone.add(row.sha256);
     });
-  }
-
-  const inline = await readInlineBlob(params.sql, params.sha256);
-  if (inline !== null) {
-    const actualSha = await sha256Hex(inline, params.crypto);
-    if (actualSha !== params.sha256) {
-      return err({
-        code: "DigestMismatch",
-        message: `Inline SQLite blob digest mismatch for ${params.sha256}`,
-        expected: params.sha256,
-        actual: actualSha,
-        target: `inline_blob:${params.sha256}`,
-      });
+    for (const { sha256, size } of named) {
+      const row = rows.get(sha256);
+      if (!row?.stored || gone.has(sha256)) return blobUnavailable(sha256).error;
+      if (row.size !== size) {
+        return refuse("DigestMismatch", `Blob ${sha256} does not match the artifact that names it`, { digest }).error;
+      }
     }
-    return ok({ bytes: inline, storage: "inline" });
+    return undefined;
   }
 
-  if (!params.bedstoneId) {
-    return ok(null);
+  /** Whether writing this blob goes to the blob store. */
+  isExternal(size: number): boolean {
+    return this.store !== undefined && size > this.budgets.inlineBlobMaxBytes;
   }
 
-  const object = await params.external.read(params.bedstoneId, params.sha256);
-  if (object === null) {
-    return ok(null);
+  /** Stores a blob. `admit` runs in the transaction that records it and may still refuse. */
+  async put(
+    sha256: string,
+    bytes: Uint8Array,
+    nowMs: number,
+    admit: () => Promise<Refusal | undefined>,
+  ): Promise<Result<{ readonly sha256: string; readonly size: number }>> {
+    const unpin = await this.pin([sha256]);
+    try {
+      const row = (await this.rows([sha256])).get(sha256);
+      const external = row ? row.external === 1 && this.store !== undefined : this.isExternal(bytes.length);
+      const present = row?.stored === 1 && (await this.isIntact(row));
+      const recorded = await this.sql.transaction("bedstone.blob", async (): Promise<Refusal | undefined> => {
+        const refused = await admit();
+        if (refused) return refused;
+        if (!present && !row?.named) {
+          const full = await this.checkOrphanBudget(bytes.length, row);
+          if (full) return full;
+        }
+        // The row comes first, so that bytes in the blob store are never without one.
+        await this.sql.exec(
+          `INSERT INTO blobs (sha256, size, external, stored, uploaded_at) VALUES (?, ?, ?, 0, ?)
+           ON CONFLICT (sha256) DO UPDATE SET external = excluded.external, uploaded_at = excluded.uploaded_at`,
+          sha256,
+          bytes.length,
+          external,
+          nowMs,
+        );
+        if (!present && !external) await this.writeInline(sha256, bytes);
+        return undefined;
+      });
+      if (recorded) return recorded;
+      if (!present && external) {
+        const written = await this.call("put", sha256, (store, key) => store.put(key, bytes, { sha256 }));
+        await this.sql.exec("UPDATE blobs SET stored = 1, version = ? WHERE sha256 = ?", written?.version, sha256);
+      }
+      return ok({ sha256, size: bytes.length });
+    } finally {
+      unpin();
+    }
   }
-  const { bytes } = object;
 
-  const actualSha = await sha256Hex(bytes, params.crypto);
-  if (actualSha !== params.sha256) {
-    return err({
-      code: "DigestMismatch",
-      message: `External blob digest mismatch for ${params.sha256}`,
-      expected: params.sha256,
-      actual: actualSha,
-      target: `external_blob:${params.sha256}`,
-    });
+  private async isIntact(row: BlobRow): Promise<boolean> {
+    if (!row.external) return (await this.get(row.sha256)) !== undefined;
+    const head = await this.call("head", row.sha256, (store, key) => store.head(key));
+    return head !== null && head.size === row.size && (head.version ?? null) === row.version;
   }
 
-  return ok({ bytes, storage: "external" });
-}
+  private async writeInline(sha256: string, bytes: Uint8Array): Promise<void> {
+    const { id } = (await this.rows([sha256])).get(sha256)!;
+    const text = searchableText(bytes);
+    await this.sql.exec("INSERT OR REPLACE INTO inline_blobs (id, bytes) VALUES (?, ?)", id, bytes);
+    await this.sql.exec("INSERT OR REPLACE INTO blob_search (rowid, text) VALUES (?, ?)", id, text ?? "");
+    await this.sql.exec("UPDATE blobs SET stored = 1, indexed = ? WHERE id = ?", text !== undefined, id);
+  }
 
-/**
- * BlobStorePort over SQLite, the external store, and blobs that arrived with the request being verified. It returns raw
- * bytes: @bedstone/core hashes them and reports a mismatch itself.
- */
-export function createRepositoryBlobPort(params: {
-  readonly sql: SqlExecutor;
-  readonly external: ExternalBlobs;
-  readonly bedstoneId: string;
-  readonly overlay?: ReadonlyMap<string, Uint8Array>;
-  readonly knownMissingExternal?: ReadonlySet<string>;
-}): BlobStorePort {
-  const get = async (sha256: string): Promise<Uint8Array | null> => {
-    const fromOverlay = params.overlay?.get(sha256);
-    if (fromOverlay !== undefined) return new Uint8Array(fromOverlay);
-    const inline = await readInlineBlob(params.sql, sha256);
-    if (inline !== null) return inline;
-    if (params.knownMissingExternal?.has(sha256)) return null;
-    return (await params.external.read(params.bedstoneId, sha256))?.bytes ?? null;
-  };
-  return {
-    get,
-    async has(sha256: string): Promise<boolean> {
-      return (
-        params.overlay?.has(sha256) === true ||
-        (await hasInlineBlob(params.sql, sha256)) ||
-        (await params.external.head(params.bedstoneId, sha256)) !== null
+  private async checkOrphanBudget(size: number, row: BlobRow | undefined): Promise<Refusal | undefined> {
+    const [orphans] = await this.sql.exec<{ bytes: number }>("SELECT COALESCE(SUM(size), 0) AS bytes FROM blobs WHERE named = 0");
+    return orphans!.bytes + (row ? 0 : size) > this.budgets.maxOrphanBytes
+      ? refuse("CapacityExceeded", "Too many uploaded blobs are not named by any artifact")
+      : undefined;
+  }
+
+  /** Records that the artifact at `seq` names these blobs. */
+  async name(seq: number, artifact: Artifact): Promise<void> {
+    const digests = JSON.stringify([...new Set(namedBlobs(artifact).map(({ sha256 }) => sha256))].sort(compareCodeUnits));
+    if (digests === "[]") return;
+    await this.sql.exec("INSERT OR IGNORE INTO artifact_blobs (sha256, seq) SELECT value, ? FROM json_each(?)", seq, digests);
+    await this.sql.exec("UPDATE blobs SET named = 1 WHERE named = 0 AND sha256 IN (SELECT value FROM json_each(?))", digests);
+  }
+
+  /** Forgets that these artifacts named any blob. */
+  async unname(seqs: readonly number[]): Promise<void> {
+    const list = JSON.stringify(seqs);
+    const released = await this.sql.exec<{ sha256: string }>(
+      "DELETE FROM artifact_blobs WHERE seq IN (SELECT value FROM json_each(?)) RETURNING sha256",
+      list,
+    );
+    await this.sql.exec(
+      `UPDATE blobs SET named = 0 WHERE sha256 IN (SELECT value FROM json_each(?))
+       AND NOT EXISTS (SELECT 1 FROM artifact_blobs a WHERE a.sha256 = blobs.sha256)`,
+      JSON.stringify([...new Set(released.map(({ sha256 }) => sha256))]),
+    );
+  }
+
+  /** When the first blob that no artifact names may be deleted. */
+  async nextOrphanAt(): Promise<number | undefined> {
+    const [row] = await this.sql.exec<{ at: number | null }>("SELECT MIN(uploaded_at) AS at FROM blobs WHERE named = 0");
+    return row?.at == null ? undefined : row.at + this.budgets.orphanBlobGraceMs;
+  }
+
+  /** Deletes blobs that no artifact has named since their grace period ended. Returns how many. */
+  async collect(nowMs: number): Promise<number> {
+    const { inline, external } = await this.sql.transaction("bedstone.gc-blobs", async () => {
+      const rows = await this.sql.exec<BlobRow>(
+        "SELECT id, sha256, external FROM blobs WHERE named = 0 AND uploaded_at <= ?",
+        nowMs - this.budgets.orphanBlobGraceMs,
       );
-    },
-    async put(): Promise<void> {
-      throw new Error("Verification must not write blobs");
-    },
-  };
+      const free = rows.filter(({ sha256 }) => !this.pins.has(sha256));
+      const ids = free.filter((row) => !row.external).map(({ id }) => id);
+      await this.deleteRows(ids);
+      return { inline: ids.length, external: free.filter((row) => row.external) };
+    });
+    let deleted = inline;
+    await forEachParallel(external, async (row) => {
+      if (await this.deleteExternal(row)) deleted++;
+    });
+    return deleted;
+  }
+
+  private async deleteRows(ids: readonly number[]): Promise<void> {
+    if (ids.length === 0) return;
+    const list = JSON.stringify(ids);
+    for (const [table, column] of [["blob_search", "rowid"], ["inline_blobs", "id"], ["blobs", "id"]] as const) {
+      await this.sql.exec(`DELETE FROM ${table} WHERE ${column} IN (SELECT value FROM json_each(?))`, list);
+    }
+  }
+
+  /**
+   * Deletes one external blob if it is still unused. The entry in `deleting` is taken in the same step as the pin check,
+   * and a writer that pins the blob later waits for it to clear.
+   */
+  private async deleteExternal({ id, sha256 }: BlobRow): Promise<boolean> {
+    if (this.pins.has(sha256) || this.deleting.has(sha256)) return false;
+    let finish!: () => void;
+    this.deleting.set(sha256, new Promise((resolve) => (finish = resolve)));
+    try {
+      const head = await this.call("head", sha256, (store, key) => store.head(key));
+      const unused = await this.sql.exec("UPDATE blobs SET stored = 0 WHERE id = ? AND named = 0 RETURNING id", id);
+      if (unused.length === 0) return false;
+      // A writer may have pinned the blob since the check above. It waits for this entry to clear and then expects the
+      // blob to be there, so nothing may run between this check and the delete.
+      if (this.pins.has(sha256)) {
+        if (head) await this.sql.exec("UPDATE blobs SET stored = 1, version = ? WHERE id = ?", head.version, id);
+        return false;
+      }
+      await this.call("delete", sha256, (store, key) => store.delete(key));
+      await this.deleteRows([id]);
+      return true;
+    } catch (error) {
+      // The row is still there, so the next pass tries again.
+      if (error instanceof BlobStoreError) return false;
+      throw error;
+    } finally {
+      this.deleting.delete(sha256);
+      finish();
+    }
+  }
+
+  /** After an erasure: deletes what is left in the blob store. Rows that remain are tried again. */
+  async deleteLeftovers(): Promise<void> {
+    await this.sql.exec("DELETE FROM blobs WHERE external = 0");
+    const rows = await this.sql.exec<BlobRow>("SELECT id, sha256 FROM blobs");
+    await forEachParallel(rows, async (row) => void (await this.deleteExternal(row)));
+  }
+
+  /** Writes `named`, `indexed`, and the search index of files again. `artifact_blobs` is already complete. */
+  async rebuild(): Promise<void> {
+    await this.sql.exec("UPDATE blobs SET named = EXISTS (SELECT 1 FROM artifact_blobs a WHERE a.sha256 = blobs.sha256), indexed = 0");
+    for (const { id } of await this.sql.exec<{ id: number }>("SELECT id FROM inline_blobs")) {
+      const text = searchableText((await this.readInline(id))!);
+      if (text === undefined) continue;
+      await this.sql.exec("INSERT INTO blob_search (rowid, text) VALUES (?, ?)", id, text);
+      await this.sql.exec("UPDATE blobs SET indexed = 1 WHERE id = ?", id);
+    }
+  }
 }

@@ -1,293 +1,199 @@
-import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
-import { decodeBundle, sha256Hex, verifyRepository } from "@bedstone/core";
 import { describe, expect, it } from "vitest";
-import {
-  ControlledBlobStore,
-  createRepo,
-  makeDecision,
-  makePromote,
-  makeStage,
-  makeTree,
-  mint,
-  MINUTE_MS,
-  must,
-  postArtifact,
-  randomBytes,
-  request,
-  requestJson,
-  startHarness,
-  submit,
-  ungated,
-  type Repo,
-} from "./fixtures.js";
+import { codeOf, core, createRepo, json, kit, must, post, randomBytes, request, startHarness, sync, type Repo } from "./fixtures.js";
 
-const CLI = fileURLToPath(new URL("../../cli/dist/bin.js", import.meta.url));
+const IMMUTABLE = "private, max-age=31536000, immutable";
 
-describe("HTTP API", () => {
-  it("serves every read route with its validators", async (t) => {
-    const repo = await createRepo(await startHarness(t, { outbox: "enabled" }), {
-      policy: ungated,
-      files: { "docs/a b.md": "hello searchable\n" },
+async function world(t: Parameters<typeof startHarness>[0]) {
+  const repo = await createRepo(await startHarness(t, {}), { refModes: { events: "log" } });
+  const { log } = repo;
+  const commit = await log.commit({ files: { "a.txt": "alpha beta\n", "dir/b c.txt": "gamma\n", "dir/ü.txt": "delta\n" } });
+  await log.commit({ ref: "events" });
+  // A gated ref takes no direct commits.
+  await log.setPolicy({ approvalGates: [{ scope: "security", k: 1, refs: ["main"] }] });
+  const stage = await log.stage({ files: { "a.txt": "alpha BETA\n" } });
+  await log.record({ topic: "note", payload: { text: "alpha in a record" }, externalTargets: [{ repoId: repo.repoId, digest: commit }] });
+  await sync(repo);
+  return { repo, log, commit, stage };
+}
+
+describe("HTTP and actions", () => {
+  it("return the same bytes for the same question", async (t) => {
+    const { repo, log, commit, stage } = await world(t);
+    const { actions } = repo;
+    const blob = log.get(commit).tree["a.txt"].sha256;
+    const held = must(await actions.getFingerprint({ atSeq: 1 }));
+    const main = { ref: "main" };
+    const cases: readonly (readonly [string, () => Promise<core.Result<unknown>>])[] = [
+      [`/artifacts/${stage}`, () => actions.getArtifact({ digest: stage })],
+      ["/files?ref=main&inline=1000&prefix=dir", () => actions.listFiles({ subject: main, inline: 1000, prefix: "dir" })],
+      [`/files?digest=${stage}&limit=1`, () => actions.listFiles({ subject: { digest: stage }, limit: 1 })],
+      ["/log?ref=events&start=0&end=1", () => actions.getLogEntries({ ref: "events", start: 0, end: 1 })],
+      ["/state", () => actions.getState()],
+      ["/fingerprint", () => actions.getFingerprint()],
+      ["/fingerprint?atSeq=2", () => actions.getFingerprint({ atSeq: 2 })],
+      ["/refs", () => actions.getRefs()],
+      ["/stages?targetRef=main&status=awaiting_approval&asOfMs=5&includeManifest=true", () => actions.getStages({ targetRef: "main", status: "awaiting_approval", asOfMs: 5, includeManifest: true })],
+      [`/stages/${stage}/gates?asOfMs=5`, () => actions.getStageGates({ digest: stage, asOfMs: 5 })],
+      ["/timeline?order=desc&beforeSeq=5&limit=2", () => actions.getTimeline({ order: "desc", beforeSeq: 5, limit: 2 })],
+      [`/timeline?externalTarget=${repo.repoId}/${commit}`, () => actions.getTimeline({ externalTarget: { repoId: repo.repoId, digest: commit } })],
+      [`/timeline?externalTarget=${repo.repoId}`, () => actions.getTimeline({ externalTarget: { repoId: repo.repoId } })],
+      [`/diff?from=${commit}&to=${stage}`, () => actions.diff({ from: commit, to: stage })],
+      [`/diff?from=${commit}&to=${stage}&content=true&maxChanges=2`, () => actions.changes({ from: commit, to: stage, bounds: { maxChanges: 2 } })],
+      ["/blame?ref=main&path=dir", () => actions.blame({ subject: main, path: "dir" })],
+      ["/blame?ref=events&start=0&end=1", () => actions.blame({ subject: { ref: "events" }, start: 0, end: 1 })],
+      [`/explain?digest=${stage}&asOfMs=5&maxChanges=1`, () => actions.explainArtifact({ subject: { digest: stage }, asOfMs: 5, bounds: { maxChanges: 1 } })],
+      ["/search?q=alpha&kinds=file,record", () => actions.search({ q: "alpha", kinds: ["file", "record"] })],
+      ["/checkpoint", () => actions.getCheckpoint()],
+      ["/checkpoints?afterVersion=0", () => actions.getCheckpoints({ afterVersion: 0 })],
+      ["/health", () => actions.getHealth()],
+      // Refusals are the same too.
+      ["/artifacts/" + "0".repeat(64), () => actions.getArtifact({ digest: "0".repeat(64) })],
+      ["/files", () => actions.listFiles({ subject: {} as never })],
+      [`/files?ref=main&digest=${stage}`, () => actions.listFiles({ subject: { ref: "main", digest: stage } as never })],
+      ["/files?ref=events", () => actions.listFiles({ subject: { ref: "events" } })],
+      ["/fingerprint?atSeq=99", () => actions.getFingerprint({ atSeq: 99 })],
+      ["/fingerprint?atSeq=0", () => actions.getFingerprint({ atSeq: 0 })],
+      ["/timeline?limit=1001", () => actions.getTimeline({ limit: 1001 })],
+      ["/search?q=alpha&limit=101", () => actions.search({ q: "alpha", limit: 101 })],
+      ["/bundle?sinceSeq=1", () => actions.exportBundle({ sinceSeq: 1 })],
+    ];
+    const plain = (value: unknown): unknown =>
+      JSON.parse(JSON.stringify(value, (_, member) => (member instanceof Uint8Array ? core.bytesToBase64Url(member) : member)));
+    for (const [path, act] of cases) {
+      const response = await request(repo, path);
+      const acted = await act();
+      expect([path, await response.text()]).toEqual([path, kit.jcs(plain(acted))]);
+      expect([path, response.status]).toEqual([path, acted.ok ? 200 : core.errorHttpStatus(acted.error.code)]);
+    }
+    expect(Buffer.from(await (await request(repo, `/blobs/${blob}`)).arrayBuffer()).equals(Buffer.from(must(await actions.getBlob({ sha256: blob }))))).toBe(true);
+    const delta = { sinceSeq: 1, logId: held.logId, baseStateFingerprint: held.fingerprint.stateFingerprint };
+    expect(await (await request(repo, `/bundle?${new URLSearchParams(delta as never)}`)).text()).toBe(must(await actions.exportBundle(delta)));
+  });
+
+  it("serves files by path with their mode", async (t) => {
+    const { repo, commit } = await world(t);
+    const response = await request(repo, "/files/dir/b%20c.txt?ref=main");
+    expect(await response.text()).toBe("gamma\n");
+    expect(Object.fromEntries(["content-type", "x-bedstone-mode", "x-bedstone-digest"].map((name) => [name, response.headers.get(name)]))).toEqual({
+      "content-type": "application/octet-stream",
+      "x-bedstone-mode": "100644",
+      "x-bedstone-digest": commit,
     });
-    const tree = await makeTree({ "README.md": "next\n" });
-    const posted = await postArtifact(repo, await makeStage(repo, "s", tree), tree.blobs, repo.stageToken);
-    expect(posted.status).toBe(201);
-    const stageDigest = posted.body.value.digest as string;
+    expect(await (await request(repo, "/files/dir/%C3%BC.txt?ref=main")).text()).toBe("delta\n");
+    expect((await json(repo, "/files/dir?ref=main")).status).toBe(404);
+    expect((await json(repo, "/files/%ff?ref=main")).body.error.code).toBe("InvalidManifest");
+  });
 
-    const file = await request(repo, "/files/docs/a%20b.md");
-    expect(await file.text()).toBe("hello searchable\n");
-    const sha = repo.init.tree["docs/a b.md"]!.sha256;
-    expect(file.headers.get("etag")).toBe(`"${sha}"`);
-
-    const blob = await request(repo, `/blobs/${sha}`);
-    expect(blob.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
-
-    for (const path of ["/files/docs/a%20b.md", `/blobs/${sha}`, "/refs", "/tree", "/bundle"]) {
-      const first = await request(repo, path);
-      expect([path, first.status]).toEqual([path, 200]);
-      await first.arrayBuffer();
-      const etag = first.headers.get("etag")!;
-      const second = await request(repo, path, { headers: { "if-none-match": etag } });
-      expect([path, second.status, await second.text()]).toEqual([path, 304, ""]);
-    }
-
-    expect((await requestJson(repo, "/tree")).body.value).toMatchObject({ ref: "main", headDigest: repo.incDigest, tree: repo.init.tree });
-    expect((await requestJson(repo, "/files?prefix=docs/&inline=true")).body.value.entries).toMatchObject([{ path: "docs/a b.md", content: "hello searchable\n" }]);
-    expect((await requestJson(repo, "/stages?status=open")).body.value.stages).toMatchObject([{ digest: stageDigest, stageId: "s" }]);
-    expect((await requestJson(repo, `/stages/${stageDigest}/gates`)).body.value).toMatchObject({ ready: true });
-    expect((await requestJson(repo, "/history?kind=stage")).body.value.entries).toMatchObject([{ digest: stageDigest }]);
-    expect((await requestJson(repo, "/search?q=searchable")).body.value.hits).toMatchObject([{ entityId: "docs/a b.md" }]);
-    expect((await requestJson(repo, "/state?includeTrees=false")).body.value.trees).toBeUndefined();
-    expect((await requestJson(repo, `/diff?from=main&to=${stageDigest}`)).status).toBe(200);
-    expect((await requestJson(repo, "/outbox")).body.value).toHaveLength(2);
-    expect((await requestJson(repo, "/resources")).body.value).toMatchObject({ capacityBand: "normal", artifactCount: 2 });
-    expect((await requestJson(repo, "/verify-and-rebuild", { method: "POST" })).body.value.divergenceDetected).toBe(false);
-    expect((await requestJson(repo, "/gc-stages", { method: "POST" })).body.value.deletedStages).toEqual([]);
-
-    for (const [path, status] of [
-      ["/files/missing.md", 404],
-      ["/tree?ref=nope", 404],
-      ["/checkpoint", 404],
-      ["/nope", 404],
-      ["/stages?limit=0", 400],
-      ["/stages?status=bogus", 400],
-      ["/files/%E0%A4%A", 400],
-    ] as const) {
-      expect([path, (await request(repo, path)).status]).toEqual([path, status]);
+  it("sets validators, and never marks a response that names a ref as immutable", async (t) => {
+    const { repo, log, commit, stage } = await world(t);
+    const blob = log.get(commit).tree["a.txt"].sha256;
+    const { stateFingerprint } = must(await repo.actions.getState()).fingerprint;
+    const { logId, atSeq } = must(await repo.actions.getFingerprint());
+    const table = [
+      [`/artifacts/${stage}`, stage, IMMUTABLE],
+      [`/blobs/${blob}`, blob, IMMUTABLE],
+      [`/files/a.txt?digest=${commit}`, blob, IMMUTABLE],
+      ["/files/a.txt?ref=main", blob, "private, no-cache"],
+      [`/files?digest=${commit}`, commit, IMMUTABLE],
+      ["/files?ref=main", commit, "private, no-cache"],
+      ["/state", stateFingerprint, "private, no-cache"],
+      ["/fingerprint", `${stateFingerprint}/${logId}/${atSeq}`, "private, no-cache"],
+      ["/refs", null, "no-store"],
+      ["/bundle", null, "no-store"],
+      ["/explain?ref=main", null, "no-store"],
+    ] as const;
+    for (const [path, etag, cache] of table) {
+      const response = await request(repo, path);
+      await response.arrayBuffer();
+      const validator = etag && `"${etag}"`;
+      expect([path, response.headers.get("etag"), response.headers.get("cache-control")]).toEqual([path, validator, cache]);
+      if (!validator) continue;
+      const again = await request(repo, path, { headers: { "if-none-match": `"x", ${validator}` } });
+      expect([path, again.status, await again.text()]).toEqual([path, 304, ""]);
+      // A caller that may not read learns nothing from a validator.
+      const blind = await json(repo, path, { headers: { "if-none-match": validator } }, null);
+      expect([path, blind.status, blind.headers.get("cache-control")]).toEqual([path, 401, "no-store"]);
     }
   });
 
-  it("holds every token to its repository, scopes, and expiry", async (t) => {
-    const harness = await startHarness(t);
-    const repo = await createRepo(harness, { policy: ungated });
-    const other = await createRepo(harness, { policy: ungated });
-    const status = async (path: string, token: string | null, method = "GET") =>
-      (await request(repo, path, { method }, token)).status;
-
-    expect(await status("/refs", repo.readToken)).toBe(200);
-    expect(await status("/refs", "bst1.garbage")).toBe(400);
-    for (const token of [null, other.token, repo.stageToken, repo.telemetryToken]) {
-      expect(await status("/refs", token)).toBe(403);
-      expect(await status("/bundle", token)).toBe(403);
-    }
-    expect(await status("/telemetry/proposal-activity", repo.token)).toBe(403);
-    expect(await status("/telemetry/proposal-activity", repo.telemetryToken)).toBe(200);
-    expect(await status("/telemetry/proposal-activity", repo.token, "DELETE")).toBe(403);
-    expect(await status("/telemetry/proposal-activity", repo.telemetryToken, "DELETE")).toBe(200);
-    expect(await status("/gc-stages", repo.readToken, "POST")).toBe(403);
-    expect(await status("/verify-and-rebuild", repo.stageToken, "POST")).toBe(403);
-
-    const tree = await makeTree({ "a.txt": "a\n" });
-    const stage = await makeStage(repo, "s", tree);
-    expect((await postArtifact(repo, stage, tree.blobs, repo.readToken)).status).toBe(403);
-    const staged = await postArtifact(repo, stage, tree.blobs, repo.stageToken);
-    expect(staged.status).toBe(201);
-    const promote = await makePromote(repo, staged.body.value.digest, tree);
-    expect((await postArtifact(repo, promote, {}, repo.stageToken)).status).toBe(403);
-
-    const short = await mint(repo.bedstoneId, ["read"], { ttlMs: MINUTE_MS, nowMs: harness.clock.now() });
-    expect(await status("/refs", short)).toBe(200);
-    harness.clock.advance(MINUTE_MS + 1);
-    expect(await status("/refs", short)).toBe(401);
+  it("changes the validator of /fingerprint, and not of /state, for a stage that is not durable", async (t) => {
+    const { repo, log } = await world(t);
+    const tags = async () => Promise.all(["/fingerprint", "/state"].map(async (path) => (await json(repo, path)).headers.get("etag")));
+    const [fingerprint, state] = await tags();
+    await log.stage();
+    await sync(repo);
+    const [later, same] = await tags();
+    expect(later).not.toBe(fingerprint);
+    expect(same).toBe(state);
   });
 
-  it("tells an uninitialized or unproven caller nothing", async (t) => {
-    const blobStore = new ControlledBlobStore();
-    const harness = await startHarness(t, { blobStore });
-    const repo = await createRepo(harness);
-    const empty = harness.client.bedstone.getOrCreate([`empty-${crypto.randomUUID()}`]);
-    const foreign = await empty.fetch("/refs", { headers: { authorization: `Bearer ${repo.token}` } });
-    expect(foreign.ok).toBe(false);
-    expect(((await foreign.json()) as any).error.code).toBe("InvalidManifest");
-
-    const large = await makeTree({ "large.bin": randomBytes(300_000) });
-    const calls = { ...blobStore.calls };
-    const forged = await makeStage(repo, "forged", large, { signer: { pair: repo.founder, id: "agent" } });
-    const unknownParent = await makeStage(repo, "probe", large, {
-      signer: { pair: repo.founder, id: "agent" },
-      extra: { base_commit: "a".repeat(64), parents: ["a".repeat(64)] },
-    });
-    const refusals = [];
-    for (const artifact of [forged, unknownParent]) {
-      const res = await postArtifact(repo, artifact, large.blobs, repo.stageToken);
-      expect(res.status).toBeGreaterThanOrEqual(400);
-      refusals.push(res.body.error);
+  it("refuses unknown, repeated, and malformed parameters", async (t) => {
+    const { repo } = await world(t);
+    for (const path of ["/refs?x=1", "/timeline?limit=1&limit=2", "/timeline?limit=01", "/stages?includeManifest=yes", "/files?ref=main&inline=0", "/state?include=stages", "/blame?ref=main", "/blame?ref=main&path=a.txt&start=0", "/timeline?kind=ticket", "/files?ref=main&inline=5&limit=257"]) {
+      expect([path, (await json(repo, path)).status]).toEqual([path, 400]);
     }
-    expect(refusals[1].code).toBe(refusals[0].code);
-    expect(JSON.stringify(refusals)).not.toContain(repo.incDigest);
-    expect(blobStore.calls).toEqual(calls);
+    expect((await json(repo, "/repos")).status).toBe(404);
+    expect((await json(repo, "/nothing")).status).toBe(404);
   });
 
-  it("moves large blobs over HTTP and streams a bundle that verifies offline", async (t) => {
-    const blobStore = new ControlledBlobStore();
-    const repo = await createRepo(await startHarness(t, { blobStore }), { policy: ungated });
-    const bytes = randomBytes(6 * 1024 * 1024);
-    const sha256 = await sha256Hex(bytes);
-    const put = await requestJson(repo, "/blobs", { method: "PUT", body: new Uint8Array(bytes) });
-    expect(put.body.value).toMatchObject({ sha256, storage: "external" });
-    expect(blobStore.has(sha256)).toBe(true);
-
-    const tree = await makeTree({ "large.bin": bytes });
-    const staged = await postArtifact(repo, await makeStage(repo, "s", tree));
-    must(await submit(repo, await makePromote(repo, staged.body.value.digest, tree)));
-    const read = new Uint8Array(await (await request(repo, "/files/large.bin")).arrayBuffer());
-    expect(await sha256Hex(read)).toBe(sha256);
-
-    const bundle = await request(repo, "/bundle");
-    const ndjson = await bundle.text();
-    const expected = must(await repo.handle.exportBundle({ token: repo.token }));
-    expect(ndjson).toBe(expected.ndjson);
-    expect(bundle.headers.get("x-bedstone-bundle-sha256")).toBe(expected.sha256);
-    const decoded = must(await decodeBundle(ndjson));
-    must(
-      await verifyRepository(
-        { expectedBedstoneId: repo.bedstoneId, artifacts: decoded.records.map((r) => ({ rawJson: r.rawJson, expectedDigest: r.digest })) },
-        { verifyBlobs: true, ports: { blobs: decoded.blobStore } },
-      ),
-    );
+  it("pages through files, and stops when the ref moves", async (t) => {
+    const repo = await createRepo(await startHarness(t));
+    const { log, actions } = repo;
+    const files = Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`f${i}.bin`, randomBytes(1_000_000)]));
+    await log.commit({ files });
+    await sync(repo);
+    const first = must(await actions.listFiles({ subject: { ref: "main" }, inline: 1_048_576 }));
+    expect(first.files.map(({ path }) => path)).toEqual(["f0.bin", "f1.bin", "f2.bin", "f3.bin"]);
+    const rest = must(await actions.listFiles({ subject: { digest: first.digest }, inline: 1_048_576, cursor: first.nextCursor! }));
+    expect([rest.files.length, rest.nextCursor]).toEqual([2, undefined]);
+    expect(Buffer.from(rest.files[1]!.bytes!).equals(Buffer.from(files["f5.bin"]!))).toBe(true);
+    await log.commit({ files: { "g.txt": "g" } });
+    await sync(repo);
+    expect(codeOf(await actions.listFiles({ subject: { ref: "main" }, cursor: first.nextCursor! }))).toBe("CursorStale");
+    expect(codeOf(await actions.listFiles({ subject: { ref: "main" }, cursor: "bm90anNvbg" }))).toBe("InvalidManifest");
   });
 });
 
-describe("@bedstone/cli against a Rivet-hosted repository", () => {
-  async function cli(args: string[], repo: Repo, url: string) {
-    const dir = await mkdtemp(join(tmpdir(), "bedstone-rivet-cli-"));
-    try {
-      const { stdout } = await promisify(execFile)(
-        process.execPath,
-        [CLI, ...args, "--remote", url, "--token", repo.token, "--expected-id", repo.bedstoneId, "--json"],
-        { cwd: dir, maxBuffer: 64 << 20 },
-      ).catch((error: { stdout?: string; stderr?: string }) => {
-        throw new Error(`bedstone ${args.join(" ")} failed: ${error.stdout} ${error.stderr}`);
-      });
-      return JSON.parse(stdout);
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
-  }
-
-  it("works through the gateway URL and through an application route", async (t) => {
+describe("submitting over HTTP", () => {
+  it("takes canonical manifests, at the root and under this repository's own address", async (t) => {
     const harness = await startHarness(t);
-    const repo = await createRepo(harness, { files: { "docs/a.md": "alpha\n" } });
-    const tree = await makeTree({ "docs/a.md": "beta\n" });
-    const stage = must(await submit(repo, await makeStage(repo, "s", tree), tree.blobs));
-    must(await submit(repo, await makeDecision(repo, stage.digest, "approved")));
-
-    const { client } = harness;
-    // The handler from the README.
-    async function serveRepository(request: Request): Promise<Response> {
-      const url = new URL(request.url);
-      const match = /^\/repos\/([^/]+)(\/.*)$/.exec(url.pathname);
-      if (match === null) return new Response("Not found", { status: 404 });
-      const repo = client.bedstone.get([decodeURIComponent(match[1]!)]);
-      return repo.fetch(new Request(new URL(match[2]! + url.search, url), request));
-    }
-    const server = createServer(async (req, res) => {
-      const chunks: Buffer[] = [];
-      for await (const chunk of req) chunks.push(chunk as Buffer);
-      const response = await serveRepository(
-        new Request(`http://localhost${req.url}`, {
-          method: req.method!,
-          headers: { authorization: req.headers.authorization ?? "", "content-type": req.headers["content-type"] ?? "" },
-          ...(chunks.length > 0 ? { body: Buffer.concat(chunks) } : {}),
-        }),
-      );
-      response.headers.forEach((value, name) => res.setHeader(name, value));
-      res.statusCode = response.status;
-      res.end(Buffer.from(await response.arrayBuffer()));
+    const repo = await createRepo(harness);
+    const { log } = repo;
+    const stage = async () => {
+      const made = await log.make("stage", await log.stageBody(), { by: "builder" });
+      for (const { sha256 } of core.namedBlobs(made.artifact)) {
+        const put = await json(repo, "/blobs", { method: "PUT", body: log.blobs.get(sha256) });
+        expect([put.status, put.body.value.sha256]).toEqual([200, sha256]);
+      }
+      return log.add(made), made;
+    };
+    const plain = await stage();
+    const { logId, fingerprint } = must(await repo.actions.getFingerprint());
+    expect(await post(repo, plain.artifact)).toMatchObject({
+      status: 200,
+      body: { ok: true, value: { digest: plain.digest, seq: 2, logId, stateFingerprint: fingerprint.stateFingerprint } },
     });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    t.onTestFinished(() => new Promise<void>((resolve) => server.close(() => resolve())));
-    const route = `http://127.0.0.1:${(server.address() as AddressInfo).port}/repos/${repo.key}`;
+    expect((await post(repo, (await stage()).artifact, repo.token, `/repos/${repo.repoId}/artifacts`)).status).toBe(200);
+    expect((await post(repo, (await stage()).artifact, repo.token, `/repos/${repo.key}/artifacts`)).status).toBe(200);
+    expect((await post(repo, (await stage()).artifact, repo.token, `/repos/bedstone:${"0".repeat(64)}/artifacts`)).status).toBe(404);
+    const loose = JSON.stringify((await stage()).artifact, null, 1);
+    expect((await json(repo, "/artifacts", { method: "POST", body: loose })).body.error.code).toBe("DigestMismatch");
+    expect((await json(repo, "/artifacts", { method: "POST", body: "{" })).body.error.code).toBe("InvalidManifest");
+  });
 
-    const actorId = await (repo.handle as unknown as { resolve(): Promise<string> }).resolve();
-    // The gateway URL from the README, which addresses the actor by key in its query string.
-    const gateway = new URL(await client.bedstone.get([repo.key]).getGatewayUrl());
-    gateway.pathname += "/request";
-    const rivetToken = gateway.searchParams.get("rvt-token")!;
-    const direct = `${gateway.origin}/gateway/${encodeURIComponent(actorId)}@${encodeURIComponent(rivetToken)}/request`;
-
-    for (const url of [route, direct, gateway.href]) {
-      expect((await cli(["log"], repo, url)).ok).toBe(true);
-      expect(await cli(["stage", "status", stage.digest], repo, url)).toMatchObject({ ok: true });
-      expect(JSON.stringify(await cli(["files", "docs/", "--inline"], repo, url))).toContain("alpha");
-      expect(await cli(["explain", stage.digest], repo, url)).toMatchObject({ ok: true, status: "ready_to_promote" });
-    }
-
-    // Without --expected-id the CLI reads single endpoints, which add their own query parameters.
-    const work = await mkdtemp(join(tmpdir(), "bedstone-rivet-bundle-"));
-    t.onTestFinished(() => rm(work, { recursive: true, force: true }));
-    const run = (args: string[], token = repo.token) =>
-      promisify(execFile)(process.execPath, [CLI, ...args, "--remote", gateway.href, "--token", token], { cwd: work });
-    const listed = await run(["files", "--ref", "main", "--prefix", "docs/", "--inline", "--json"]);
-    const entries = JSON.parse(listed.stdout).entries as { path: string; content: string }[];
-    expect(entries.map((e) => [e.path, e.content])).toEqual([["docs/a.md", "alpha\n"]]);
-    const status = await run(["stage", "status", stage.digest, "--ref", "main", "--json"]);
-    expect(JSON.parse(status.stdout)).toMatchObject({ source: "remote", stageDigest: stage.digest, ready: true });
-
-    const keyFile = join(work, "agent.json");
-    const pkcs8 = await crypto.subtle.exportKey("pkcs8", repo.agent.privateKey);
-    await writeFile(
-      keyFile,
-      JSON.stringify({
-        format: 1,
-        id: "agent",
-        algorithm: "ed25519",
-        public_key: repo.agent.publicKeyBase64Url,
-        private_key_pkcs8: Buffer.from(pkcs8).toString("base64url"),
-      }),
-      { mode: 0o600 },
-    );
-    await writeFile(join(work, "new.txt"), "staged through the gateway\n");
-    const written = JSON.parse((await run(["stage", "--file", "new.txt", "--key", keyFile, "--json"])).stdout);
-    const stages = must(await repo.handle.getStages({ token: repo.token }));
-    expect(JSON.stringify(stages)).toContain(written.stageDigest);
-
-    const denied = await run(["files"], "not-a-token").then(
-      () => undefined,
-      (error: { stdout: string; stderr: string }) => error.stdout + error.stderr,
-    );
-    expect(denied).toContain("Error [");
-    expect(denied).not.toContain(rivetToken);
-
-    const upload = await fetch(`${route}/blobs`, {
-      method: "PUT",
-      headers: { authorization: `Bearer ${repo.token}` },
-      body: new Uint8Array(randomBytes(300_000)),
-    });
-    expect(upload.status).toBe(201);
-    const missing = await fetch(route.replace(repo.key, "no-such-repo") + "/refs");
-    expect(missing.ok).toBe(false);
-
-    const bundle = join(work, "bundle.ndjson");
-    await writeFile(bundle, must(await repo.handle.exportBundle({ token: repo.token })).ndjson);
-    const { stdout } = await promisify(execFile)(process.execPath, [CLI, "verify", bundle, "--expected-id", repo.bedstoneId, "--json"], { cwd: work });
-    expect(JSON.parse(stdout)).toMatchObject({ ok: true, verified: true });
+  it("creates only the repository that the address names", async (t) => {
+    const harness = await startHarness(t);
+    const known = await createRepo(harness);
+    const log = await kit.start({ keys: { founder: ["promoter"] } }, { at: harness.clock.now() });
+    const key = `repo-${crypto.randomUUID()}`;
+    const fresh = { ...known, key, log, actions: known.as(), token: await known.mint({ repoKey: key, scopes: ["promote", "read"] }) } as Repo;
+    fresh.actions = harness.client.bedstone.getOrCreate([key], { params: { token: fresh.token } });
+    for (const bytes of log.blobs.values()) must(await fresh.actions.putBlob(bytes));
+    const { artifact, digest } = log.entries[0];
+    const wrong = await post(fresh, artifact, fresh.token, `/repos/${known.repoId}/inception`);
+    expect(wrong).toMatchObject({ status: 422, body: { error: { code: "DigestMismatch" } } });
+    expect((await json(fresh, "/state")).status).toBe(404);
+    expect((await post(fresh, artifact, fresh.token, "/artifacts")).status).toBe(400);
+    expect((await post(fresh, artifact, fresh.token, `/repos/bedstone:${digest}/inception`)).status).toBe(200);
   });
 });

@@ -1,129 +1,54 @@
 import { actor, event, UserError } from "rivetkit";
 import { db } from "rivetkit/db";
-import { err, ok, type BedstoneError, type Result } from "@bedstone/core";
-import type { BedstoneRealtimeEvent } from "./events.js";
-import {
-  BedstoneRepositoryHost,
-  type AlarmPort,
-  type BedstoneHostOptions,
-} from "./host.js";
-import { resolveResourceLimits } from "./resources.js";
+import { ok, type Result } from "@bedstone/core";
+import { BedstoneHost, type BedstoneHostOptions } from "./host.js";
+import { serve } from "./http.js";
+import { resolveLimits } from "./limits.js";
+import type { OperationName, Operations } from "./operations.js";
+import type { BedstoneEvent } from "./outbox.js";
 import { initializeSchema } from "./schema.js";
 import { BedstoneDatabase } from "./sql.js";
-import type { GetProposalActivityRequest } from "./telemetry.js";
-import type {
-  AdminRequest,
-  ExplainArtifactRequest,
-  GcStagesRequest,
-  GetBlobRequest,
-  GetFileRequest,
-  GetHistoryRequest,
-  GetStageGatesRequest,
-  GetStagesRequest,
-  GetStateRequest,
-  ListFilesRequest,
-  PutBlobRequest,
-  ReadRequest,
-  SearchRequest,
-  SubmitArtifactRequest,
-} from "./types.js";
+import { TokenVerifier } from "./tokens.js";
 
-/** The event name that `broadcastEvents` uses. */
+/** The event that `broadcastEvents` sends to connected clients. */
 export const BEDSTONE_EVENT = "bedstone:event" as const;
 
 /** The events a client can subscribe to. Spelled out because RivetKit does not export the type `event()` returns. */
 export type BedstoneActorEvents = {
-  readonly "bedstone:event": { readonly _eventType?: BedstoneRealtimeEvent };
+  readonly "bedstone:event": { readonly _eventType?: BedstoneEvent };
 };
 
-const CLEANUP_ACTION = "bedstoneCleanup" as const;
+const MAINTENANCE_ACTION = "bedstoneMaintenance" as const;
 
 export interface BedstoneActorOptions extends BedstoneHostOptions {
   /**
-   * Broadcast `bedstone:event` to connected clients after every committed artifact. When tokens are required, a client
-   * must connect with `params: { token }` holding a `read` token to subscribe.
+   * Broadcast `bedstone:event` to connected clients for every accepted artifact. A client connects with
+   * `params: { token }`, where the token has the `read` scope and no `refs` or `pathPrefixes`.
    */
   readonly broadcastEvents?: boolean;
 }
 
+/** Every action reads its access token from here. HTTP requests send `Authorization: Bearer <token>` instead. */
 export interface BedstoneConnectionParams {
   readonly token?: string;
 }
 
 /** What the actor keeps in `c.vars`. Exported so that a registry using this actor can emit declarations. */
 export interface BedstoneActorVars {
-  readonly host: BedstoneRepositoryHost;
-}
-
-interface SubscribeContext {
-  readonly conn?: { readonly params?: unknown };
-  readonly vars: BedstoneActorVars;
-}
-
-type FieldType = "string" | "number" | "boolean" | "bytes" | "blobs" | "kinds" | "any";
-
-const FIELD_CHECKS: Readonly<Record<FieldType, (value: unknown) => boolean>> = {
-  string: (value) => typeof value === "string",
-  number: (value) => typeof value === "number" && Number.isFinite(value),
-  boolean: (value) => typeof value === "boolean",
-  bytes: (value) => value instanceof Uint8Array,
-  blobs: (value) =>
-    typeof value === "object" &&
-    value !== null &&
-    Object.values(value).every((bytes) => bytes instanceof Uint8Array),
-  kinds: (value) =>
-    typeof value === "string" ||
-    (Array.isArray(value) && value.every((kind) => typeof kind === "string")),
-  any: () => true,
-};
-
-/**
- * Checks an action argument. Any client can call an action with any value, so TypeScript's types prove nothing here,
- * and an unknown field is refused rather than ignored.
- */
-function parseRequest<T>(
-  input: unknown,
-  required: Readonly<Record<string, FieldType>>,
-  optional: Readonly<Record<string, FieldType>>,
-): Result<T, BedstoneError> {
-  const invalid = (message: string, path?: string) =>
-    err({ code: "InvalidManifest", message, ...(path !== undefined ? { path } : {}) } as const);
-  const value = input ?? {};
-  if (typeof value !== "object" || Array.isArray(value)) {
-    return invalid("Action argument must be an object");
-  }
-  const fields: Record<string, FieldType> = { token: "string", ...optional, ...required };
-  const request: Record<string, unknown> = {};
-  for (const [name, entry] of Object.entries(value)) {
-    if (!Object.hasOwn(fields, name)) return invalid(`Unknown field "${name}"`, name);
-    if (entry === undefined || entry === null) continue;
-    if (!FIELD_CHECKS[fields[name]!](entry)) {
-      return invalid(`Field "${name}" has the wrong type`, name);
-    }
-    request[name] = entry;
-  }
-  for (const name of Object.keys(required)) {
-    if (request[name] === undefined) return invalid(`Field "${name}" is required`, name);
-  }
-  return ok(request as T);
-}
-
-interface ActorSchedule {
-  at(timestamp: number, action: string): Promise<string>;
-  cancel(id: string): Promise<boolean>;
-  list(): Promise<ReadonlyArray<{ readonly id: string; readonly action: string; readonly runAt: number }>>;
+  readonly host: BedstoneHost;
+  readonly repoKey: string;
 }
 
 /**
- * The `repoKey` that binds a capability token to one actor key: the key itself when it has a single part, otherwise its
- * parts as a JSON array, so that `["a", "b"]` and `["a/b"]` can never be mistaken for each other.
+ * The `repoKey` of an actor key: the key itself when it has a single part, otherwise its parts as a JSON array, so that
+ * `["a", "b"]` and `["a/b"]` can never be mistaken for each other.
  */
 export function repoKeyForActor(key: string | readonly string[]): string {
   const parts = typeof key === "string" ? [key] : key;
   return parts.length === 1 && !parts[0]!.startsWith("[") ? parts[0]! : JSON.stringify(parts);
 }
 
-interface LiveConnection {
+interface Connection {
   readonly params: unknown;
   disconnect(reason?: string): Promise<void>;
 }
@@ -133,74 +58,64 @@ function tokenOf(params: unknown): string | undefined {
   return typeof token === "string" ? token : undefined;
 }
 
-/**
- * Sends events one after another. Before each one it drops connections whose token has expired or lost its key, so
- * a subscription ends with its token instead of outliving it.
- */
-function createBroadcaster(
-  host: () => BedstoneRepositoryHost,
-  connections: () => Iterable<LiveConnection>,
-  send: (event: BedstoneRealtimeEvent) => void,
-): (event: BedstoneRealtimeEvent) => Promise<void> {
-  let sending: Promise<void> = Promise.resolve();
-  const dropExpired = async () => {
-    const valid = new Map<string | undefined, boolean>();
-    for (const connection of connections()) {
-      const token = tokenOf(connection.params);
-      let isValid = valid.get(token);
-      if (isValid === undefined) {
-        isValid = await host().canConnect(token, { recordRefusal: false });
-        valid.set(token, isValid);
-      }
-      if (!isValid) await connection.disconnect("The capability token is no longer valid");
-    }
-  };
-  return (event) => {
-    sending = sending.then(async () => {
-      try {
-        await dropExpired();
-        send(event);
-      } catch (error) {
-        // Clients that miss an event catch up from the history.
-        console.error("Bedstone event was not broadcast", error);
-      }
-    });
-    return sending;
-  };
+/** Drops connections whose token has expired, so that a subscription ends with its token instead of outliving it. */
+async function dropExpired(host: BedstoneHost, connections: Iterable<Connection>): Promise<void> {
+  for (const connection of connections) {
+    if (!(await host.canConnect(tokenOf(connection.params)))) await connection.disconnect("The access token is no longer valid");
+  }
 }
 
-/** Keeps a single `c.schedule` entry for cleanup. The new entry is written before the old one is cancelled. */
-function createAlarmPort(schedule: ActorSchedule): AlarmPort {
-  const pending = async () =>
-    (await schedule.list()).filter((entry) => entry.action === CLEANUP_ACTION);
-  return {
-    async get() {
-      const times = (await pending()).map((entry) => entry.runAt);
-      return times.length > 0 ? Math.min(...times) : null;
-    },
-    async set(atMs) {
-      const previous = await pending();
-      await schedule.at(atMs, CLEANUP_ACTION);
-      for (const entry of previous) await schedule.cancel(entry.id);
-    },
-    async clear() {
-      for (const entry of await pending()) await schedule.cancel(entry.id);
-    },
-  };
+interface Schedule {
+  at(timestamp: number, action: string): Promise<string>;
+  cancel(id: string): Promise<boolean>;
+  list(): Promise<readonly { readonly id: string; readonly action: string }[]>;
 }
 
+/** Keeps a single entry for maintenance. The new one is written before the old one is cancelled. */
+async function scheduleMaintenance(schedule: Schedule, delayMs: number): Promise<void> {
+  const previous = (await schedule.list()).filter(({ action }) => action === MAINTENANCE_ACTION);
+  await schedule.at(Date.now() + delayMs, MAINTENANCE_ACTION);
+  for (const { id } of previous) await schedule.cancel(id);
+}
+
+interface ActionContext {
+  readonly vars: BedstoneActorVars;
+  readonly conn?: { readonly params?: unknown };
+}
+
+type Output<K extends OperationName> = Result<Operations[K]["output"]>;
+
+/** An action is the operation of the same name, for the token of the connection. */
+function act<K extends OperationName>(name: K, c: ActionContext, input: unknown = {}): Promise<Output<K>> {
+  return c.vars.host.call(name, tokenOf(c.conn?.params), () => ok(input));
+}
+
+async function exportBundle(c: ActionContext, input?: Operations["exportBundle"]["input"]): Promise<Result<string>> {
+  const opened = await act("exportBundle", c, input);
+  if (!opened.ok) return opened;
+  const lines: string[] = [];
+  for await (const line of opened.value) {
+    if (!line.ok) return line;
+    lines.push(line.value);
+  }
+  return ok(lines.join(""));
+}
+
+type Input<K extends OperationName> = Operations[K]["input"];
+
 /**
- * Creates a Rivet Actor definition that hosts one Bedstone repository per actor key.
+ * Creates a Rivet Actor that hosts one Bedstone repository per actor key.
  *
  * @example
- * export const registry = setup({ use: { bedstone: createBedstoneActor({ tokenVerifier: { hmacSecret } }) } });
+ * export const registry = setup({ use: { bedstone: createBedstoneActor({ tokens: { hmacSecret } }) } });
  */
-export function createBedstoneActor(options: BedstoneActorOptions = {}) {
-  // Throws here, when the module loads, instead of on the first request.
-  resolveResourceLimits(options.resourceLimits);
+export function createBedstoneActor(options: BedstoneActorOptions) {
+  // These throw here, when the module loads, instead of on the first request.
+  resolveLimits(options.resourceLimits);
+  new TokenVerifier(options.tokens);
 
   const events: BedstoneActorEvents = {
-    [BEDSTONE_EVENT]: event<BedstoneRealtimeEvent, SubscribeContext>({
+    [BEDSTONE_EVENT]: event<BedstoneEvent, ActionContext>({
       canSubscribe: (c) => c.vars.host.canConnect(tokenOf(c.conn?.params)),
     }),
   };
@@ -210,151 +125,67 @@ export function createBedstoneActor(options: BedstoneActorOptions = {}) {
     db: db({ onMigrate: initializeSchema }),
     events,
     createVars: async (c): Promise<BedstoneActorVars> => {
-      const broadcast = createBroadcaster(
-        () => host,
-        () => c.conns.values(),
-        (committed) => c.broadcast(BEDSTONE_EVENT, committed),
-      );
-      const host = await BedstoneRepositoryHost.open(options, {
+      const repoKey = repoKeyForActor(c.key);
+      const host: BedstoneHost = await BedstoneHost.open(options, {
         database: new BedstoneDatabase(c.db),
-        alarm: createAlarmPort(c.schedule),
         blobNamespace: c.actorId,
-        repoKey: repoKeyForActor(c.key),
-        runInBackground: (work) => c.waitUntil(work),
+        repoKey,
+        scheduleMaintenance: (delayMs) => scheduleMaintenance(c.schedule, delayMs),
+        inBackground: (work) => c.waitUntil(work),
         ...(options.broadcastEvents === true
-          ? { onCommitted: (committed) => c.waitUntil(broadcast(committed)) }
+          ? {
+              broadcast: async (sent: BedstoneEvent) => {
+                await dropExpired(host, c.conns.values());
+                c.broadcast(BEDSTONE_EVENT, sent);
+              },
+            }
           : {}),
       });
-      return { host };
+      return { host, repoKey };
     },
-    onWake: (c) => c.vars.host.resumeAlarm(),
-    onSleep: (c) => c.vars.host.flushTelemetry(),
+    // Work that a crash or a restart interrupted is picked up again.
+    onWake: (c) => c.waitUntil(c.vars.host.maintain().catch((error) => console.error("Bedstone maintenance failed", error))),
+    onSleep: (c) => c.vars.host.flush().catch(() => {}),
     // RivetKit also runs this for every action and HTTP request. Those carry their own token and hold nothing open.
     onBeforeConnect: async (c, params) => {
       if (c.request?.headers.get("upgrade")?.toLowerCase() !== "websocket") return;
       if (!(await c.vars.host.canConnect(tokenOf(params)))) {
-        throw new UserError("Connecting requires a valid capability token with read scope in the connection params", {
-          code: "invalid_capability_token",
-        });
+        throw new UserError("Connecting needs an access token with the read scope in the connection params", { code: "unauthorized" });
       }
     },
-    onRequest: (c, request) => c.vars.host.fetch(request),
+    onRequest: (c, request) => serve(c.vars.host, request, c.vars.repoKey),
     actions: {
-      submitArtifact: async (c, input: SubmitArtifactRequest) => {
-        const req = parseRequest<SubmitArtifactRequest>(
-          input,
-          {},
-          { artifact: "any", rawJson: "string", blobs: "blobs" },
-        );
-        return req.ok ? c.vars.host.submitArtifact(req.value) : req;
-      },
-      putBlob: async (c, input: PutBlobRequest) => {
-        const req = parseRequest<PutBlobRequest>(
-          input,
-          { bytes: "bytes" },
-          { expectedSha256: "string" },
-        );
-        return req.ok ? c.vars.host.putBlob(req.value) : req;
-      },
-      getBlob: async (c, input: GetBlobRequest) => {
-        const req = parseRequest<GetBlobRequest>(input, { sha256: "string" }, {});
-        return req.ok ? c.vars.host.getBlob(req.value) : req;
-      },
-      getFile: async (c, input: GetFileRequest) => {
-        const req = parseRequest<GetFileRequest>(
-          input,
-          { path: "string" },
-          { ref: "string", includeContent: "boolean" },
-        );
-        return req.ok ? c.vars.host.getFile(req.value) : req;
-      },
-      listFiles: async (c, input?: ListFilesRequest) => {
-        const req = parseRequest<ListFilesRequest>(
-          input,
-          {},
-          { ref: "string", prefix: "string", inline: "boolean", limit: "number", cursor: "string" },
-        );
-        return req.ok ? c.vars.host.listFiles(req.value) : req;
-      },
-      getState: async (c, input?: GetStateRequest) => {
-        const req = parseRequest<GetStateRequest>(input, {}, { includeTrees: "boolean" });
-        return req.ok ? c.vars.host.getState(req.value) : req;
-      },
-      getHistory: async (c, input?: GetHistoryRequest) => {
-        const req = parseRequest<GetHistoryRequest>(
-          input,
-          {},
-          { ref: "string", kind: "kinds", limit: "number", cursor: "number", reverse: "boolean" },
-        );
-        return req.ok ? c.vars.host.getHistory(req.value) : req;
-      },
-      getStages: async (c, input?: GetStagesRequest) => {
-        const req = parseRequest<GetStagesRequest>(
-          input,
-          {},
-          { status: "string", ref: "string", limit: "number", cursor: "number" },
-        );
-        return req.ok ? c.vars.host.getStages(req.value) : req;
-      },
-      getStageGates: async (c, input: GetStageGatesRequest) => {
-        const req = parseRequest<GetStageGatesRequest>(
-          input,
-          { stageDigest: "string" },
-          { ref: "string" },
-        );
-        return req.ok ? c.vars.host.getStageGates(req.value) : req;
-      },
-      getCheckpoint: async (c, input?: ReadRequest) => {
-        const req = parseRequest<ReadRequest>(input, {}, {});
-        return req.ok ? c.vars.host.getCheckpoint(req.value) : req;
-      },
-      search: async (c, input: SearchRequest) => {
-        const req = parseRequest<SearchRequest>(
-          input,
-          { query: "string" },
-          { kind: "string", ref: "string", limit: "number" },
-        );
-        return req.ok ? c.vars.host.search(req.value) : req;
-      },
-      explainArtifact: async (c, input: ExplainArtifactRequest) => {
-        const req = parseRequest<ExplainArtifactRequest>(
-          input,
-          { subject: "string" },
-          { asOfMs: "number", metadataOnly: "boolean" },
-        );
-        return req.ok ? c.vars.host.explainArtifact(req.value) : req;
-      },
-      exportBundle: async (c, input?: ReadRequest) => {
-        const req = parseRequest<ReadRequest>(input, {}, {});
-        return req.ok ? c.vars.host.exportBundle(req.value) : req;
-      },
-      gcStages: async (c, input?: GcStagesRequest) => {
-        const req = parseRequest<GcStagesRequest>(input, {}, { maxStages: "number" });
-        return req.ok ? c.vars.host.gcStages(req.value) : req;
-      },
-      verifyAndRebuild: async (c, input?: AdminRequest) => {
-        const req = parseRequest<AdminRequest>(input, {}, {});
-        return req.ok ? c.vars.host.verifyAndRebuild(req.value) : req;
-      },
-      getResources: async (c, input?: ReadRequest) => {
-        const req = parseRequest<ReadRequest>(input, {}, {});
-        return req.ok ? c.vars.host.getResourceStatus(req.value) : req;
-      },
-      getProposalActivity: async (c, input?: GetProposalActivityRequest) => {
-        const req = parseRequest<GetProposalActivityRequest>(
-          input,
-          {},
-          { windowSeconds: "number", sinceMs: "number", limit: "number" },
-        );
-        return req.ok ? c.vars.host.getProposalActivity(req.value) : req;
-      },
-      purgeTelemetry: async (c, input?: AdminRequest) => {
-        const req = parseRequest<AdminRequest>(input, {}, {});
-        return req.ok ? c.vars.host.purgeTelemetry(req.value) : req;
-      },
-      /** Runs from `c.schedule` only; clients can reach every action, and this one has no token to check. */
-      [CLEANUP_ACTION]: async (c) => {
-        if (c.scheduledFire !== undefined) await c.vars.host.onAlarm();
+      submitArtifact: (c, artifact: Input<"submitArtifact">) => act("submitArtifact", c, artifact),
+      putBlob: (c, bytes: Input<"putBlob">) => act("putBlob", c, bytes),
+      getBlob: (c, input: Input<"getBlob">) => act("getBlob", c, input),
+      getArtifact: (c, input: Input<"getArtifact">) => act("getArtifact", c, input),
+      listFiles: (c, input: Input<"listFiles">) => act("listFiles", c, input),
+      getFile: (c, input: Input<"getFile">) => act("getFile", c, input),
+      getState: (c) => act("getState", c),
+      getFingerprint: (c, input?: Input<"getFingerprint">) => act("getFingerprint", c, input),
+      getRefs: (c) => act("getRefs", c),
+      getStages: (c, input?: Input<"getStages">) => act("getStages", c, input),
+      getStageGates: (c, input: Input<"getStageGates">) => act("getStageGates", c, input),
+      getLogEntries: (c, input: Input<"getLogEntries">) => act("getLogEntries", c, input),
+      getTimeline: (c, filter?: Input<"getTimeline">) => act("getTimeline", c, filter),
+      diff: (c, input: Input<"diff">) => act("diff", c, input),
+      changes: (c, input: Input<"changes">) => act("changes", c, input),
+      blame: (c, input: Input<"blame">) => act("blame", c, input),
+      explainArtifact: (c, input: Input<"explainArtifact">) => act("explainArtifact", c, input),
+      search: (c, input: Input<"search">) => act("search", c, input),
+      exportBundle: (c, input?: Input<"exportBundle">) => exportBundle(c, input),
+      getCheckpoint: (c) => act("getCheckpoint", c),
+      getCheckpoints: (c, input: Input<"getCheckpoints">) => act("getCheckpoints", c, input),
+      getHealth: (c) => act("getHealth", c),
+      getResources: (c) => act("getResources", c),
+      getTelemetry: (c) => act("getTelemetry", c),
+      gcStages: (c) => act("gcStages", c),
+      verifyAndRebuild: (c) => act("verifyAndRebuild", c),
+      createToken: (c, request: Input<"createToken">) => act("createToken", c, request),
+      erase: (c, input: Input<"erase">) => act("erase", c, input),
+      /** Runs from `c.schedule` only. Clients can reach every action, and this one has no token to check. */
+      [MAINTENANCE_ACTION]: async (c) => {
+        if (c.scheduledFire !== undefined) await c.vars.host.maintain();
       },
     },
   });

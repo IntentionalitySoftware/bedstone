@@ -1,324 +1,135 @@
-import {
-  decodeBundle,
-  explainArtifact,
-  FORMAT_VERSION,
-  generateEd25519KeyPair,
-  signArtifactWithDelegation,
-  signDelegationCertificate,
-  verifyCheckpoint,
-  verifyRepository,
-  verifyStateExtendsPin,
-  type DelegationCertificateUnsigned,
-  type NoteManifestUnsigned,
-  type Policy,
-  type PromoteManifestUnsigned,
-  type StageManifestUnsigned,
-} from "@bedstone/core";
 import { describe, expect, it } from "vitest";
-import {
-  count,
-  createRepo,
-  digestOf,
-  execSql,
-  generateP256KeyPair,
-  makeCommit,
-  makeDecision,
-  makeEmergencyRevocation,
-  makePolicy,
-  makePromote,
-  makeStage,
-  makeTree,
-  MINUTE_MS,
-  must,
-  refusal,
-  sign,
-  signWebAuthn,
-  startHarness,
-  submit,
-  ungated,
-  unsignedApproval,
-  type KeyPair,
-  type Repo,
-} from "./fixtures.js";
+import { codeOf, core, createRepo, json, kit, must, now, push, request, sleep, startHarness, sync } from "./fixtures.js";
 
-async function pkcs8(pair: KeyPair): Promise<string> {
-  return Buffer.from(await crypto.subtle.exportKey("pkcs8", pair.privateKey)).toString("base64url");
-}
+const GATE = { scope: "security", k: 1 };
 
-function withCheckpoints(host: KeyPair) {
-  return (policy: Policy): Policy => ({
-    ...policy,
-    signers: {
-      ...policy.signers,
-      host: { id: "host", algorithm: "ed25519", public_key: host.publicKeyBase64Url, roles: ["observer"] },
-    },
-    checkpointPolicy: { signerIds: ["host"], k: 1 },
-  });
-}
+describe("a repository", () => {
+  it("goes from inception to a gated promotion, and explains it", async (t) => {
+    const repo = await createRepo(await startHarness(t), { approvalGates: [{ ...GATE, refs: ["main"] }] });
+    const { log, actions } = repo;
+    const stage = await log.stage({ files: { "a.txt": "alpha\n" } });
+    await sync(repo);
+    const early = await log.make("promote", await log.promoteBody(stage));
+    expect(await push(repo, early)).toMatchObject({ ok: false, error: { code: "QuorumNotMet", reason: "unmet_gates" } });
+    const approval = await log.approve(stage, { scope: "security" });
+    const promote = await log.promote(stage, { approvals: [approval] });
+    await sync(repo);
 
-/** Decodes an export and verifies it with nothing but @bedstone/core. */
-async function verifyOffline(repo: Repo) {
-  const { ndjson } = must(await repo.handle.exportBundle({ token: repo.readToken }));
-  const decoded = must(await decodeBundle(ndjson));
-  const state = must(
-    await verifyRepository(
-      {
-        expectedBedstoneId: repo.bedstoneId,
-        artifacts: decoded.records.map((r) => ({ rawJson: r.rawJson, expectedDigest: r.digest })),
-      },
-      { verifyBlobs: true, ports: { blobs: decoded.blobStore } },
-    ),
-  );
-  return { ndjson, decoded, state };
-}
-
-describe("repository lifecycle", () => {
-  it("gates, promotes, checkpoints, and exports what @bedstone/core verifies offline", async (t) => {
-    const host = await generateEd25519KeyPair();
-    const harness = await startHarness(t, {
-      checkpointSigner: { signerId: "host", privateKey: await pkcs8(host) },
-    });
-    const repo = await createRepo(harness, { policy: withCheckpoints(host) });
-    const before = await verifyOffline(repo);
-    const pin = must(
-      await verifyCheckpoint({ state: before.state, checkpoint: before.decoded.checkpoint! }),
-    ).nextPin;
-
-    const tree = await makeTree({ "README.md": "promoted searchable text\n", "src/a.ts": "export {};\n" });
-    const stage = must(await submit(repo, await makeStage(repo, "s1", tree), tree.blobs));
-    expect(must(await repo.handle.getStageGates({ stageDigest: stage.digest, token: repo.token }))).toMatchObject({
-      ready: false,
-      missingScopes: ["finance"],
-    });
-    expect(refusal(await submit(repo, await makePromote(repo, stage.digest, tree)))).toMatchObject({
-      code: "QuorumNotMet",
-    });
-
-    const approval = must(await submit(repo, await makeDecision(repo, stage.digest, "approved")));
-    expect(must(await repo.handle.getStageGates({ stageDigest: stage.digest, token: repo.token }))).toMatchObject({
-      ready: true,
-    });
-    const promote = await makePromote(repo, stage.digest, tree, [approval.digest]);
-    const promoted = must(await submit(repo, promote));
-    expect(refusal(await submit(repo, promote))).toMatchObject({ code: "BindingMismatch", field: "digest" });
-
-    const file = must(await repo.handle.getFile({ path: "src/a.ts", token: repo.token }));
-    expect(new TextDecoder().decode(file!.bytes)).toBe("export {};\n");
-    const { hits } = must(await repo.handle.search({ query: "searchable", token: repo.token }));
-    expect(hits).toEqual(expect.arrayContaining([expect.objectContaining({ entityKind: "file", entityId: "README.md" })]));
-    const { stages } = must(await repo.handle.getStages({ token: repo.token }));
-    expect(stages).toMatchObject([
-      { digest: stage.digest, status: "promoted", promotedByDigest: promoted.digest, authorIds: ["agent"] },
-    ]);
-
-    const after = await verifyOffline(repo);
-    expect(after.state.refs).toEqual({ main: promoted.digest });
-    const checkpoint = must(
-      await verifyCheckpoint({
-        state: after.state,
-        checkpoint: after.decoded.checkpoint!,
-        pinnedCheckpoint: pin,
-      }),
-    );
-    must(await verifyStateExtendsPin(after.state, pin));
-    const served = must(await repo.handle.getCheckpoint({ token: repo.token }));
-    expect(served.digest).toBe(checkpoint.checkpointDigest);
-    expect(checkpoint.checkpoint.checkpoint_version).toBe(3);
-
-    const asOfMs = harness.clock.now();
-    const remote = must(await repo.handle.explainArtifact({ subject: stage.digest, asOfMs, token: repo.token }));
-    const local = must(
-      await explainArtifact({
-        state: after.state,
-        subject: stage.digest,
-        asOfMs,
-        source: "remote",
-        blobs: after.decoded.blobStore,
-        checkpoint: "verified",
-        checkpointDigest: checkpoint.checkpointDigest,
-        checkpointVersion: checkpoint.checkpoint.checkpoint_version,
-        freshness: "unpinned",
-      }),
-    );
-    expect(remote.status).toBe("promoted");
-    expect(JSON.stringify(remote)).toBe(JSON.stringify(local));
-
-    const rebuilt = must(await repo.handle.verifyAndRebuild({ token: repo.token }));
-    expect(rebuilt).toMatchObject({ divergenceDetected: false, divergentFields: [], artifactCount: 4 });
-    expect((await verifyOffline(repo)).ndjson).toBe(after.ndjson);
+    const state = must(await actions.getState());
+    expect(state.refs).toEqual([{ ref: "main", mode: "tree", head: promote }]);
+    expect(state.fingerprint).toEqual(core.computeStateFingerprint(await kit.stateOf(log)));
+    expect(must(await actions.explainArtifact({ subject: { digest: stage }, asOfMs: 1 })).status).toBe("promoted");
+    expect(must(await actions.getFile({ subject: { ref: "main" }, path: "a.txt" }))).toMatchObject({ digest: promote, size: 6, mode: "100644" });
   });
 
-  it("repairs drifted tables from the log and refuses a tampered blob", async (t) => {
-    const repo = await createRepo(await startHarness(t), { policy: ungated });
-    await execSql(repo, "UPDATE refs SET head_digest = ?", "0".repeat(64));
-    await execSql(repo, "DELETE FROM files");
-    const rebuilt = must(await repo.handle.verifyAndRebuild({ token: repo.token }));
-    expect(rebuilt.divergenceDetected).toBe(true);
-    expect(must(await repo.handle.verifyAndRebuild({ token: repo.token })).divergenceDetected).toBe(false);
-    expect(must(await repo.handle.getFile({ path: "README.md", token: repo.token }))).not.toBeNull();
-
-    await execSql(repo, "UPDATE inline_blobs SET bytes = ?", new Uint8Array([1]));
-    expect(refusal(await repo.handle.getBlob({ sha256: repo.init.tree["README.md"]!.sha256, token: repo.token }))).toMatchObject({
-      code: "DigestMismatch",
-    });
-    expect(refusal(await repo.handle.verifyAndRebuild({ token: repo.token }))).toMatchObject({ code: "DigestMismatch" });
-  });
-
-  it("refuses to promote an expired stage or the same stage twice", async (t) => {
+  it("is created once, and only as the address says", async (t) => {
     const harness = await startHarness(t);
-    const repo = await createRepo(harness, { policy: ungated });
-    const tree = await makeTree({ "a.txt": "a\n" });
-    const expiring = must(
-      await submit(repo, await makeStage(repo, "expiring", tree, { extra: { ttl_ms: MINUTE_MS } }), tree.blobs),
-    );
-    const lasting = must(await submit(repo, await makeStage(repo, "lasting", tree), tree.blobs));
-    harness.clock.advance(MINUTE_MS + 1);
-    expect(refusal(await submit(repo, await makePromote(repo, expiring.digest, tree)))).toMatchObject({
-      code: "BindingMismatch",
-      field: "signed_at",
-    });
-
-    const first = must(await submit(repo, await makePromote(repo, lasting.digest, tree)));
-    const { signatures: _signatures, ...unsigned } = await makePromote(repo, lasting.digest, tree);
-    const again = await sign<PromoteManifestUnsigned>(repo.founder, "founder", {
-      ...unsigned,
-      parents: [first.digest, repo.incDigest],
-    });
-    expect(refusal(await submit(repo, again))).toMatchObject({ code: "BindingMismatch", field: "stage_digest" });
+    const repo = await createRepo(harness);
+    expect(codeOf(await push(repo, repo.log.entries[0]))).toBe("DuplicateArtifact");
+    const other = await kit.start({ keys: { founder: ["promoter"] } }, { at: harness.clock.now() });
+    expect(codeOf(await push({ log: other, actions: repo.actions }, other.entries[0]))).toBe("BindingMismatch");
   });
 
-  it("treats a promoter's rejection of an ungated stage as blocking", async (t) => {
-    const repo = await createRepo(await startHarness(t), { policy: ungated });
-    const tree = await makeTree({ "a.txt": "a\n" });
-    const stage = must(await submit(repo, await makeStage(repo, "s", tree), tree.blobs));
-    const { scope: _scope, ...rejection } = unsignedApproval(repo, stage.digest, "rejected");
-    const { digest } = must(await submit(repo, await sign(repo.founder, "founder", rejection)));
-    expect(must(await repo.handle.getStageGates({ stageDigest: stage.digest, token: repo.token }))).toMatchObject({
-      ready: false,
-      rejected: true,
-      ungatedRejectionDigests: [digest],
-    });
-    expect(refusal(await submit(repo, await makePromote(repo, stage.digest, tree)))).toMatchObject({
-      code: "QuorumNotMet",
-      reason: "active_rejection",
-    });
-    expect(must(await repo.handle.gcStages({ token: repo.token })).deletedStages).toEqual([stage.digest]);
+  it("streams a bundle that core verifies, and a delta that continues it", async (t) => {
+    const repo = await createRepo(await startHarness(t));
+    const { log } = repo;
+    const response = await request(repo, "/bundle");
+    expect(response.headers.get("content-type")).toBe("application/x-ndjson");
+    const full = await response.text();
+    expect(must(await repo.actions.exportBundle())).toBe(full);
+    expect(must(await core.verifyBundle(full, { expectedId: repo.repoId, verifyBlobs: true })).result).toMatchObject({ artifactCount: 1, toSeq: 1 });
+
+    const { logId } = must(await repo.actions.getFingerprint());
+    const held = must(await repo.actions.getState()).fingerprint.stateFingerprint;
+    await log.commit({ delta: { set: { "b.txt": "b\n" } } }, now(repo));
+    await sync(repo);
+    const query = `/bundle?sinceSeq=1&logId=${logId}&baseStateFingerprint=${held}`;
+    const delta = await (await request(repo, query)).text();
+    expect(JSON.parse(delta.split("\n")[0]!)).toMatchObject({ mode: "delta", fromSeq: 1, toSeq: 2, logId });
+    expect(await json(repo, query.replace(logId, "0".repeat(32)))).toMatchObject({ status: 409, body: { error: { code: "CursorStale" } } });
   });
 
-  it("accepts one delegation hop within its bounds and stops it when its issuer is revoked", async (t) => {
-    const harness = await startHarness(t);
-    const repo = await createRepo(harness, {
-      policy: (base) => ({
-        ...base,
-        signers: {
-          ...base.signers,
-          compromised: {
-            ...base.signers["compromised"]!,
-            delegation: { allowedKinds: ["stage"], maxTtlMs: 10 * MINUTE_MS, allowedPathPrefixes: ["src/"], allowedTargetRefs: ["main"] },
-          },
-        },
-      }),
+  it("takes tree deltas, log refs, and lanes, and has the same state after a restart", async (t) => {
+    const harness = await startHarness(t, {}, { nap: (c) => c.sleep() });
+    const repo = await createRepo(harness, { refModes: { events: "log" } });
+    const { log, actions } = repo;
+    await log.commit({ delta: { set: { "src/a.txt": "one\n", "src/b.txt": "two\n" } } });
+    const edited = await log.commit({ delta: { set: { "src/a.txt": "three\n" }, remove: ["src/b.txt"] } });
+    await log.commit({ ref: "events", entries: [log.blob("e0\n"), log.blob("e1\n")] });
+    const proposals = [await log.stage({ ref: "events" }), await log.stage({ ref: "events" })];
+    const appended = await log.promote(proposals);
+    const first = await log.record({ topic: "release", series: "stable", payload: { n: 1 } });
+    await log.record({ topic: "release", series: "stable", prev: first, payload: { n: 2 } });
+    await sync(repo);
+
+    const read = async () => ({
+      state: must(await actions.getState()),
+      fingerprint: must(await actions.getFingerprint()),
+      past: must(await actions.getFingerprint({ atSeq: 3 })),
+      files: must(await actions.listFiles({ subject: { digest: edited }, inline: 100 })),
+      entries: must(await actions.getLogEntries({ ref: "events", start: 0, end: 4 })),
+      bundle: must(await actions.exportBundle()),
     });
-    const delegate = await generateEd25519KeyPair();
-    const now = harness.clock.now();
-    const certificate = must(
-      await signDelegationCertificate(repo.compromised.privateKey, {
-        format: FORMAT_VERSION,
-        type: "delegation_cert",
-        bedstone_id: repo.bedstoneId,
-        issuer_id: "compromised",
-        policy_ref: repo.incDigest,
-        delegate_id: "worker-1",
-        delegate_algorithm: "ed25519",
-        delegate_public_key: delegate.publicKeyBase64Url,
-        allowed_kinds: ["stage"],
-        allowed_path_prefixes: ["src/"],
-        allowed_target_refs: ["main"],
-        issued_at: now - 1_000,
-        not_before: now - 1_000,
-        not_after: now + 5 * MINUTE_MS,
-      } as DelegationCertificateUnsigned),
-    );
-    const delegatedStage = async (stageId: string, path: string) => {
-      const tree = await makeTree({ "README.md": `${repo.key}\n`, [path]: `${stageId}\n` });
-      const { signatures: _signatures, ...unsigned } = await makeStage(repo, stageId, tree);
-      const signature = must(
-        await signArtifactWithDelegation(delegate.privateKey, certificate, unsigned as StageManifestUnsigned),
-      );
-      return submit(repo, { ...unsigned, signatures: [signature] }, tree.blobs);
+    const before = await read();
+    expect(before.files.files.map(({ path }) => path)).toEqual(["README.md", "src/a.txt"]);
+    expect(Buffer.from(before.files.files[1]!.bytes!).toString()).toBe("three\n");
+    expect(before.entries.map(({ appendedBy }) => appendedBy).slice(2)).toEqual([appended, appended]);
+    expect(before.state.lanes).toMatchObject([{ topic: "release", series: "stable", length: 2 }]);
+    expect(before.past.fingerprint).toEqual(must(core.stateFingerprintAt(await kit.stateOf(log), 3)));
+
+    await (actions as any).nap();
+    await sleep(500);
+    expect(await read()).toEqual(before);
+    await log.commit({ delta: { set: { "later.txt": "later\n" } } });
+    await sync(repo);
+    expect(must(await actions.getFingerprint()).logId).toBe(before.fingerprint.logId);
+    expect(codeOf(await push(repo, await log.make("commit", await log.commitBody({ ref: "events" }), { edit: (body: any) => ({ ...body, logLength: 9 }) })))).toBe("BindingMismatch");
+  });
+
+  it("refuses a second writer on the same head, and a ref in the wrong mode", async (t) => {
+    const repo = await createRepo(await startHarness(t), { refModes: { events: "log" } });
+    const { log } = repo;
+    const rivals = await Promise.all(["x", "y", "z"].map(async (name) => log.make("commit", await log.commitBody({ files: { [name]: name } }))));
+    const results = await Promise.all(rivals.map((rival) => push(repo, rival)));
+    expect(results.map(codeOf).sort()).toEqual(["HeadMismatch", "HeadMismatch", "ok"]);
+    const wrong = await log.make("commit", { ...(await log.commitBody()), ref: "events" });
+    expect(codeOf(await push(repo, wrong))).toBe("RefModeMismatch");
+  });
+
+  it("gives every open stage the status that explain gives it", async (t) => {
+    const gates = [
+      { ...GATE, refs: ["main"], pathPrefixes: ["secure"] },
+      { scope: "legal", k: 1, refs: ["legal"] },
+    ];
+    const repo = await createRepo(await startHarness(t), { approvalGates: gates });
+    const { log, actions, clock } = repo;
+    const base = log.heads.main;
+    const open = await log.stage({ files: { "plain.txt": "p\n" } });
+    const gated = await log.stage({ files: { "secure/key.txt": "k\n" } });
+    const rejected = await log.stage({ ref: "legal", base, files: { "l.txt": "l\n" } });
+    await log.reject(rejected, { scope: "legal" });
+    const expired = await log.stage({ files: { "t.txt": "t\n" }, ttlMs: 5_000 });
+    await log.stage({ files: { "s1.txt": "1\n" } });
+    await sync(repo);
+    clock.advance(20_000);
+    const compare = async () => {
+      const { stages, asOfMs } = must(await actions.getStages());
+      for (const { digest, status } of stages) {
+        expect([digest, status]).toEqual([digest, must(await actions.explainArtifact({ subject: { digest }, asOfMs })).status]);
+      }
+      return Object.fromEntries(stages.map(({ digest, status }) => [digest, status]));
     };
+    expect(await compare()).toMatchObject({ [open]: "ready_to_promote", [gated]: "awaiting_approval", [rejected]: "rejected", [expired]: "expired" });
 
-    expect(must(await delegatedStage("inside", "src/a.ts")).delegation).toMatchObject({
-      issuerId: "compromised",
-      delegateId: "worker-1",
-    });
-    expect((await delegatedStage("outside", "docs/a.md")).ok).toBe(false);
-
-    const loosened = await makePolicy(
-      repo,
-      { ...repo.policy, promotionQuorum: { k: 1, roles: ["promoter", "stage"] } },
-      "steward",
-    );
-    expect((await submit(repo, loosened)).ok).toBe(false);
-    must(await submit(repo, await makeEmergencyRevocation(repo)));
-    expect((await delegatedStage("late", "src/b.ts")).ok).toBe(false);
-    expect(await count(repo, "stages")).toBe(1);
-  });
-
-  it("requires a device-bound passkey when the policy does", async (t) => {
-    const passkey = await generateP256KeyPair();
-    const repo = await createRepo(await startHarness(t), {
-      policy: (base) => ({
-        ...base,
-        deviceBoundOnly: true,
-        signers: {
-          ...base.signers,
-          passkey: {
-            id: "passkey",
-            algorithm: "webauthn-es256",
-            public_key: passkey.publicKeyJwk,
-            roles: ["approver"],
-            approvalScopes: ["finance"],
-          },
-        },
-      }),
-    });
-    const tree = await makeTree({ "a.txt": "a\n" });
-    const stage = must(await submit(repo, await makeStage(repo, "s", tree), tree.blobs));
-    const unsigned = unsignedApproval(repo, stage.digest, "approved");
-    const approve = async (be: boolean) =>
-      submit(repo, {
-        ...unsigned,
-        signatures: [await signWebAuthn(passkey.privateKey, "passkey", unsigned, { be })],
-      });
-    expect(refusal(await approve(true))).toMatchObject({ code: "DeviceBoundKeyRequired" });
-    const approval = must(await approve(false));
-    must(await submit(repo, await makePromote(repo, stage.digest, tree, [approval.digest])));
-  });
-
-  it("keeps history, tree, and note reads consistent across commits", async (t) => {
-    const repo = await createRepo(await startHarness(t), { policy: ungated });
-    const next = await makeTree({ "b.txt": "b\n" });
-    const commit = await makeCommit(repo, next);
-    must(await submit(repo, commit, next.blobs));
-    const note = await sign<NoteManifestUnsigned>(repo.founder, "founder", {
-      format: FORMAT_VERSION,
-      kind: "note",
-      bedstone_id: repo.bedstoneId,
-      policy_ref: repo.incDigest,
-      parents: [repo.incDigest],
-      signed_at: repo.clock.now(),
-      title: "Decision",
-      body: "Kept the inline tier",
-    });
-    must(await submit(repo, note));
-    const history = must(await repo.handle.getHistory({ token: repo.token }));
-    expect(history.entries.map((entry) => entry.kind)).toEqual(["note", "commit", "inception"]);
-    const state = must(await repo.handle.getState({ token: repo.token }));
-    expect(state.refs).toEqual({ main: await digestOf(commit) });
-    expect(state).toMatchObject({ trees: { main: next.tree }, artifactCount: 3 });
-    expect(must(await repo.handle.listFiles({ inline: true, token: repo.token }))).toMatchObject({
-      entries: [{ path: "b.txt", content: "b\n" }],
-    });
+    const merged = await log.stage({ files: { "plain.txt": "p\n", "m.txt": "m\n" }, sources: [open] });
+    await log.promote(merged);
+    await sync(repo);
+    expect(await compare()).toMatchObject({ [open]: "integrated", [gated]: "superseded", [rejected]: "rejected" });
+    await log.promote(await log.stage({ files: { "z.txt": "z\n" } }));
+    await sync(repo);
+    expect(must(await actions.getStages({ targetRef: "legal", status: "rejected" })).stages.map(({ digest }) => digest)).toEqual([rejected]);
+    const page = must(await actions.getStages({ limit: 2, includeManifest: true }));
+    expect(page.stages[0]!.manifest).toEqual(log.get(page.stages[0]!.digest));
+    expect(must(await actions.getStages({ afterSeq: page.nextAfterSeq! })).stages[0]!.seq).toBeGreaterThan(page.nextAfterSeq!);
   });
 });
