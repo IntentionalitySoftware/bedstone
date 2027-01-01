@@ -27,18 +27,26 @@ const MAX_BACKOFF_MS = 300_000;
 /** One event that always fails must not hold up the rest, and a sink that is down must not be called for each of them. */
 const MAX_FAILURES_PER_RUN = 3;
 
-async function emitInTime(emitter: OutboxEmitter, event: BedstoneEvent): Promise<void> {
+async function inTime(send: (event: BedstoneEvent) => void | Promise<void>, event: BedstoneEvent): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     await Promise.race([
-      emitter.emit(event),
+      send(event),
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error("The outbox emitter did not settle in time")), EMIT_TIMEOUT_MS);
+        timer = setTimeout(() => reject(new Error("The event was not taken in time")), EMIT_TIMEOUT_MS);
       }),
     ]);
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** One of the two places an event goes to. Trouble with one never keeps events from the other. */
+interface Channel {
+  /** The bit in `outbox.broadcast` that says the event got there. */
+  readonly bit: 1 | 2;
+  readonly send: (event: BedstoneEvent) => void | Promise<void>;
+  failures: number;
 }
 
 /** Events that were written with their artifacts and still have to reach the emitter and connected clients. */
@@ -88,6 +96,9 @@ export class Outbox {
           this.again = false;
           await this.run(now);
         }
+      } catch (error) {
+        this.retryLater(now);
+        throw error;
       } finally {
         this.running = undefined;
       }
@@ -97,9 +108,13 @@ export class Outbox {
 
   private async run(now: () => number): Promise<void> {
     if (!this.enabled) return;
+    const channels: readonly Channel[] = [
+      ...(this.broadcast ? [{ bit: 1, send: this.broadcast, failures: 0 } as const] : []),
+      ...(this.emitter ? [{ bit: 2, send: (event: BedstoneEvent) => this.emitter!.emit(event), failures: 0 } as const] : []),
+    ];
+    const isOpen = ({ failures }: Channel): boolean => failures < MAX_FAILURES_PER_RUN;
     let after = 0;
-    let failures = 0;
-    while (failures < MAX_FAILURES_PER_RUN) {
+    while (channels.some(isOpen)) {
       const rows = await this.sql.exec<{ seq: number; event: string; broadcast: number }>(
         "SELECT seq, event, broadcast FROM outbox WHERE delivered_at IS NULL AND seq > ? ORDER BY seq LIMIT ?",
         after,
@@ -109,19 +124,34 @@ export class Outbox {
       for (const row of rows) {
         after = row.seq;
         const event = JSON.parse(row.event) as BedstoneEvent;
-        if (!row.broadcast) await this.broadcast?.(event);
-        try {
-          if (this.emitter) await emitInTime(this.emitter, event);
-          await this.sql.exec("UPDATE outbox SET broadcast = 1, delivered_at = ? WHERE seq = ?", now(), row.seq);
-        } catch (error) {
-          console.error(`Bedstone event ${event.seq} was not delivered and will be sent again`, error);
-          await this.sql.exec("UPDATE outbox SET broadcast = 1 WHERE seq = ?", row.seq);
-          if (++failures === MAX_FAILURES_PER_RUN) break;
+        let sent = row.broadcast;
+        for (const channel of channels) {
+          if (sent & channel.bit || !isOpen(channel)) continue;
+          try {
+            await inTime(channel.send, event);
+            sent |= channel.bit;
+          } catch (error) {
+            channel.failures++;
+            console.error(`Bedstone event ${event.seq} was not delivered and will be sent again`, error);
+          }
         }
+        const isDelivered = channels.every(({ bit }) => sent & bit);
+        if (isDelivered) await this.sql.exec("UPDATE outbox SET broadcast = ?, delivered_at = ? WHERE seq = ?", sent, now(), row.seq);
+        else if (sent !== row.broadcast) await this.sql.exec("UPDATE outbox SET broadcast = ? WHERE seq = ?", sent, row.seq);
+        if (!channels.some(isOpen)) break;
       }
     }
-    this.failedRuns = failures > 0 ? this.failedRuns + 1 : 0;
-    this.retryAt = failures > 0 ? now() + Math.min(MAX_BACKOFF_MS, 1_000 * 2 ** this.failedRuns) : undefined;
+    if (channels.some(({ failures }) => failures > 0)) {
+      this.retryLater(now);
+    } else {
+      this.failedRuns = 0;
+      this.retryAt = undefined;
+    }
+  }
+
+  private retryLater(now: () => number): void {
+    this.failedRuns++;
+    this.retryAt = now() + Math.min(MAX_BACKOFF_MS, 1_000 * 2 ** this.failedRuns);
   }
 
   /** When the oldest delivered event may be deleted. */

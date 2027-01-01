@@ -1,4 +1,5 @@
 import {
+  DEFAULT_CHANGE_BOUNDS,
   applyTreeDeltas,
   blame,
   canonicalizeJcs,
@@ -26,6 +27,7 @@ import {
   type Artifact,
   type ArtifactKind,
   type BedstoneError,
+  type ChangeBounds,
   type FileTree,
   type KeyType,
   type Policy,
@@ -37,7 +39,7 @@ import {
 } from "@bedstone/core";
 import type { BedstoneBlobStore } from "./blob-store.js";
 import { BlobStoreError, RepositoryBlobs } from "./blobs.js";
-import { BodyIntake, Held } from "./body.js";
+import { BodyIntake, Held, jsonBytes } from "./body.js";
 import * as check from "./check.js";
 import { checkShape, isRecord, type Shape } from "./check.js";
 import {
@@ -106,6 +108,8 @@ interface Definition<K extends OperationName> {
   readonly within?: (claims: TokenClaims, input: Operations[K]["input"]) => boolean;
   /** Takes one of `maxConcurrentOperations`. */
   readonly heavy?: boolean;
+  /** Counts the answer against `maxInFlightBytes`. What `run` reads for it is counted there. */
+  readonly sized?: boolean;
   readonly run: (input: Operations[K]["input"], caller: Caller) => Promise<Result<Operations[K]["output"]>>;
 }
 
@@ -119,6 +123,8 @@ const FILE_PAGE = 256;
 const ENTRY_METADATA_BYTES = 102;
 /** Maintenance that is overdue, because something failed, is tried again after this long. */
 const RETRY_MS = 60_000;
+/** Stages that one `GET /stages` looks at. The page then ends, even if it is not full. */
+const MAX_SCANNED_STAGES = 1_000;
 
 const limit = check.integer(1, 1000);
 const bounds = { bounds: check.any };
@@ -301,11 +307,15 @@ export class BedstoneHost {
     const malformed = isWrite ? undefined : checkShape(input, operation.shape ?? {});
     if (malformed) return malformed;
     if (isConfined(claims) && !isWrite && !operation.within?.(claims, input)) return forbidden();
-    if (!operation.heavy) return operation.run(input, caller);
+    const answer = async (): Promise<Result<Operations[K]["output"]>> => {
+      const result = await operation.run(input, caller);
+      return operation.sized && result.ok ? this.holding(jsonBytes(result.value), async () => result) : result;
+    };
+    if (!operation.heavy) return answer();
     const slot = this.readSlots.take();
     if (!slot.ok) return slot;
     try {
-      return await operation.run(input, caller);
+      return await answer();
     } finally {
       slot.value();
     }
@@ -322,7 +332,9 @@ export class BedstoneHost {
         return error.isWrite ? refuse("CapacityExceeded", "The blob store is not available") : blobUnavailable(error.sha256);
       }
       if (isDatabaseFull(error)) return refuse("CapacityExceeded", "The database is full, and nothing was written");
-      throw error;
+      // §20 has one code for a fault of the host itself. What went wrong is in its log, and no business of the caller.
+      console.error("Bedstone could not finish a request", error);
+      return refuse("CorruptProjection", "The host could not finish the request");
     }
   }
 
@@ -595,7 +607,8 @@ export class BedstoneHost {
       // The artifact is committed. Whatever failed here is done by the next maintenance run.
       console.error("Bedstone follow-up work failed", error);
     }
-    this.ports.inBackground(this.outbox.deliver(this.now).then(() => this.schedule()).catch((error) => console.error("Bedstone event delivery failed", error)));
+    const failed = (error: unknown): void => console.error("Bedstone event delivery failed", error);
+    this.ports.inBackground(this.outbox.deliver(this.now).catch(failed).then(() => this.schedule()).catch(failed));
   }
 
   private async checkpoint(): Promise<void> {
@@ -628,9 +641,11 @@ export class BedstoneHost {
     const nowMs = this.now();
     // A stage that has expired and is still here waits for one that integrates it, and that one is not due yet.
     const expiries = [...(this.repository.current?.open.values() ?? [])].map(({ expiresAt }) => expiresAt).filter((at) => at > nowMs);
+    const orphanAt = await this.blobs.nextOrphanAt();
     const due = [
       ...expiries,
-      await this.blobs.nextOrphanAt(),
+      // Nothing is left to wait for after an erasure, so what could not be deleted then is overdue.
+      orphanAt !== undefined && this.repository.isErased ? nowMs : orphanAt,
       this.outbox.nextAttemptAt(),
       await this.outbox.nextPruneAt(),
       this.repository.checkpointDueAt(nowMs),
@@ -677,6 +692,37 @@ export class BedstoneHost {
     }
   }
 
+  /** Runs `work` with blobs as evidence, and counts each one until the work is done. */
+  private async comparing<T>(work: (blobs: { get(sha256: string): Promise<Uint8Array | undefined> }) => Promise<Result<T>>): Promise<Result<T>> {
+    const held = new Held(this.inFlight);
+    let refused: Refusal | undefined;
+    try {
+      const result = await work({
+        get: async (sha256) => {
+          refused ??= held.add((await this.blobs.sizeOf(sha256)) ?? 0);
+          return refused ? undefined : this.evidence.get(sha256);
+        },
+      });
+      return refused ?? result;
+    } finally {
+      held.release();
+    }
+  }
+
+  /** The bounds of §19.1 that a request gives, up to what this host allows (§21.6). Core checks everything else. */
+  private changeBounds(given: unknown): Result<Partial<ChangeBounds>> {
+    if (given !== undefined && !isRecord(given)) return ok(given as Partial<ChangeBounds>);
+    const { maxDiffChanges, maxDiffJsonBytes, maxDiffPatchBytes } = this.limits.budgets;
+    const ceilings = { maxChanges: maxDiffChanges, maxJsonBytes: maxDiffJsonBytes, maxTextPatchBytes: maxDiffPatchBytes };
+    const allowed: Record<string, unknown> = { ...given };
+    for (const [name, max] of Object.entries(ceilings) as [keyof ChangeBounds, number][]) {
+      const value = allowed[name] ?? Math.min(DEFAULT_CHANGE_BOUNDS[name], max);
+      if (typeof value === "number" && value > max) return refuse("PayloadTooLarge", `${name} is at most ${max} on this host`);
+      allowed[name] = value;
+    }
+    return ok(allowed as Partial<ChangeBounds>);
+  }
+
   private define(): { readonly [K in OperationName]: Definition<K> } {
     const read = ["read"] as const;
     const admin = ["admin"] as const;
@@ -699,6 +745,7 @@ export class BedstoneHost {
       },
       getArtifact: {
         scopes: read,
+        sized: true,
         shape: { required: { digest: check.digest } },
         run: ({ digest }) =>
           this.named(
@@ -711,6 +758,7 @@ export class BedstoneHost {
       },
       listFiles: {
         scopes: read,
+        sized: true,
         shape: {
           required: subject,
           optional: { prefix: check.pathPrefix, inline: check.integer(1, 1_048_576), limit, cursor: check.text(1, 65_536) },
@@ -743,6 +791,7 @@ export class BedstoneHost {
       },
       getState: {
         scopes: read,
+        sized: true,
         run: () =>
           this.view(({ state }) =>
             ok({
@@ -771,6 +820,7 @@ export class BedstoneHost {
       },
       getRefs: {
         scopes: read,
+        sized: true,
         within: always,
         run: (_, { claims }) =>
           this.view(({ state }) =>
@@ -782,6 +832,7 @@ export class BedstoneHost {
       },
       getStages: {
         scopes: read,
+        sized: true,
         shape: {
           optional: {
             targetRef: check.refName,
@@ -800,17 +851,20 @@ export class BedstoneHost {
       },
       getStageGates: {
         scopes: read,
+        sized: true,
         shape: { required: { digest: check.digest }, optional: { asOfMs: check.integer() } },
         run: ({ digest, asOfMs = this.now() }) => this.named(this.view(({ state }) => evaluateStageGates(state, digest, asOfMs)), digest),
       },
       getLogEntries: {
         scopes: read,
+        sized: true,
         shape: { required: { ref: check.refName, start: check.integer(), end: check.integer() } },
         within: (claims, input) => covers(claims, input),
         run: ({ ref, start, end }) => this.view(({ state }) => logEntries(state, ref, start, end)),
       },
       getTimeline: {
         scopes: read,
+        sized: true,
         // Core checks the filter.
         shape: {
           optional: Object.fromEntries(
@@ -824,23 +878,29 @@ export class BedstoneHost {
       },
       diff: {
         scopes: read,
+        sized: true,
         shape: { required: { from: check.digest, to: check.digest }, optional: bounds },
         heavy: true,
         run: ({ from, to, bounds: within }) => this.named(this.view(({ state }) => diff(state, from, to, within)), from, to),
       },
       changes: {
         scopes: read,
+        sized: true,
         shape: { required: { from: check.digest, to: check.digest }, optional: bounds },
         heavy: true,
-        run: ({ from, to, bounds: within }) =>
-          this.named(
-            this.copy((state) => changes(state, from, to, { blobs: this.evidence, ...(within ? { bounds: within } : {}) })),
+        run: async ({ from, to, bounds: given }) => {
+          const within = this.changeBounds(given);
+          if (!within.ok) return within;
+          return this.named(
+            this.comparing((blobs) => this.copy((state) => changes(state, from, to, { blobs, bounds: within.value }))),
             from,
             to,
-          ),
+          );
+        },
       },
       blame: {
         scopes: read,
+        sized: true,
         shape: { required: subject, optional: { path: check.any, start: check.integer(), end: check.integer() } },
         within: (claims, input) => covers(claims, input.subject, "path" in input ? input.path : undefined),
         heavy: true,
@@ -855,11 +915,14 @@ export class BedstoneHost {
       },
       explainArtifact: {
         scopes: read,
+        sized: true,
         shape: { required: subject, optional: { ...bounds, asOfMs: check.integer() } },
         heavy: true,
-        run: ({ subject: of, asOfMs = this.now(), bounds: within }) =>
-          this.named(
-            this.copy(async (state, { lastSeq }) => {
+        run: async ({ subject: of, asOfMs = this.now(), bounds: given }) => {
+          const within = this.changeBounds(given);
+          if (!within.ok) return within;
+          return this.named(
+            this.comparing((blobs) => this.copy(async (state, { lastSeq }) => {
               const [latest] = await this.repository.checkpoints(0, lastSeq, 1, "DESC");
               return explainArtifact({
                 state,
@@ -877,15 +940,17 @@ export class BedstoneHost {
                       },
                     }
                   : {}),
-                ...(within ? { bounds: within } : {}),
-                blobs: this.evidence,
+                bounds: within.value,
+                blobs,
               });
-            }),
+            })),
             digestOf(of),
-          ),
+          );
+        },
       },
       search: {
         scopes: read,
+        sized: true,
         shape: {
           required: { q: check.text(1, 4096) },
           optional: {
@@ -925,6 +990,7 @@ export class BedstoneHost {
       },
       getCheckpoint: {
         scopes: read,
+        sized: true,
         run: async () => {
           const latest = await this.repository.latestCheckpoint();
           return latest ? ok(latest) : refuse("NotFound", "The host has no signed checkpoint");
@@ -932,6 +998,7 @@ export class BedstoneHost {
       },
       getCheckpoints: {
         scopes: read,
+        sized: true,
         shape: { required: { afterVersion: check.integer() }, optional: { limit } },
         run: async ({ afterVersion, limit: size = 100 }) => {
           const found = await this.repository.checkpoints(afterVersion, undefined, size + 1);
@@ -1118,6 +1185,8 @@ export class BedstoneHost {
       if (artifact.kind === "promote") promoted.set(`${artifact.ref}\n${artifact.parents[0]}`, position);
     }
     const stages: StageSummary[] = [];
+    let looked = 0;
+    let last = 0;
     let sinceSeq: number | undefined = input.afterSeq ?? 0;
     while (sinceSeq !== undefined) {
       const page = timeline(state, {
@@ -1131,13 +1200,16 @@ export class BedstoneHost {
       for (const entry of page.value.entries) {
         if (state.stages.get(entry.digest)!.promotedBy !== undefined) continue;
         if (delegation !== undefined && entry.delegation?.delegationDigest !== delegation) continue;
+        if (looked++ === MAX_SCANNED_STAGES) return ok({ asOfMs, stages, nextAfterSeq: last });
         const { artifact, position } = state.entries.get(entry.digest)!;
         const stage = artifact as StageArtifact;
         const supersededAt = promoted.get(`${stage.targetRef}\n${stage.baseCommit}`) ?? -1;
         const standing = stageStatus(state, entry.digest, stage, supersededAt > position, asOfMs);
         if (!standing.ok) return standing;
-        if (status !== undefined && standing.value !== status) continue;
-        if (stages.length === size) return ok({ asOfMs, stages, nextAfterSeq: stages.at(-1)!.seq });
+        const isWanted = status === undefined || standing.value === status;
+        if (isWanted && stages.length === size) return ok({ asOfMs, stages, nextAfterSeq: last });
+        last = entry.seq;
+        if (!isWanted) continue;
         const { digest, seq, signedAt, authorKeyIds, durable } = entry;
         const { targetRef: ref, refMode, baseCommit, summary, stageId, ttlMs, sourceStages } = stage;
         stages.push({
@@ -1176,7 +1248,14 @@ export class BedstoneHost {
     const slot = this.readSlots.take();
     if (!slot.ok) return slot;
     const held = [slot.value];
-    const release = (): void => held.splice(0).forEach((free) => free());
+    const isErased = (): boolean => this.repository.isErased;
+    const release = (): void => {
+      held.splice(0).forEach((free) => free());
+      // The erasure could not delete the blobs that this bundle still held.
+      if (this.repository.isErased) {
+        this.ports.inBackground(this.maintain().catch((error) => console.error("Bedstone maintenance failed", error)));
+      }
+    };
     const opened = await this.copy(async (state, { logId, lastSeq }): Promise<Result<AsyncGenerator<Result<string>>>> => {
       if (sinceSeq > 0 && (cursorLog !== logId || sinceSeq > lastSeq)) {
         return refuse("CursorStale", "The cursor is not a position of this log");
@@ -1206,7 +1285,11 @@ export class BedstoneHost {
         (async function* () {
           try {
             yield header;
-            yield* lines;
+            for await (const line of lines) {
+              // What was erased is not sent any more. The bundle ends without its end record.
+              if (isErased()) return;
+              yield line;
+            }
           } finally {
             release();
           }

@@ -12,6 +12,17 @@ export const PRIORITY_BYTES = 4 * LIMITS.manifestBytes;
 const STALLED_MS = 1_000;
 const MAX_ARRIVING_BODIES = 256;
 
+/** About how many bytes a value takes as JSON, without writing it out. Bytes become base64url (§2.4). */
+export function jsonBytes(value: unknown): number {
+  if (typeof value === "string") return value.length + 2;
+  if (value instanceof Uint8Array) return Math.ceil((value.length * 4) / 3) + 2;
+  if (typeof value !== "object" || value === null) return 8;
+  let total = 2;
+  if (Array.isArray(value)) for (const item of value) total += jsonBytes(item) + 1;
+  else for (const [name, member] of Object.entries(value)) if (member !== undefined) total += name.length + 4 + jsonBytes(member);
+  return total;
+}
+
 /** Bytes of one request that are counted against the budget until they are released. */
 export class Held {
   bytes = 0;

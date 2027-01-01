@@ -12,7 +12,7 @@ Version 0.3 does not read repositories, tokens, or requests of v0.2, and refuses
 npm install @bedstone/rivet @bedstone/core rivetkit
 ```
 
-Requires Node.js 24 or later and `rivetkit` 3.1.3 or later in the 3.x line. The integration tests run against the real Rivet engine on Node.js 24.
+Requires Node.js 24.7 or later and `rivetkit` 3.1.3 or later in the 3.x line. The integration tests run against the real Rivet engine on Node.js 24.
 
 ### Match `rivetkit` to your engine
 
@@ -167,7 +167,7 @@ To connect, a token needs the `read` scope and neither `refs` nor `pathPrefixes`
 
 ## Outbox
 
-With an `outboxEmitter`, the host writes an event in the transaction that accepts each artifact, and hands it to `emit(event)` afterwards. An event whose `emit` throws or takes longer than 30 seconds is sent again later, also after a restart. Delivery is at least once and not always in order, so ignore an event whose `(logId, seq)` you have processed.
+With an `outboxEmitter`, the host writes an event in the transaction that accepts each artifact, and hands it to `emit(event)` afterwards. An event whose `emit` throws or takes longer than 30 seconds is sent again later, also after a restart. The same holds for the broadcast to clients. The two are tracked apart, so trouble with one never keeps events from the other. Delivery is at least once and not always in order, so ignore an event whose `(logId, seq)` you have processed.
 
 Once `maxPendingOutboxEvents` (50,000) are waiting, the host refuses writes other than policies and revocations until the emitter works again. Without an emitter and without `broadcastEvents` nothing is queued.
 
@@ -203,15 +203,34 @@ An unknown or mistyped limit throws `ResourceLimitsConfigError` when the actor i
 
 ## Behavior worth knowing
 
-- **Memory and start-up:** an actor verifies its whole log when it wakes, and keeps the state in memory. Both grow with the number of artifacts.
+- **Memory and start-up:** an actor keeps the state of its repository in memory and loads it when it wakes. See [Waking up](#waking-up).
 - **Key types:** the host tests at start which key types the runtime can verify, and reports them in `GET /health`. It answers `UnsupportedAlgorithm` (501) for the others and never calls their signatures invalid.
 - **Containment first:** a `revocation` or a `policy` is never refused for a rate or a quota, has operation slots and memory of its own, and goes ahead of other waiting writes. A part of the storage budget is kept for them and for promotions.
 - **Refused submissions** count against the token that sent them, and not against the writes that all tokens share.
 - **Retry `RateLimited` (429)** after `retryAfterMs`. Under a flood Rivet's own gateway can also answer 503 (`x-rivet-error: guard.service_unavailable`) before a request reaches the actor. Retry that with backoff too, for revocations as well.
-- **Collection:** expired stages that nothing durable refers to, and uploads that no artifact names, are removed on a schedule. A collected stage answers `StageCollected` (410) from then on. No fingerprint changes.
+- **Bounded reads:** answers, and the blobs read to compute them, count against `maxInFlightBytes`. `maxDiffChanges`, `maxDiffJsonBytes`, and `maxDiffPatchBytes` are the most that `changes` and `explainArtifact` may be asked for; more is `PayloadTooLarge` (413). One `getStages` looks at 1,000 stages at most, so follow `nextAfterSeq` until it is absent, even after a short page.
+- **Collection:** expired stages that nothing durable and no unexpired stage refers to, and uploads that no artifact names, are removed on a schedule. A collected stage answers `StageCollected` (410) from then on. No fingerprint changes.
 - **Repair:** `POST /verify-and-rebuild` verifies the log and its blobs, writes every projection and the search index again, and names the tables it had to repair. It changes nothing when the log does not verify.
 - **Search** covers blobs in the database, and says `partial: true` when the tree has files it could not search.
-- **Erasing:** `POST /erase` removes the log, its projections, and its blobs for good. Only the repository ID and the time are kept. Backups of the Rivet engine's storage are outside its reach.
+- **Erasing:** `POST /erase` removes the log, its projections, and its blobs for good. Only the repository ID and the time are kept. A bundle that is being sent ends early, and the blobs it held are deleted then. Backups of the Rivet engine's storage are outside its reach.
+
+## Waking up
+
+An actor that wakes reads its whole log from SQLite. It does not verify the log again when its `verified_log` marker shows that this version of the package already verified or accepted exactly these rows. The marker holds the version, `logId`, `lastSeq`, the state fingerprint, and a SHA-256 digest over every stored row. If any of them differs, and after an upgrade, the actor verifies the log in full. `POST /verify-and-rebuild` always does.
+
+Time from a request to a sleeping actor until its answer, on one development machine with the local engine, Ed25519 signatures, and two files per tree (median of five):
+
+| Artifacts | With the marker | Full verification |
+| --- | --- | --- |
+| 501 | 51 ms | 525 ms |
+| 2,001 | 156 ms | 1,854 ms |
+| 8,001 | 356 ms | 6,493 ms |
+
+A revocation sent to the sleeping actor with 8,001 artifacts was accepted after 359 ms.
+
+- **A wake is still linear in the length of the log,** at about 45 µs for each small artifact here. Most of that is reading rows from the engine's storage. Large trees written in full and post-quantum signatures make the rows larger and the wake slower.
+- **Plan for the first wake after an upgrade,** which verifies in full, at about 0.8 ms for each small artifact here and several times that for hybrid keys or large trees. RivetKit ends an action after 300 seconds. Measure a repository with hundreds of thousands of artifacts before you upgrade it.
+- **The marker finds damage, and not an attacker.** Whoever can write to the actor's database can also write a matching marker. To check a host that you do not trust, export a bundle and verify it elsewhere.
 
 ## Links
 

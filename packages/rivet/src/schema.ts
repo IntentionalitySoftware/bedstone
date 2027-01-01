@@ -6,8 +6,8 @@ const FTS_OPTIONS = `content = '', contentless_delete = 1, tokenize = 'unicode61
  * `artifacts` and the blobs are the repository. `artifact_blobs`, `fingerprints`, and the two search indexes follow from
  * them, and `verify-and-rebuild` writes those again. The rest is host state that never leaves this database (§21.7).
  *
- * Refs, lanes, delegations, revocations, and decisions have no table: core derives them from the log, which the host
- * verifies when it starts (§21.5), and keeps them in memory.
+ * Refs, lanes, delegations, revocations, and decisions have no table: core derives them from the log when the host starts
+ * (§21.5), and keeps them in memory.
  */
 const TABLES: readonly string[] = [
   // One row once the repository exists. After an erasure only repo_id and erased_at are left in it.
@@ -46,6 +46,16 @@ const TABLES: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS artifact_blobs_by_seq ON artifact_blobs (seq)`,
   // The fingerprint values after each artifact that changed them (§14.4).
   `CREATE TABLE IF NOT EXISTS fingerprints (seq INTEGER PRIMARY KEY, fingerprint TEXT NOT NULL)`,
+  // The log as it was when this version last verified it or added to it. While the rows still have this digest, the host
+  // loads them without verifying them again.
+  `CREATE TABLE IF NOT EXISTS verified_log (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    verifier TEXT NOT NULL,
+    log_id TEXT NOT NULL,
+    last_seq INTEGER NOT NULL,
+    state_fingerprint TEXT NOT NULL,
+    rows_digest TEXT NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS gc_stage_tombstones (
     digest TEXT PRIMARY KEY,
     deleted_at INTEGER NOT NULL,
@@ -57,6 +67,7 @@ const TABLES: readonly string[] = [
     digest TEXT NOT NULL,
     checkpoint TEXT NOT NULL
   )`,
+  // broadcast: 0 until someone has the event, 1 when connected clients do, 2 when only the emitter does.
   `CREATE TABLE IF NOT EXISTS outbox (
     seq INTEGER PRIMARY KEY,
     event TEXT NOT NULL,
@@ -77,6 +88,7 @@ export const REPOSITORY_TABLES = [
   "inline_blobs",
   "artifact_blobs",
   "fingerprints",
+  "verified_log",
   "gc_stage_tombstones",
   "checkpoints",
   "outbox",

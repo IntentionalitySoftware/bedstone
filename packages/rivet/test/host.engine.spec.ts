@@ -61,6 +61,7 @@ describe("budgets", () => {
       repoMaxRequestsPerWindow: 20_000, repoMaxWritesPerWindow: 10_000, repoMaxIngressBytesPerWindow: 268_435_456,
       signerMaxWritesPerWindow: 5_000, issuerMaxWritesPerWindow: 5_000, maxExternalUploadBytesPerWindow: 268_435_456,
       maxOrphanBytes: 536_870_912, maxConcurrentOperations: 32, maxInFlightBytes: 50_331_648,
+      maxDiffChanges: 10_000, maxDiffJsonBytes: 1_048_576, maxDiffPatchBytes: 1_048_576,
       operatingStorageBudgetBytes: 8_000_000_000, recoveryReserveBytes: 67_108_864,
       maxPendingOutboxEvents: 50_000, deliveredOutboxRetentionMs: 604_800_000, checkpointIntervalMs: 1_000,
     });

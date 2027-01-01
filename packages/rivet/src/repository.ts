@@ -1,3 +1,4 @@
+import { createHash, type Hash } from "node:crypto";
 import {
   appendArtifact,
   buildCheckpoint,
@@ -8,6 +9,7 @@ import {
   isKeyRevoked,
   namedBlobs,
   ok,
+  restoreRepository,
   signManifest,
   stateAt,
   verifyCandidate,
@@ -17,8 +19,10 @@ import {
   type BedstoneError,
   type Checkpoint,
   type DecodedArtifact,
+  type FingerprintValues,
   type LogItem,
   type RecordArtifact,
+  type RecordedEntry,
   type RefState,
   type RepositoryState,
   type Result,
@@ -83,6 +87,8 @@ export interface Loaded {
   readonly logId: string;
   readonly lastSeq: number;
   readonly open: Map<string, OpenStage>;
+  /** Over every row of the log in the database. */
+  readonly rows: Hash;
 }
 
 interface LogRow {
@@ -90,6 +96,14 @@ interface LogRow {
   readonly digest: string;
   readonly manifest: string;
   readonly ingested_at: number;
+  /** The fingerprint values after the artifact, if it changed them. */
+  readonly fingerprint: string | null;
+}
+
+/** What reading the log leaves behind besides the state. */
+interface LogReading {
+  readonly ingestedAt: Map<string, number>;
+  readonly rows: Hash;
 }
 
 export interface Submission {
@@ -105,6 +119,15 @@ export interface Submission {
 }
 
 const PAGE = 200;
+/** What verified a stored log. Another version verifies it again, because it may have fixed a rule. */
+export const VERIFIER = "@bedstone/rivet@0.3.0";
+const newReading = (): LogReading => ({ ingestedAt: new Map(), rows: createHash("sha256") });
+
+function countRow({ ingestedAt, rows }: LogReading, { seq, digest, manifest, ingested_at, fingerprint }: LogRow): void {
+  ingestedAt.set(digest, ingested_at);
+  rows.update(`${[seq, digest, ingested_at, fingerprint ?? "", manifest.length, manifest].join("\n")}\n`);
+}
+
 const jcs = (value: unknown): string => {
   const canonical = canonicalizeJcs(value);
   if (!canonical.ok) throw new Error(canonical.error.message);
@@ -224,43 +247,116 @@ export class Repository {
     return this.loading;
   }
 
-  private async *rows(ingestedAt?: Map<string, number>): AsyncGenerator<LogItem> {
+  private async *rows(reading: LogReading): AsyncGenerator<LogRow> {
     for (let after = 0; ; ) {
       const page = await this.sql.exec<LogRow>(
-        "SELECT seq, digest, manifest, ingested_at FROM artifacts WHERE seq > ? ORDER BY seq LIMIT ?",
+        `SELECT a.seq, a.digest, a.manifest, a.ingested_at, f.fingerprint FROM artifacts a
+         LEFT JOIN fingerprints f ON f.seq = a.seq WHERE a.seq > ? ORDER BY a.seq LIMIT ?`,
         after,
         PAGE,
       );
-      for (const { seq, digest, manifest, ingested_at } of page) {
-        ingestedAt?.set(digest, ingested_at);
-        yield { seq, digest, artifact: manifest };
+      for (const row of page) {
+        countRow(reading, row);
+        yield row;
       }
       if (page.length < PAGE) return;
       after = page.at(-1)!.seq;
     }
   }
 
+  private async readAll(): Promise<LogReading> {
+    const reading = newReading();
+    for await (const _ of this.rows(reading));
+    return reading;
+  }
+
+  /** The log as `verifyRepository` reads it. */
+  private async *items(reading = newReading()): AsyncGenerator<LogItem> {
+    for await (const { seq, digest, manifest } of this.rows(reading)) yield { seq, digest, artifact: manifest };
+  }
+
   private async load(repoId: string): Promise<Result<Loaded>> {
     const startedAt = this.revision;
-    const ingestedAt = new Map<string, number>();
-    const verified = await verifyRepository(this.rows(ingestedAt), { expectedId: repoId });
-    if (!verified.ok) {
-      return (this.damage = corrupt(`The stored log does not verify: ${verified.error.code}: ${verified.error.message}`));
+    const [row] = await this.sql.exec<{ log_id: string; last_seq: number }>("SELECT log_id, last_seq FROM repository");
+    const { log_id: logId, last_seq: lastSeq } = row!;
+    let reading = newReading();
+    let state = await this.restore(repoId, logId, lastSeq, reading);
+    const isRestored = state !== undefined;
+    if (!state) {
+      reading = newReading();
+      const verified = await verifyRepository(this.items(reading), { expectedId: repoId });
+      if (!verified.ok) {
+        return (this.damage = corrupt(`The stored log does not verify: ${verified.error.code}: ${verified.error.message}`));
+      }
+      state = verified.value;
     }
-    const state = verified.value;
     const [head] = await this.sql.exec<{ fingerprint: string }>("SELECT fingerprint FROM fingerprints ORDER BY seq DESC LIMIT 1");
     if (head?.fingerprint !== jcs(state.fingerprints.at(-1)!.values)) {
       return (this.damage = corrupt("The stored log does not have the state fingerprint that was recorded for it"));
     }
-    const [row] = await this.sql.exec<{ log_id: string; last_seq: number }>("SELECT log_id, last_seq FROM repository");
     if (this.revision !== startedAt) {
       return this.loaded ? ok(this.loaded) : rateLimited("The repository changed while it was loading", 100);
     }
-    this.adopt(state, row!.log_id, row!.last_seq, ingestedAt);
-    return ok(this.loaded!);
+    this.adopt(state, logId, lastSeq, reading);
+    const loaded = this.loaded!;
+    if (!isRestored) {
+      await this.sql
+        .transaction("bedstone.verified", () => this.recordVerified())
+        .catch((error) => console.error("Bedstone could not record that the log was verified, and will verify it again", error));
+    }
+    return ok(loaded);
   }
 
-  private adopt(state: RepositoryState, logId: string, lastSeq: number, ingestedAt: ReadonlyMap<string, number>): void {
+  /**
+   * The state of the stored log without verifying it again, if this version verified exactly these rows before. Any
+   * difference gives undefined, and the log is then verified in full.
+   */
+  private async restore(repoId: string, logId: string, lastSeq: number, reading: LogReading): Promise<RepositoryState | undefined> {
+    const [mark] = await this.sql.exec<{ verifier: string; log_id: string; last_seq: number; state_fingerprint: string; rows_digest: string }>(
+      "SELECT verifier, log_id, last_seq, state_fingerprint, rows_digest FROM verified_log",
+    );
+    if (mark?.verifier !== VERIFIER || mark.log_id !== logId || mark.last_seq !== lastSeq) return undefined;
+    const rows = this.rows(reading);
+    try {
+      const state = await restoreRepository(
+        (async function* (): AsyncGenerator<RecordedEntry> {
+          for await (const { seq, digest, manifest, fingerprint } of rows) {
+            yield {
+              seq,
+              digest,
+              artifact: JSON.parse(manifest) as Artifact,
+              ...(fingerprint !== null ? { fingerprint: JSON.parse(fingerprint) as FingerprintValues } : {}),
+            };
+          }
+        })(),
+      );
+      const isSame =
+        state?.repoId === repoId &&
+        reading.rows.copy().digest("hex") === mark.rows_digest &&
+        computeStateFingerprint(state).stateFingerprint === mark.state_fingerprint;
+      return isSame ? state : undefined;
+    } catch {
+      // Rows that were changed can be anything. Verification says what is wrong with them.
+      return undefined;
+    }
+  }
+
+  /** Call it in the transaction that changed the log, once memory has the change. */
+  private async recordVerified(): Promise<void> {
+    if (!this.loaded) return;
+    const { state, logId, lastSeq, rows } = this.loaded;
+    await this.sql.exec(
+      `INSERT OR REPLACE INTO verified_log (id, verifier, log_id, last_seq, state_fingerprint, rows_digest)
+       VALUES (1, ?, ?, ?, ?, ?)`,
+      VERIFIER,
+      logId,
+      lastSeq,
+      computeStateFingerprint(state).stateFingerprint,
+      rows.copy().digest("hex"),
+    );
+  }
+
+  private adopt(state: RepositoryState, logId: string, lastSeq: number, { ingestedAt, rows }: LogReading): void {
     const open = new Map<string, OpenStage>();
     for (const digest of state.stages.keys()) {
       if (!state.durableAt.has(digest)) open.set(digest, openStageOf(state, digest, ingestedAt.get(digest)!, this.budgets));
@@ -268,7 +364,7 @@ export class Repository {
     for (const { digest, artifact } of state.log) {
       if (artifact.kind === "record" && artifact.ephemeral && !state.durableAt.has(digest)) countEphemeral(open, artifact, 1);
     }
-    this.loaded = { state, logId, lastSeq, open };
+    this.loaded = { state, logId, lastSeq, open, rows };
   }
 
   /**
@@ -390,16 +486,20 @@ export class Repository {
     begin();
     const refsBefore = new Map<string, RefState>(loaded?.state.refs);
     const state = await appendArtifact(loaded?.state, decoded, seq);
+    const head = state.fingerprints.at(-1)!;
+    const fingerprint = head.seq === seq ? jcs(head.values) : null;
+    const reading: LogReading = { ...newReading(), ...(loaded ? { rows: loaded.rows } : {}) };
+    countRow(reading, { seq, digest, manifest, ingested_at: nowMs, fingerprint });
     if (loaded) {
       this.loaded = { ...loaded, lastSeq: seq };
       this.trackOpen(this.loaded, decoded, nowMs);
     } else {
       this.id = state.repoId;
-      this.adopt(state, logId, seq, new Map([[digest, nowMs]]));
+      this.adopt(state, logId, seq, reading);
     }
 
-    const head = state.fingerprints.at(-1)!;
-    if (head.seq === seq) await this.sql.exec("INSERT INTO fingerprints (seq, fingerprint) VALUES (?, ?)", seq, jcs(head.values));
+    if (fingerprint !== null) await this.sql.exec("INSERT INTO fingerprints (seq, fingerprint) VALUES (?, ?)", seq, fingerprint);
+    await this.recordVerified();
     await this.sql.exec(
       "INSERT INTO repository (id, repo_id, log_id, last_seq) VALUES (1, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET last_seq = excluded.last_seq",
       state.repoId,
@@ -461,10 +561,12 @@ export class Repository {
       if (stateFingerprint !== computeStateFingerprint(state).stateFingerprint) {
         throw new Error("Collection would have changed the state fingerprint");
       }
+      const { rows } = await this.readAll();
       begin();
       for (const digest of expired) open.delete(digest);
       for (const { artifact } of dropped) if (artifact.kind === "record") countEphemeral(open, artifact, -1);
-      this.loaded = { ...loaded, state: next };
+      this.loaded = { ...loaded, state: next, rows };
+      await this.recordVerified();
       return expired.size;
     });
     return ok({ collectedStages, deletedBlobs: await this.blobs.collect(nowMs) });
@@ -477,19 +579,16 @@ export class Repository {
     const { id: expectedId } = this;
     if (expectedId === undefined) return notCreated();
     const { revision } = this;
-    const checked = await verifyRepository(this.rows(), { expectedId, blobs: this.blobs });
+    const checked = await verifyRepository(this.items(), { expectedId, blobs: this.blobs });
     if (!checked.ok && this.revision === revision) return checked;
 
     return this.change("bedstone.rebuild", "ordinary", async (begin): Promise<Result<RebuildResult>> => {
-      const ingestedAt = new Map<string, number>();
       // Artifacts that arrived meanwhile had their blobs checked when they were accepted.
-      const verified =
-        checked.ok && this.revision === revision ? checked : await verifyRepository(this.rows(ingestedAt), { expectedId });
+      const verified = checked.ok && this.revision === revision ? checked : await verifyRepository(this.items(), { expectedId });
       if (!verified.ok) return verified;
       const state = verified.value;
       const [recorded] = await this.sql.exec<{ n: number | null }>("SELECT MAX(fingerprint ->> 'durableCount') AS n FROM fingerprints");
       if ((recorded?.n ?? 0) > state.durableOrder.length) return corrupt("The stored log has lost durable artifacts");
-      if (ingestedAt.size === 0) for await (const _ of this.rows(ingestedAt));
 
       const before = await this.projections();
       begin();
@@ -510,7 +609,8 @@ export class Repository {
       await this.blobs.rebuild();
       const [row] = await this.sql.exec<{ log_id: string; last_seq: number }>("SELECT log_id, last_seq FROM repository");
       const after = await this.projections();
-      this.adopt(state, row!.log_id, row!.last_seq, ingestedAt);
+      this.adopt(state, row!.log_id, row!.last_seq, await this.readAll());
+      await this.recordVerified();
       return ok({
         fingerprint: computeStateFingerprint(state),
         lastSeq: row!.last_seq,
