@@ -1,8 +1,10 @@
 # `@bedstone/rivet`
 
-Hosts [Bedstone](https://bedstone.dev) repositories in [Rivet Actors](https://rivet.dev): one actor and one SQLite database per repository. It provides scoped capability tokens, approval gates, signed checkpoints, full-text search, and realtime events.
+Hosts [Bedstone](https://bedstone.dev) v0.3 repositories in [Rivet Actors](https://rivet.dev): one actor and one SQLite database per repository. It provides scoped access tokens, approval gates, signed checkpoints, full-text search, delta sync, and realtime events.
 
 Validity lives in the signed artifacts, not in this host. Anyone can export a repository as a bundle and verify it offline with `@bedstone/core`, `@bedstone/cli`, or the independent Rust verifier.
+
+Version 0.3 does not read repositories, tokens, or requests of v0.2, and refuses to start on a v0.2 database.
 
 ## Install
 
@@ -34,7 +36,7 @@ import { setup } from "rivetkit";
 export const registry = setup({
   use: {
     bedstone: createBedstoneActor({
-      tokenVerifier: { hmacSecret: process.env.BEDSTONE_TOKEN_HMAC_SECRET! },
+      tokens: { hmacSecret: process.env.BEDSTONE_TOKEN_HMAC_SECRET! }, // at least 32 bytes
       broadcastEvents: true,
     }),
   },
@@ -43,78 +45,77 @@ export const registry = setup({
 registry.start();
 ```
 
-> **Set `tokenVerifier` in production.** Without it, the actor accepts requests that carry no token. Artifacts still need valid signatures, but anyone who can reach the actor can read the repository.
-
-Create a repository by submitting its signed inception artifact. Your backend signs the token, and clients only ever see the token:
+To create a repository, upload the files of its signed inception artifact and then submit the artifact. Your backend issues the token. Clients only ever see the token, never the secret:
 
 ```ts
+import { namedBlobs } from "@bedstone/core";
 import { repoKeyForActor } from "@bedstone/rivet";
-import { signCapabilityToken } from "@bedstone/rivet/tokens";
+import { createToken } from "@bedstone/rivet/tokens";
 import { createClient } from "rivetkit/client";
 import type { registry } from "./registry.js";
 
 const client = createClient<typeof registry>();
 
 const key = ["my-repo"];
-const token = await signCapabilityToken(
-  { bedstoneId, repoKey: repoKeyForActor(key), scopes: ["read", "promote"], keyId: "backend", ttlMs: 60_000 },
+const token = await createToken(
+  { repoKey: repoKeyForActor(key), subject: "backend", scopes: ["read", "promote"], ttlMs: 60_000 },
   { hmacSecret: process.env.BEDSTONE_TOKEN_HMAC_SECRET! },
 );
 if (!token.ok) throw new Error(token.error.message);
 
-const repo = client.bedstone.getOrCreate(key);
-const created = await repo.submitArtifact({ artifact: inception, blobs, token: token.value });
+const repo = client.bedstone.getOrCreate(key, { params: { token: token.value } });
+for (const { sha256 } of namedBlobs(inception)) {
+  const put = await repo.putBlob(files.get(sha256)!);
+  if (!put.ok) throw new Error(put.error.message);
+}
+const created = await repo.submitArtifact(inception);
 if (!created.ok) throw new Error(created.error.message);
 ```
 
 Expected failures are returned as `{ ok: false, error }`. They are never thrown.
 
-### Bind tokens to an actor key
+## Access tokens
 
-A token always names a repository id (`bedstoneId`). Until an actor has an inception it has no id to compare with, so a `promote` token for repository A could submit A's inception under a different, unused actor key. The optional `repoKey` prevents that: the actor refuses a token whose `repoKey` is not its own with `403 BindingMismatch`, before and after the inception.
+Every request except `GET /health` needs a token: in the connection `params` for actions, and as `Authorization: Bearer <token>` over HTTP. Tokens limit who may use the host. They never stand in for a signature.
 
-`repoKeyForActor(key)` gives the value to sign. For a key with one part it is that part.
+- **A token is for one repository.** It names the repository with `repoKey` (from `repoKeyForActor(key)`), with `repoId`, or with both. Before the inception only `repoKey` can match, so a token to create a repository needs it.
+- **No scope contains another.** `read` covers the reads, `stage`, `approve`, and `record` submit one kind of artifact each, and `promote` submits every other kind. `PUT /blobs` takes any of `stage`, `record`, and `promote`. `telemetry` reads the counters. `admin` collects, rebuilds, issues tokens, and erases, and can neither read nor submit.
+- **`refs` and `pathPrefixes` confine a token further.** What the host cannot tell to be inside is refused.
 
-**If several tenants share a deployment, set `requireRepoKeyBinding: true`.** The actor then also refuses tokens without a `repoKey`. It is off by default so that existing tokens keep working.
+`tokens.hmacSecret` can be a list, so that you can rotate a secret: the first one signs and all of them verify. With `tokens.ed25519PublicKeys` the host verifies tokens whose private key it never sees. `POST /tokens` needs an `hmacSecret`, and never issues an `admin` token.
 
-`keyId` names the key that signed a token, not its holder. Many tokens can share one, and rate limits that apply to one token holder do not depend on it.
+## HTTP API and actions
 
-## Actions
+`repo.fetch(path, init)` serves the HTTP interface of the Bedstone v0.3 specification (§21.1). Each route has an action that returns the same value (§21.2).
 
-Every action takes one object with an optional `token`. Unknown fields and wrong types are refused.
-
-| Action | Scope |
+| Route | Action |
 | --- | --- |
-| `submitArtifact` | `stage` for stages, `append` for notes, tickets, alerts, and approvals, `promote` for the rest |
-| `putBlob` | `stage`, `append`, or `promote` |
-| `getBlob`, `getFile`, `listFiles`, `getState`, `getHistory`, `getStages`, `getStageGates`, `getCheckpoint`, `search`, `explainArtifact`, `exportBundle` | `read` |
-| `getResources` | `read` or `telemetry` |
-| `gcStages`, `verifyAndRebuild` | `promote` |
-| `getProposalActivity`, `purgeTelemetry` | `telemetry` |
+| `POST /inception`, `POST /artifacts` | `submitArtifact(artifact)` |
+| `PUT /blobs` or `PUT /blobs/:sha256`, `GET /blobs/:sha256` | `putBlob(bytes)`, `getBlob` |
+| `GET /artifacts/:digest` | `getArtifact` |
+| `GET /files`, `GET /files/*path`, `GET /log` | `listFiles`, `getFile`, `getLogEntries` |
+| `GET /state`, `GET /fingerprint`, `GET /refs` | `getState`, `getFingerprint`, `getRefs` |
+| `GET /stages`, `GET /stages/:digest/gates` | `getStages`, `getStageGates` |
+| `GET /timeline`, `GET /blame`, `GET /explain` | `getTimeline`, `blame`, `explainArtifact` |
+| `GET /diff`, `GET /diff?content=true` | `diff`, `changes` |
+| `GET /search` | `search` |
+| `GET /bundle`, `GET /checkpoint`, `GET /checkpoints` | `exportBundle`, `getCheckpoint`, `getCheckpoints` |
+| `GET /health`, `GET /resources`, `GET /telemetry` | `getHealth`, `getResources`, `getTelemetry` |
+| `POST /gc-stages`, `POST /verify-and-rebuild`, `POST /tokens`, `POST /erase` | `gcStages`, `verifyAndRebuild`, `createToken`, `erase` |
 
-`explainArtifact` and `verifyAndRebuild` verify the whole repository each time, so their cost grows with its history.
+The body of a submission is the canonical JSON of the artifact with its signatures. Annotations on an artifact are `GET /timeline?kind=record&targetDigest=<digest>`.
 
-**Send large blobs over HTTP, above all from 2 MiB up.** Use `PUT /blobs` and `GET /blobs/:sha256`. In our tests HTTP carried 31 MiB in both directions, and read a 2 MiB file 1.75 times (over a WAN) to 7 times (locally) faster than an action. RivetKit also limits the size of action messages, and its default limit refuses an argument of 1 MiB. To move larger values through actions, raise `maxIncomingMessageSize` and `maxOutgoingMessageSize` in `setup()`.
+The specification leaves some results open. This host and `@bedstone/cloudflare` return the same ones:
 
-## HTTP API
-
-The actor serves HTTP through `repo.fetch(path, init)`, with the token in `Authorization: Bearer <token>`:
-
-| Route | Purpose |
+| Request | Value |
 | --- | --- |
-| `POST /artifacts` (or `/inception`) | Submit a signed artifact: `{ artifact, blobs? }`, with blobs in base64url |
-| `PUT /blobs`, `GET /blobs/:sha256` | Upload and read blobs |
-| `GET /refs`, `GET /state`, `GET /tree?ref=` | Current heads, state, and file tree |
-| `GET /files?ref=&prefix=&inline=`, `GET /files/:path?ref=` | List and read files |
-| `GET /history`, `GET /diff?from=&to=`, `GET /search?q=` | Log, tree diff, and full-text search |
-| `GET /stages?status=&ref=&limit=&cursor=`, `GET /stages/:digest/gates` | Proposals and their approval status |
-| `GET /checkpoint`, `GET /bundle` | Latest signed checkpoint, and the offline-verifiable export |
-| `POST /gc-stages`, `POST /verify-and-rebuild` | Maintenance |
-| `GET /outbox`, `POST /drain-outbox?limit=&acknowledgeWithoutSink=&deadLetters=` | Events waiting for `outboxEmitter`, and their delivery (see [Outbox](#outbox)) |
-| `GET /resources` (or `/health`) | Storage use and limits |
-| `GET` or `DELETE /telemetry/proposal-activity` | Observer telemetry |
+| A submission | `{ digest, seq, logId, stateFingerprint }` |
+| `PUT /blobs` | `{ sha256, size }` |
+| `GET /checkpoints` | `{ checkpoints, nextAfterVersion? }` |
+| `POST /gc-stages` | `{ collectedStages, deletedBlobs }`, both counts |
+| `POST /verify-and-rebuild` | `{ fingerprint, lastSeq, artifactCount, repaired }` |
 
-`/refs`, `/tree`, `/files/:path`, `/blobs/:sha256`, `/checkpoint`, and `/bundle` send an `ETag` and answer `If-None-Match` with `304`. Blob responses are `Cache-Control: private`.
+**Send large blobs over HTTP.** RivetKit limits the size of action messages, and its default limit refuses an argument of 1 MiB. To move larger values through actions, raise `maxIncomingMessageSize` and `maxOutgoingMessageSize` in `setup()`.
 
 ### Serving repositories at your own URL
 
@@ -130,11 +131,14 @@ async function serveRepository(request: Request): Promise<Response> {
 }
 ```
 
-It uses `get`, not `getOrCreate`, so a stranger cannot create actors by guessing keys. `@bedstone/cli` works with that URL:
+It uses `get`, not `getOrCreate`, so a stranger cannot create actors by guessing keys. `bedstone init --remote` therefore needs the actor to exist: create it in your backend first, with `getOrCreate(key)` and a call to `getHealth()`. The commands of `@bedstone/cli` then work with that URL:
 
 ```bash
-bedstone explain main --remote https://example.com/repos/my-repo --token "$BEDSTONE_TOKEN"
+export BEDSTONE_TOKEN=...
+bedstone explain ref:main --remote https://example.com/repos/my-repo
 ```
+
+`bedstone health` asks `/health` at the root of your server, not under `/repos/my-repo`, so add that route if you want to use it.
 
 ### Using the CLI through the Rivet gateway
 
@@ -146,82 +150,68 @@ gateway.pathname += "/request";
 console.log(gateway.href); // Pass this to --remote, in quotes.
 ```
 
-**A gateway URL can contain your Rivet token.** The CLI leaves it out of its own error messages, but the URL can still end up in shell history, process lists, and proxy logs. Use it for local work and administration. For everyone else, serve repositories at your own URL as above: the Rivet token stays on your server, and the Bedstone token travels in the `Authorization` header.
+**A gateway URL can contain your Rivet token.** It can end up in shell history, process lists, and proxy logs, so use it for local work and administration only. For everyone else, serve repositories at your own URL as above.
 
-## Realtime Events
+## Realtime events
 
-With `broadcastEvents: true`, connected clients receive `bedstone:event` after each committed artifact. When tokens are required, connect with a `read` token:
+With `broadcastEvents: true`, connected clients receive `bedstone:event` after each accepted artifact:
 
 ```ts
-import type { BedstoneRealtimeEvent } from "@bedstone/rivet";
-
 const connection = client.bedstone.getOrCreate(["my-repo"], { params: { token } }).connect();
-connection.on("bedstone:event", (event) => {
-  const { kind, digest, ref, stageDigest, checkpointVersion } = event as BedstoneRealtimeEvent;
-});
+connection.on("bedstone:event", ({ seq, kind, digest, changedRefs }) => {});
 ```
 
-Events never contain file contents, comments, summaries, or signer names. A disconnected client misses events, so read `/history` after reconnecting. For at-least-once delivery, use the [outbox](#outbox).
+An event is `{ repoKey, logId, seq, kind, digest, changedRefs, stateFingerprint }` and carries no content. A disconnected client misses events, so ask for what follows your last `seq` after reconnecting.
 
-When tokens are required, opening a connection with `.connect()` takes a valid token for this repository with `read` scope. Tokens without `read`, such as a `stage` token, still work for plain action calls and HTTP requests. Before each event the actor checks every connection's token again and disconnects those that have expired or whose key was withdrawn, so reconnect with a fresh token.
+To connect, a token needs the `read` scope and neither `refs` nor `pathPrefixes`. Before each event the actor disconnects clients whose token has expired.
 
 ## Outbox
 
-With an `outboxEmitter`, every commit also queues an event in the database, and `POST /drain-outbox` (scope `promote`) hands the queued events to the emitter. **Nothing drains the queue on its own, so call that route on a schedule.** Once `maxPendingOutboxEvents` (50,000 by default) are waiting, the host refuses ordinary writes until it is drained.
+With an `outboxEmitter`, the host writes an event in the transaction that accepts each artifact, and hands it to `emit(event)` afterwards. An event whose `emit` throws or takes longer than 30 seconds is sent again later, also after a restart. Delivery is at least once and not always in order, so ignore an event whose `(logId, seq)` you have processed.
 
-Without an `outboxEmitter` nothing is queued, so there is nothing to drain. The `outbox` option overrides this: `"enabled"` queues events for a sink you will add later, and `"disabled"` turns the queue off.
+Once `maxPendingOutboxEvents` (50,000) are waiting, the host refuses writes other than policies and revocations until the emitter works again. Without an emitter and without `broadcastEvents` nothing is queued.
 
-| Parameter of `POST /drain-outbox` | Effect |
-| --- | --- |
-| `limit` | Events to handle in this call, from 1 to 1,000 (default 100) |
-| `acknowledgeWithoutSink=true` | Without an `outboxEmitter`, marks events as delivered although nothing received them. Use it to clear a queue you do not need |
-| `deadLetters=retry` | First queues events again that failed five times and were set aside |
-| `deadLetters=discard` | First deletes those events |
+## Blob storage
 
-## Blob Storage
-
-Without a `blobStore`, every blob is stored in the actor's SQLite database. With one, blobs over `inlineBlobMaxBytes` (256 KiB by default) go to the store:
+Without a `blobStore`, every blob is stored in the actor's SQLite database. With one, blobs over `inlineBlobMaxBytes` (256 KiB) go to the store:
 
 ```ts
 import { FsBlobStore } from "@bedstone/rivet/fs-blob-store";
 
-createBedstoneActor({ blobStore: new FsBlobStore("/var/lib/bedstone/blobs") });
+createBedstoneActor({ tokens, blobStore: new FsBlobStore("/var/lib/bedstone/blobs") });
 ```
 
 - `FsBlobStore` keeps files in a directory. Every machine that can run the actor must see the same directory. Files are readable only by the user that runs the actor, and symbolic links inside the directory are refused.
 - `MemoryBlobStore` is for tests. It loses everything when the process exits.
 - For S3 or another service, implement `BedstoneBlobStore`: `get`, `put`, `head`, and `delete`. Return a `version`, such as an ETag, so the host can skip reading blobs it has already checked.
 
-The host hashes what it reads and refuses altered blobs. Keys include the actor id, so repositories can share a store. **Keep the store configured once it holds blobs**, because the host cannot read them without it.
+Keys include the actor ID, so repositories can share a store. **Keep the store configured once it holds blobs**, because the host cannot read them without it.
 
 ## Options
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `tokenVerifier` | none | Keys for checking tokens. Setting it makes tokens mandatory |
-| `requireTokens` | `true` when `tokenVerifier` is set | Overrides whether a token is mandatory |
-| `checkpointSigner` | none | `{ signerId, privateKey }`. Signs a checkpoint with each permanent write when the active policy names this signer |
+| `tokens` | required | The keys that access tokens are checked with |
+| `resourceLimits` | §21.6 of the specification | Budgets for sizes, rates, open stages, and storage. `GET /resources` shows the values in force |
 | `blobStore` | none | Storage for large blobs |
-| `resourceLimits` | see `BedstoneResourceLimits` | Request, rate, stage, and storage limits |
+| `checkpointSigners` | none | Signers by key ID. The host signs a checkpoint when these keys meet the `checkpointPolicy` of the active policy |
 | `broadcastEvents` | `false` | Send `bedstone:event` |
-| `requireRepoKeyBinding` | `false` | Refuse tokens without a `repoKey`. Recommended when several tenants share a deployment |
-| `outboxEmitter` | none | Receives events from `POST /drain-outbox` |
-| `outbox` | `"enabled"` with an `outboxEmitter`, otherwise `"disabled"` | Whether commits queue events (see [Outbox](#outbox)) |
-| `telemetryThreshold` | none | Callback for unusual proposal activity. No request waits for it, and the actor stays awake for it for at most 10 seconds |
-| `orphanBlobGraceMs` | 1 hour | How long an unreferenced upload is kept |
-| `expectedOrigin` | the repository's allowed origins | Requires one WebAuthn origin |
+| `outboxEmitter` | none | Receives an event for every accepted artifact |
+| `now` | `Date.now` | The clock |
 
-An unknown or mistyped resource limit throws `ResourceLimitsConfigError` when the actor is defined.
+An unknown or mistyped limit throws `ResourceLimitsConfigError` when the actor is defined.
 
-## Behavior Worth Knowing
+## Behavior worth knowing
 
-- **Limits:** refusals are typed as `PayloadTooLarge` (413), `RateLimited` (429), or `CapacityExceeded` (usually 507), apart from protocol errors. As storage passes its thresholds, the host pauses new stages first and then most other writes. A reserve stays available for emergency key revocation. Rate limits are kept in memory and reset when the actor restarts.
-- **Busy database:** when too many transactions are waiting, the host answers `CapacityExceeded` with `resource: "database_busy"` (503). Nothing was written, so retry the same request. Emergency key revocation has its own places in that queue and goes first. Under a flood of requests Rivet's own gateway can also shed load with 503 (`x-rivet-error: guard.service_unavailable`) before a request reaches the actor. Retry those too, with backoff, revocations included.
-- **Rate limits per token:** maintenance and telemetry calls, forged signatures, and repeated submissions each count against the token that made them. Reads share one limit per repository.
-- **Concurrency:** each commit runs in one serialized SQLite transaction. If the log changed while a write waited on the blob store, the host verifies that write again inside the transaction, so a withdrawn approval always blocks the promotion.
-- **Cleanup:** expired stages and unreferenced blobs are removed on a schedule through `c.schedule`. Collected stages leave a tombstone and cannot be submitted again.
-- **Telemetry:** proposal activity is kept outside signed history. It never appears in bundles, checkpoints, or `explain`, and purging it changes none of them.
-- **Search:** uses SQLite FTS5, which the Rivet engine includes. Blobs in an external store are indexed by path and metadata, not by content.
+- **Memory and start-up:** an actor verifies its whole log when it wakes, and keeps the state in memory. Both grow with the number of artifacts.
+- **Key types:** the host tests at start which key types the runtime can verify, and reports them in `GET /health`. It answers `UnsupportedAlgorithm` (501) for the others and never calls their signatures invalid.
+- **Containment first:** a `revocation` or a `policy` is never refused for a rate or a quota, has operation slots and memory of its own, and goes ahead of other waiting writes. A part of the storage budget is kept for them and for promotions.
+- **Refused submissions** count against the token that sent them, and not against the writes that all tokens share.
+- **Retry `RateLimited` (429)** after `retryAfterMs`. Under a flood Rivet's own gateway can also answer 503 (`x-rivet-error: guard.service_unavailable`) before a request reaches the actor. Retry that with backoff too, for revocations as well.
+- **Collection:** expired stages that nothing durable refers to, and uploads that no artifact names, are removed on a schedule. A collected stage answers `StageCollected` (410) from then on. No fingerprint changes.
+- **Repair:** `POST /verify-and-rebuild` verifies the log and its blobs, writes every projection and the search index again, and names the tables it had to repair. It changes nothing when the log does not verify.
+- **Search** covers blobs in the database, and says `partial: true` when the tree has files it could not search.
+- **Erasing:** `POST /erase` removes the log, its projections, and its blobs for good. Only the repository ID and the time are kept. Backups of the Rivet engine's storage are outside its reach.
 
 ## Links
 

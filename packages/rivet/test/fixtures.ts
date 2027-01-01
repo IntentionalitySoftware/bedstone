@@ -1,28 +1,4 @@
-import {
-  buildWebAuthnChallenge,
-  bytesToBase64Url,
-  computeTreeDigest,
-  digestManifest,
-  FORMAT_VERSION,
-  formatBedstoneId,
-  generateEd25519KeyPair,
-  p1363ToDerSignature,
-  sha256Hex,
-  signArtifactEd25519,
-  utf8Encode,
-  type ApprovalManifestUnsigned,
-  type CommitManifestUnsigned,
-  type FileEntry,
-  type FileTree,
-  type InceptionManifestUnsigned,
-  type EcdsaP256PublicKeyJwk,
-  type Policy,
-  type PolicyManifestUnsigned,
-  type PromoteManifestUnsigned,
-  type StageManifestUnsigned,
-  type UnsignedArtifact,
-  type WebAuthnEs256Signature,
-} from "@bedstone/core";
+import * as core from "@bedstone/core";
 import { mkdtempSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -30,15 +6,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { actor, setup } from "rivetkit";
 import { setupTest } from "rivetkit/test";
-import { afterAll, type TestContext } from "vitest";
+import { afterAll, afterEach, expect, type TestContext } from "vitest";
+// @ts-expect-error The kit is plain JavaScript, shared with the conformance generator.
+import { createKit } from "../../core/scripts/kit.mjs";
 import {
   createBedstoneActor,
+  createToken,
   MemoryBlobStore,
-  signCapabilityToken,
   type BedstoneActorOptions,
   type BedstoneBlobStore,
-  type CapabilityScope,
+  type TokenClaims,
+  type TokenScope,
 } from "../src/index.js";
+
+export { core };
+export const kit = createKit(core);
 
 function listen(port: number): Promise<{ readonly port: number; close(): Promise<void> } | null> {
   return new Promise((resolve) => {
@@ -72,15 +54,22 @@ process.env["RIVETKIT_STORAGE_PATH"] = storagePath;
 // One file leaves over 100 MB behind, and the engine will not start with less than 4 GiB free.
 afterAll(() => rm(storagePath, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
+const registries = new Set<{ shutdown(): unknown }>();
+// Otherwise a registry keeps serving, and the engine may place a later test's actor on it.
+afterEach(async () => {
+  for (const registry of registries) await registry.shutdown();
+  registries.clear();
+});
+
 export const HMAC_SECRET = "bedstone-rivet-test-hmac-secret-0123456789";
 export const MINUTE_MS = 60_000;
 export const HOUR_MS = 60 * MINUTE_MS;
-export const ORIGIN = "https://bedstone.dev";
+export const DAY_MS = 24 * HOUR_MS;
 
-export type KeyPair = Awaited<ReturnType<typeof generateEd25519KeyPair>>;
-export type SignedTree = Awaited<ReturnType<typeof makeTree>>;
 export type Harness = Awaited<ReturnType<typeof startHarness>>;
 export type Repo = Awaited<ReturnType<typeof createRepo>>;
+/** A log under construction, as `packages/core/scripts/kit.mjs` builds it. */
+export type Log = any;
 
 export const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -92,46 +81,28 @@ export async function waitFor(what: string, check: () => boolean | Promise<boole
   throw new Error(`timed out waiting for ${what}`);
 }
 
-type ResultLike<T> =
-  | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly error: unknown };
-
-export function must<T>(result: ResultLike<T>): T {
+export function must<T>(result: core.Result<T>): T {
   if (!result.ok) throw new Error(`expected ok, got ${JSON.stringify(result.error)}`);
   return result.value;
 }
 
-export function refusal(result: ResultLike<unknown>): Record<string, unknown> {
+/** The error code of a result, or "ok". */
+export const codeOf = (result: core.Result<unknown>): string => (result.ok ? "ok" : result.error.code);
+
+export function refusal(result: core.Result<unknown>): core.BedstoneError {
   if (result.ok) throw new Error(`expected a refusal, got ${JSON.stringify(result.value)}`);
-  return result.error as Record<string, unknown>;
+  return result.error;
 }
 
-/** The system clock plus an offset, so a test can move an actor hours ahead without waiting. */
-export function createTestClock() {
-  let offset = 0;
-  return {
-    now: () => Date.now() + offset,
-    advance(ms: number) {
-      offset += ms;
-    },
-  };
-}
-
-/**
- * Starts the real engine with one Bedstone actor. `execSql` is added to the actor for tests only, to look at tables and
- * to corrupt them.
- */
+/** Starts the real engine with one Bedstone actor. `execSql` is added for tests only, to look at tables and to corrupt them. */
 export async function startHarness(
   t: TestContext,
-  options: BedstoneActorOptions = {},
+  options: Partial<BedstoneActorOptions> = {},
   extraActions: Record<string, (c: any, ...args: any[]) => unknown> = {},
 ) {
-  const clock = createTestClock();
-  const definition = createBedstoneActor({
-    tokenVerifier: { hmacSecret: HMAC_SECRET },
-    clock,
-    ...options,
-  });
+  // Logs of the kit start at a fixed time. The host's clock starts shortly after that, and only tests move it.
+  const clock = { at: Date.now(), now: () => clock.at, advance: (ms: number) => void (clock.at += ms) };
+  const definition = createBedstoneActor({ tokens: { hmacSecret: HMAC_SECRET }, now: clock.now, ...options });
   const { config } = definition;
   const bedstone = actor({
     ...(config as object),
@@ -142,326 +113,127 @@ export async function startHarness(
       ...extraActions,
     },
   } as unknown as typeof config) as typeof definition;
-  const registry = setup({
-    use: { bedstone },
-    maxIncomingMessageSize: 32 * 1024 * 1024,
-    maxOutgoingMessageSize: 32 * 1024 * 1024,
-  });
+  const registry = setup({ use: { bedstone }, maxIncomingMessageSize: 64 * 1024 * 1024, maxOutgoingMessageSize: 64 * 1024 * 1024 });
+  registries.add(registry);
   const { client } = await setupTest(t, registry);
-  // Otherwise this registry keeps serving, and the engine may place a later test's actor on it.
-  t.onTestFinished(() => registry.shutdown());
   return { client, clock, registry };
 }
 
-export async function makeTree(files: Record<string, string | Uint8Array>) {
-  const tree: Record<string, FileEntry> = {};
-  const blobs: Record<string, Uint8Array> = {};
-  for (const [path, content] of Object.entries(files)) {
-    const bytes = typeof content === "string" ? utf8Encode(content) : content;
-    const sha256 = await sha256Hex(bytes);
-    tree[path] = { sha256, size: bytes.byteLength, mode: "100644" };
-    blobs[sha256] = bytes;
-  }
-  return {
-    tree: tree as FileTree,
-    treeDigest: must(await computeTreeDigest(tree)),
-    blobs,
+export async function mint(claims: Partial<TokenClaims> & { readonly scopes: readonly TokenScope[] }, nowMs: number, ttlMs = DAY_MS) {
+  return must(await createToken({ subject: "test", issuedAt: nowMs, ttlMs, ...claims }, { hmacSecret: HMAC_SECRET }));
+}
+
+/** One key for each job. Ed25519 keeps fixtures small; the key types have tests of their own. */
+export const CAST = {
+  founder: ["promoter", "steward"],
+  deputy: ["promoter", "steward"],
+  builder: ["contributor", "stage"],
+  reviewer: { roles: ["approver"], approvalScopes: ["security", "legal"] },
+  auditor: ["observer"],
+  witness: [],
+};
+
+export const ALL_SCOPES = ["read", "stage", "approve", "record", "promote"] as const;
+
+/** Creates a repository. `log` holds what was submitted, and builds what comes next. */
+export async function createRepo(harness: Harness, policy: Record<string, any> = {}) {
+  const key = `repo-${crypto.randomUUID()}`;
+  const { keys = {}, ...rest } = policy;
+  const log: Log = await kit.start({ keys: { ...CAST, ...keys }, files: { "README.md": `# ${key}\n` }, ...rest }, { at: harness.clock.now() - 1000 });
+  const nowMs = harness.clock.now();
+  const token = await mint({ repoKey: key, scopes: ALL_SCOPES }, nowMs);
+  const handle = (as: string | undefined = token) =>
+    harness.client.bedstone.getOrCreate([key], { params: as === undefined ? {} : { token: as } });
+  const repo = {
+    key,
+    log,
+    token,
+    clock: harness.clock,
+    repoId: log.repoId as string,
+    admin: handle(await mint({ repoKey: key, scopes: ["admin"] }, nowMs)),
+    as: handle,
+    actions: handle(),
+    mint: (claims: Parameters<typeof mint>[0], ttlMs?: number) => mint({ repoKey: key, ...claims }, harness.clock.now(), ttlMs),
   };
+  must(await push(repo, log.entries[0]));
+  return repo;
+}
+
+/** What signs at the time of the host's clock, whatever the log has reached. */
+export const now = (repo: { readonly clock: { now(): number } }) => ({ at: repo.clock.now() });
+
+type Target = { readonly log: Log; readonly actions: any };
+
+/** Uploads the blobs an artifact names and submits it. */
+export async function push(repo: Target, entry: { readonly digest: string; readonly artifact: any }, as = repo.actions) {
+  for (const sha256 of new Set(core.namedBlobs(entry.artifact).map((blob) => blob.sha256))) {
+    must(await as.putBlob(repo.log.blobs.get(sha256)));
+  }
+  return (await as.submitArtifact(entry.artifact)) as core.Result<{ digest: string }>;
+}
+
+/** Submits every artifact that was added to the log since the last call, and returns the digest of the last one. */
+export async function sync(repo: Repo): Promise<string> {
+  const { atSeq: held } = must(await repo.actions.getFingerprint());
+  for (const entry of repo.log.entries) if (entry.seq > held) must(await push(repo, entry));
+  return repo.log.entries.at(-1).digest;
+}
+
+/** Runs SQL inside the actor through the test-only action. */
+export function execSql<T = Record<string, unknown>>(repo: { readonly actions: unknown }, query: string, ...bindings: unknown[]): Promise<T[]> {
+  return (repo.actions as { execSql(query: string, ...bindings: unknown[]): Promise<T[]> }).execSql(query, ...bindings);
+}
+
+/** The digests of the stages that the host has collected, sorted. */
+export const collected = async (repo: { readonly actions: unknown }): Promise<string[]> =>
+  (await execSql<{ digest: string }>(repo, "SELECT digest FROM gc_stage_tombstones ORDER BY digest")).map(({ digest }) => digest);
+
+export async function count(repo: { readonly actions: unknown }, from: string, ...bindings: unknown[]): Promise<number> {
+  return (await execSql<{ n: number }>(repo, `SELECT COUNT(*) AS n FROM ${from}`, ...bindings))[0]!.n;
+}
+
+export function request(repo: Repo, path: string, init: RequestInit = {}, token: string | null = repo.token): Promise<Response> {
+  const headers = new Headers(init.headers);
+  if (token !== null) headers.set("authorization", `Bearer ${token}`);
+  return repo.actions.fetch(path, { ...init, headers });
+}
+
+export async function json(repo: Repo, path: string, init: RequestInit = {}, token: string | null = repo.token) {
+  const response = await request(repo, path, init, token);
+  return { status: response.status, headers: response.headers, body: (await response.json()) as any };
+}
+
+/** Posts a canonical manifest, as §21.1 asks for. */
+export const post = (repo: Repo, artifact: unknown, token: string | null = repo.token, path = "/artifacts") =>
+  json(repo, path, { method: "POST", body: kit.jcs(artifact) }, token);
+
+/** A change to an artifact that makes its signature wrong. */
+const tampered = ([entry, ...rest]: any[]) => [{ ...entry, sig: `AAAA${entry.sig.slice(4)}` }, ...rest];
+
+/** An artifact whose first signature does not verify. */
+export const forge = async (repo: { readonly log: Log }, kind = "stage", body?: unknown) =>
+  repo.log.make(kind, body ?? (await repo.log.stageBody()), { by: kind === "stage" ? "builder" : "founder", sign: tampered });
+
+/** Withdraws a key that no other fixture uses. */
+export const makeRevocation = (repo: { readonly log: Log }, keyId = "auditor") => repo.log.make("revocation", { keyIds: [keyId], reason: "lost" });
+
+/** Exports the repository, verifies it offline with its blobs, and has the host verify and rebuild itself. */
+export async function expectIntactLog(repo: Repo): Promise<void> {
+  const bundle = must(await repo.actions.exportBundle());
+  const { result } = must(await core.verifyBundle(bundle, { expectedId: repo.repoId, verifyBlobs: true }));
+  const { fingerprint } = must(await repo.actions.getFingerprint());
+  expect(must(await repo.admin.verifyAndRebuild())).toMatchObject({
+    artifactCount: result.artifactCount,
+    fingerprint,
+    repaired: [],
+  });
+  expect(must(await repo.actions.getFingerprint()).fingerprint).toEqual(fingerprint);
 }
 
 export function randomBytes(size: number): Uint8Array {
   const bytes = new Uint8Array(size);
-  for (let offset = 0; offset < size; offset += 65_536) {
-    crypto.getRandomValues(bytes.subarray(offset, Math.min(size, offset + 65_536)));
-  }
+  for (let offset = 0; offset < size; offset += 65_536) crypto.getRandomValues(bytes.subarray(offset, Math.min(size, offset + 65_536)));
   return bytes;
-}
-
-export async function digestOf(artifact: unknown): Promise<string> {
-  return must(await digestManifest(artifact as Record<string, unknown>));
-}
-
-export async function sign<T extends UnsignedArtifact>(pair: KeyPair, signerId: string, unsigned: T) {
-  return {
-    ...unsigned,
-    signatures: [must(await signArtifactEd25519(pair.privateKey, signerId, unsigned))],
-  };
-}
-
-export async function mint(
-  bedstoneId: string,
-  scopes: readonly CapabilityScope[],
-  options: {
-    readonly keyId?: string;
-    readonly ttlMs?: number;
-    readonly nowMs?: number;
-    readonly repoKey?: string;
-  } = {},
-): Promise<string> {
-  return must(
-    await signCapabilityToken(
-      {
-        bedstoneId,
-        scopes,
-        keyId: options.keyId ?? "test-key",
-        ttlMs: options.ttlMs ?? 900_000,
-        ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
-        ...(options.repoKey !== undefined ? { repoKey: options.repoKey } : {}),
-      },
-      { hmacSecret: HMAC_SECRET },
-    ),
-  );
-}
-
-/** Lets the founder commit and promote without the finance approval. */
-export function ungated(policy: Policy): Policy {
-  const { approvalGates: _approvalGates, ...rest } = policy;
-  return rest;
-}
-
-/** Creates a repository: founder promotes, steward revokes, finance approves, agent stages. */
-export async function createRepo(
-  harness: Harness,
-  options: {
-    readonly policy?: (policy: Policy) => Policy;
-    readonly files?: Record<string, string | Uint8Array>;
-    /** Gives every token the actor's `repoKey`. */
-    readonly bindTokens?: boolean;
-  } = {},
-) {
-  const key = `repo-${crypto.randomUUID()}`;
-  const binding = options.bindTokens === true ? { repoKey: key } : {};
-  const t0 = harness.clock.now() - 2 * MINUTE_MS;
-  const [founder, steward, finance, agent, compromised] = (await Promise.all(
-    Array.from({ length: 5 }, () => generateEd25519KeyPair()),
-  )) as [KeyPair, KeyPair, KeyPair, KeyPair, KeyPair];
-  const signer = (id: string, pair: KeyPair, extra: object) => ({
-    id,
-    algorithm: "ed25519" as const,
-    public_key: pair.publicKeyBase64Url,
-    ...extra,
-  });
-  const base = {
-    signers: {
-      founder: signer("founder", founder, { roles: ["promoter", "contributor", "observer"] }),
-      steward: signer("steward", steward, { roles: ["steward", "contributor"] }),
-      finance: signer("finance", finance, { roles: ["approver"], approvalScopes: ["finance"] }),
-      agent: signer("agent", agent, { roles: ["stage", "contributor"] }),
-      compromised: signer("compromised", compromised, { roles: ["stage"] }),
-    },
-    promotionQuorum: { k: 1, roles: ["promoter"], distinctFromAuthor: true },
-    policyQuorum: { k: 1, roles: ["promoter"] },
-    emergencyRevocation: { k: 1, roles: ["steward"] },
-    approvalGates: [{ scope: "finance", k: 1, refs: ["main"], distinctFromAuthor: true }],
-  } as unknown as Policy;
-  const policy = options.policy ? options.policy(base) : base;
-  const init = await makeTree({ "README.md": `${key}\n`, ...options.files });
-  const inception = await sign<InceptionManifestUnsigned>(founder, "founder", {
-    format: FORMAT_VERSION,
-    kind: "inception",
-    signed_at: t0,
-    rp_id: "bedstone.dev",
-    allowed_origins: [ORIGIN],
-    policy,
-    initial_tree: init.tree,
-    tree_digest: init.treeDigest,
-  });
-  const incDigest = await digestOf(inception);
-  const bedstoneId = formatBedstoneId(incDigest);
-  const nowMs = harness.clock.now();
-  const token = await mint(bedstoneId, ["read", "stage", "append", "promote"], { nowMs, ...binding });
-  const handle = harness.client.bedstone.getOrCreate([key]);
-  must(await handle.submitArtifact({ artifact: inception, blobs: init.blobs, token }));
-  return {
-    key, handle, t0, policy, init, inception, incDigest, bedstoneId, token,
-    clock: harness.clock,
-    readToken: await mint(bedstoneId, ["read"], { keyId: "reader", nowMs, ...binding }),
-    stageToken: await mint(bedstoneId, ["stage"], { keyId: "stager", nowMs, ...binding }),
-    telemetryToken: await mint(bedstoneId, ["telemetry"], { keyId: "observer", nowMs, ...binding }),
-    founder, steward, finance, agent, compromised,
-  };
-}
-
-/** Runs SQL inside the actor through the test-only action. */
-export function execSql<T = Record<string, unknown>>(
-  repo: { readonly handle: unknown },
-  query: string,
-  ...bindings: unknown[]
-): Promise<T[]> {
-  return (
-    repo.handle as { execSql(query: string, ...bindings: unknown[]): Promise<T[]> }
-  ).execSql(query, ...bindings);
-}
-
-export async function count(repo: Repo, from: string, ...bindings: unknown[]): Promise<number> {
-  return (await execSql<{ n: number }>(repo, `SELECT COUNT(*) AS n FROM ${from}`, ...bindings))[0]!.n;
-}
-
-export function submit(
-  repo: Repo,
-  artifact: unknown,
-  blobs?: Record<string, Uint8Array>,
-  token = repo.token,
-) {
-  return repo.handle.submitArtifact({
-    artifact: artifact as never,
-    ...(blobs !== undefined ? { blobs } : {}),
-    token,
-  });
-}
-
-export function makeStage(
-  repo: Repo,
-  stageId: string,
-  tree: SignedTree,
-  options: {
-    readonly signer?: { readonly pair: KeyPair; readonly id: string };
-    readonly extra?: Partial<StageManifestUnsigned>;
-  } = {},
-) {
-  const signer = options.signer ?? { pair: repo.agent, id: "agent" };
-  return sign<StageManifestUnsigned>(signer.pair, signer.id, {
-    format: FORMAT_VERSION,
-    kind: "stage",
-    bedstone_id: repo.bedstoneId,
-    policy_ref: repo.incDigest,
-    stage_id: stageId,
-    base_commit: repo.incDigest,
-    parents: [repo.incDigest],
-    signed_at: repo.clock.now(),
-    tree: tree.tree,
-    tree_digest: tree.treeDigest,
-    summary: stageId,
-    target_ref: "main",
-    ...options.extra,
-  });
-}
-
-export function makeCommit(repo: Repo, tree: SignedTree, parent = repo.incDigest, message = "commit") {
-  return sign<CommitManifestUnsigned>(repo.founder, "founder", {
-    format: FORMAT_VERSION,
-    kind: "commit",
-    bedstone_id: repo.bedstoneId,
-    ref: "main",
-    parents: [parent],
-    signed_at: repo.clock.now(),
-    tree: tree.tree,
-    tree_digest: tree.treeDigest,
-    message,
-  });
-}
-
-export function unsignedApproval(
-  repo: Repo,
-  target: string,
-  decision: "approved" | "rejected",
-  extra: Partial<ApprovalManifestUnsigned> = {},
-): ApprovalManifestUnsigned {
-  return {
-    format: FORMAT_VERSION,
-    kind: "approval",
-    bedstone_id: repo.bedstoneId,
-    policy_ref: repo.incDigest,
-    parents: [repo.incDigest],
-    signed_at: repo.clock.now(),
-    target_digest: target,
-    decision,
-    scope: "finance",
-    ...extra,
-  };
-}
-
-export function makeDecision(repo: Repo, target: string, decision: "approved" | "rejected") {
-  return sign(repo.finance, "finance", unsignedApproval(repo, target, decision));
-}
-
-export function makePromote(
-  repo: Repo,
-  stageDigest: string,
-  tree: SignedTree,
-  approvals: readonly string[] = [],
-  parent = repo.incDigest,
-) {
-  return sign<PromoteManifestUnsigned>(repo.founder, "founder", {
-    format: FORMAT_VERSION,
-    kind: "promote",
-    bedstone_id: repo.bedstoneId,
-    ref: "main",
-    parents: [parent],
-    signed_at: repo.clock.now(),
-    stage_digest: stageDigest,
-    ...(approvals.length > 0 ? { approval_digests: [...approvals] } : {}),
-    tree: tree.tree,
-    tree_digest: tree.treeDigest,
-    message: "promote",
-  });
-}
-
-export function makePolicy(repo: Repo, policy: Policy, signerId: "founder" | "steward" = "founder") {
-  return sign<PolicyManifestUnsigned>(repo[signerId], signerId, {
-    format: FORMAT_VERSION,
-    kind: "policy",
-    bedstone_id: repo.bedstoneId,
-    ref: "main",
-    parents: [repo.incDigest],
-    signed_at: repo.clock.now(),
-    policy,
-    reason: "policy change",
-  });
-}
-
-/** The revocation of "compromised" that the steward can sign alone. */
-export function makeEmergencyRevocation(repo: Repo) {
-  return makePolicy(
-    repo,
-    {
-      ...repo.policy,
-      signers: {
-        ...repo.policy.signers,
-        compromised: { ...repo.policy.signers["compromised"]!, revoked: true },
-      },
-    },
-    "steward",
-  );
-}
-
-export function request(repo: Repo, path: string, init: RequestInit = {}, token: string | null = repo.token) {
-  const headers = new Headers(init.headers);
-  if (token !== null) headers.set("authorization", `Bearer ${token}`);
-  return repo.handle.fetch(path, { ...init, headers });
-}
-
-export async function requestJson(
-  repo: Repo,
-  path: string,
-  init: RequestInit = {},
-  token: string | null = repo.token,
-): Promise<{ status: number; headers: Headers; body: any }> {
-  const response = await request(repo, path, init, token);
-  return { status: response.status, headers: response.headers, body: await response.json() };
-}
-
-export function postArtifact(
-  repo: Repo,
-  artifact: unknown,
-  blobs: Record<string, Uint8Array> = {},
-  token: string | null = repo.token,
-) {
-  return requestJson(
-    repo,
-    "/artifacts",
-    {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        artifact,
-        blobs: Object.fromEntries(
-          Object.entries(blobs).map(([sha, bytes]) => [sha, bytesToBase64Url(bytes)]),
-        ),
-      }),
-    },
-    token,
-  );
 }
 
 export type BlobOp = "get" | "put" | "head" | "delete";
@@ -500,9 +272,7 @@ export class ControlledBlobStore implements BedstoneBlobStore {
 /** Holds callers until `open()`. */
 export function createGate() {
   let open!: () => void;
-  const opened = new Promise<void>((resolve) => {
-    open = resolve;
-  });
+  const opened = new Promise<void>((resolve) => (open = resolve));
   let entered = 0;
   return {
     open,
@@ -511,54 +281,5 @@ export function createGate() {
       await opened;
     },
     waitUntilEntered: (n = 1) => waitFor(`${n} callers at the gate`, () => entered >= n),
-  };
-}
-
-export async function generateP256KeyPair() {
-  const pair = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
-    "sign",
-    "verify",
-  ])) as CryptoKeyPair;
-  const { x, y } = await crypto.subtle.exportKey("jwk", pair.publicKey);
-  return {
-    privateKey: pair.privateKey,
-    publicKeyJwk: { kty: "EC", crv: "P-256", x: x!, y: y! } as EcdsaP256PublicKeyJwk,
-  };
-}
-
-/** Signs as a passkey would; `be` sets the backup-eligible flag that marks a synced credential. */
-export async function signWebAuthn(
-  privateKey: CryptoKey,
-  signerId: string,
-  manifest: UnsignedArtifact,
-  options: { readonly be?: boolean } = {},
-): Promise<WebAuthnEs256Signature> {
-  const challenge = must(buildWebAuthnChallenge(await digestOf(manifest)));
-  const digest = async (bytes: Uint8Array) =>
-    new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array(bytes)));
-  const authData = new Uint8Array(37);
-  authData.set(await digest(utf8Encode("bedstone.dev")), 0);
-  authData[32] = 0x01 | 0x04 | (options.be === true ? 0x08 : 0);
-  new DataView(authData.buffer).setUint32(33, 1, false);
-  const clientData = utf8Encode(
-    JSON.stringify({
-      type: "webauthn.get",
-      challenge: challenge.base64url,
-      origin: ORIGIN,
-      crossOrigin: false,
-    }),
-  );
-  const signed = new Uint8Array(69);
-  signed.set(authData, 0);
-  signed.set(await digest(clientData), 37);
-  const raw = new Uint8Array(
-    await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, privateKey, signed),
-  );
-  return {
-    algorithm: "webauthn-es256",
-    signer_id: signerId,
-    authenticator_data: bytesToBase64Url(authData),
-    client_data_json: bytesToBase64Url(clientData),
-    signature: bytesToBase64Url(must(p1363ToDerSignature(raw))),
   };
 }

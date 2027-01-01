@@ -1,7 +1,7 @@
 {
   "name": "@bedstone/rivet",
-  "version": "0.2.0",
-  "description": "Rivet Actors host for Bedstone: one SQLite-backed actor per repository, scoped capability tokens, atomic checkpoints, approval gates, and realtime events.",
+  "version": "0.3.0",
+  "description": "Bedstone v0.3 host for Rivet Actors: one SQLite-backed actor per repository, scoped access tokens, post-quantum signatures, signed checkpoints, and realtime events.",
   "license": "MIT",
   "homepage": "https://bedstone.dev",
   "repository": {
@@ -20,7 +20,8 @@
     "sqlite",
     "fts5",
     "artifact-repository",
-    "capability-tokens",
+    "access-tokens",
+    "post-quantum",
     "realtime"
   ],
   "type": "module",
