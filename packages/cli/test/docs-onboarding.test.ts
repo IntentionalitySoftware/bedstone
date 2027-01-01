@@ -92,7 +92,7 @@ describe("the README", () => {
 
 describe("the published pages", () => {
   it.each([
-    ...["index", "quickstart", "examples", "deploy", "cli", "architecture", "protocol", "schemas"].map((page) => `site/src/pages/${page}.astro`),
+    ...["index", "quickstart", "examples", "deploy/index", "deploy/rivet", "cli", "core", "architecture", "protocol", "schemas/index", "conformance"].map((page) => `site/src/pages/${page}.astro`),
     "site/public/llms.txt",
     "README.md",
   ])("%s does not bring back names that never existed", async (path) => {

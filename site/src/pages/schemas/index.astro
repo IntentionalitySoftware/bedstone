@@ -1,0 +1,260 @@
+---
+import GuideLayout from "../../layouts/GuideLayout.astro";
+import CodeBlock from "../../components/CodeBlock.astro";
+import { ARTIFACT_KINDS, CATALOG_META, ROLES, TOOL_ENTRIES } from "../../data/toolsCatalog";
+import { ERROR_ENTRIES } from "../../data/errorCodes";
+
+const toc = [
+  { id: "catalog-overview", label: "Catalog overview" },
+  { id: "tool-schemas", label: `All ${CATALOG_META.toolsCount} tool contracts` },
+  { id: "submission-result", label: "Submission results" },
+  { id: "policy-shape", label: "Policy" },
+  { id: "stage-promote-shape", label: "Stage & promote" },
+  { id: "checkpoint-pin-shape", label: "Checkpoint pin" },
+  { id: "error-codes", label: "Error codes" },
+];
+
+const fileName = CATALOG_META.path.split("/").at(-1);
+
+const importCode = `import catalog from "@bedstone/core/tools.json" with { type: "json" };
+
+const stage = catalog.tools.find(({ name }) => name === "bedstone_stage");
+console.log(stage.inputSchema, stage.outputSchema, catalog.$defs.StageArtifact);`;
+
+const submissionJson = `{
+  "digest": "<64 hex characters>",
+  "seq": 121,
+  "logId": "<32 hex characters>",
+  "stateFingerprint": "sha256:<64 hex characters>"
+}`;
+
+const policyJson = `{
+  "keys": {
+    "founder": {
+      "id": "founder",
+      "type": "ml-dsa-65",
+      "publicKey": "<base64url>",
+      "roles": ["promoter", "steward"]
+    },
+    "reviewer": {
+      "id": "reviewer",
+      "type": "webauthn-es256",
+      "publicKey": "<base64url>",
+      "companion": { "type": "ml-dsa-65", "publicKey": "<base64url>" },
+      "roles": ["approver"],
+      "approvalScopes": ["security"],
+      "notAfter": 1830297600000
+    }
+  },
+  "promotionQuorum": { "k": 1, "distinctFromAuthor": true },
+  "policyQuorum": { "k": 1, "roles": ["promoter"] },
+  "emergencyRevocation": { "k": 1, "roles": ["steward"] },
+  "approvalGates": [
+    {
+      "scope": "security",
+      "k": 1,
+      "refs": ["main"],
+      "pathPrefixes": ["policies"],
+      "requireWebAuthn": true
+    }
+  ],
+  "commitRolesByRef": { "main": [] },
+  "topicRoles": { "deploy": ["promoter"] },
+  "pinRoles": ["promoter"],
+  "refModes": { "builds": "log" },
+  "allowedKeyTypes": ["ml-dsa-65", "webauthn-es256+ml-dsa-65"],
+  "allowedOrigins": ["https://review.example.com"],
+  "checkpointPolicy": { "keyIds": ["founder"], "k": 1 }
+}`;
+
+const stagePromoteJson = `// A stage: a proposal for one ref
+{
+  "version": "0.3",
+  "kind": "stage",
+  "repoId": "bedstone:<digest>",
+  "policyRef": "<digest>",
+  "signedAt": 1798827553958,
+  "signers": [{ "keyId": "agent" }],
+  "targetRef": "main",
+  "refMode": "tree",
+  "baseCommit": "<digest>",
+  "treeDelta": {
+    "set": { "config/limits.json": { "sha256": "<digest>", "size": 50, "mode": "100644" } }
+  },
+  "treeDigest": "<digest>",
+  "summary": "Set the limit",
+  "signatures": [{ "type": "ml-dsa-65", "sig": "<base64url>" }]
+}
+
+// The promotion that lands it
+{
+  "version": "0.3",
+  "kind": "promote",
+  "repoId": "bedstone:<digest>",
+  "policyRef": "<digest>",
+  "signedAt": 1798827554301,
+  "signers": [{ "keyId": "founder" }],
+  "ref": "main",
+  "refMode": "tree",
+  "parents": ["<digest>"],
+  "sourceStages": ["<digest of the stage>"],
+  "approvalDigests": ["<digest of an approval>"],
+  "treeDigest": "<digest>",
+  "signatures": [{ "type": "ml-dsa-65", "sig": "<base64url>" }]
+}`;
+
+const pinJson = `{
+  "repoId": "bedstone:<digest>",
+  "checkpointVersion": 12,
+  "checkpointDigest": "<digest>",
+  "activePolicyDigest": "<digest>",
+  "refs": { "main": "<digest>" },
+  "durableCount": 47,
+  "durableOrderDigest": "sha256:<hex>",
+  "stateFingerprint": "sha256:<hex>"
+}`;
+---
+
+<GuideLayout
+  title="Schemas & Tool Catalog — Bedstone"
+  heading="Schemas & tool catalog"
+  description={`JSON Schemas for agents and tools: ${CATALOG_META.toolsCount} operations with their inputs and results, every signed artifact, and every error code.`}
+  currentPath="/schemas/"
+  toc={toc}
+>
+  <section class="guide-section" id="catalog-overview">
+    <h2>Catalog overview</h2>
+    <p>
+      The catalog describes each operation as a tool with an input and an output schema, ready for
+      MCP servers and agent frameworks. It ships in <code>@bedstone/core</code> and is published here
+      at the address in its <code>$id</code>.
+    </p>
+    <div class="guide-callout guide-callout-accent">
+      <strong>Download the catalog</strong>
+      <p>
+        <a href={CATALOG_META.path}>{fileName}</a>, version <code>{CATALOG_META.version}</code>:
+        {CATALOG_META.toolsCount} tools and {CATALOG_META.defsCount} shared definitions in JSON Schema
+        Draft 2020-12.
+      </p>
+    </div>
+    <CodeBlock label="Or import it" code={importCode} />
+    <ul>
+      <li><strong>Artifact kinds ({ARTIFACT_KINDS.length}):</strong> {ARTIFACT_KINDS.map((k, i) => (<>{i > 0 && ", "}<code>{k}</code></>))}</li>
+      <li><strong>Roles ({ROLES.length}):</strong> {ROLES.map((r, i) => (<>{i > 0 && ", "}<code>{r}</code></>))}</li>
+    </ul>
+    <p style="margin-top: 16px;">
+      Schemas describe shapes. Rules that need more than a shape are in the
+      <a href="/protocol/">protocol</a>, and <code>@bedstone/core</code> enforces them.
+    </p>
+  </section>
+
+  <section class="guide-section" id="tool-schemas">
+    <h2>All {TOOL_ENTRIES.length} tool contracts</h2>
+    <p>
+      The tools that write take one complete, signed artifact. An agent never hands its private key
+      to a tool.
+    </p>
+    <div class="guide-table-wrap">
+      <table class="guide-table">
+        <thead>
+          <tr>
+            <th>Tool</th>
+            <th>Required inputs</th>
+            <th>Description</th>
+          </tr>
+        </thead>
+        <tbody>
+          {TOOL_ENTRIES.map((tool) => (
+            <tr>
+              <td><code>{tool.name}</code></td>
+              <td>
+                <span class="wrap-code">
+                  {tool.requiredInputs.length === 0 && "None"}
+                  {tool.requiredInputs.map((req, idx) => (
+                    <>{idx > 0 && ", "}<code>{req}</code></>
+                  ))}
+                </span>
+              </td>
+              <td>{tool.description}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="guide-section" id="submission-result">
+    <h2>Submission results</h2>
+    <p>
+      Every tool that writes returns <code>#/$defs/SubmissionResult</code>. Only
+      <code>digest</code> is always there. A store that numbers its log adds the position and the
+      fingerprint after the write.
+    </p>
+    <CodeBlock label="$defs.SubmissionResult" code={submissionJson} />
+  </section>
+
+  <section class="guide-section" id="policy-shape">
+    <h2>Policy</h2>
+    <p>
+      Carried by the <code>inception</code> artifact and replaced as a whole by each
+      <code>policy</code> artifact. Only <code>keys</code> and <code>promotionQuorum</code> are
+      required. An unknown member is an error.
+    </p>
+    <CodeBlock label="$defs.Policy (example)" code={policyJson} />
+  </section>
+
+  <section class="guide-section" id="stage-promote-shape">
+    <h2>Stage and promote</h2>
+    <p>
+      <code>signers</code> names who signs and is part of the digest. <code>signatures</code> is not,
+      and has one entry for each signer in the same order.
+    </p>
+    <CodeBlock label="$defs.StageArtifact and $defs.PromoteArtifact (examples)" code={stagePromoteJson} />
+  </section>
+
+  <section class="guide-section" id="checkpoint-pin-shape">
+    <h2>Checkpoint pin</h2>
+    <p>
+      What a consumer keeps after it accepts a <a href="/protocol/#checkpoints">checkpoint</a>.
+      <code>bedstone verify --pin-file</code> reads and updates this file.
+    </p>
+    <CodeBlock label="$defs.CheckpointPin" code={pinJson} />
+  </section>
+
+  <section class="guide-section" id="error-codes">
+    <h2>Error codes</h2>
+    <p>
+      All {ERROR_ENTRIES.length} codes, in five classes. Only a <strong>protocol rejection</strong>
+      means that an artifact is invalid. The <code>message</code> of an error is for people and may
+      change.
+    </p>
+    <div class="guide-table-wrap">
+      <table class="guide-table">
+        <thead>
+          <tr>
+            <th>Code</th>
+            <th>Class</th>
+            <th>HTTP</th>
+            <th>Meaning</th>
+          </tr>
+        </thead>
+        <tbody>
+          {ERROR_ENTRIES.map(({ code, outcome, httpStatus, meaning }) => (
+            <tr>
+              <td><code>{code}</code></td>
+              <td>{outcome}</td>
+              <td>{httpStatus}</td>
+              <td>{meaning}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <div class="guide-next">
+    <a href="/security/">Next: Security &amp; threat model →</a>
+    <a href={CATALOG_META.path}>Download {fileName} →</a>
+    <a href="/protocol/">Back to protocol →</a>
+  </div>
+</GuideLayout>

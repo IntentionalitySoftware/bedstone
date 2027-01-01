@@ -1,4 +1,4 @@
-import toolsCatalogRaw from "../../public/schemas/tools-v0.json";
+import toolsCatalogRaw from "../../../packages/core/tools.json";
 
 export interface ToolCatalogEntry {
   readonly name: string;
@@ -16,7 +16,7 @@ interface RawTool {
   };
 }
 
-const raw = toolsCatalogRaw as {
+const raw = toolsCatalogRaw as unknown as {
   readonly $id: string;
   readonly $schema: string;
   readonly version: string;
@@ -30,6 +30,7 @@ export const CATALOG_META = {
   id: raw.$id,
   schema: raw.$schema,
   version: raw.version,
+  path: new URL(raw.$id).pathname,
   title: raw.title,
   description: raw.description,
   defsCount: Object.keys(raw.$defs).length,
@@ -47,9 +48,6 @@ export const TOOL_ENTRIES: readonly ToolCatalogEntry[] = raw.tools.map((tool) =>
     optionalInputs: allProps.filter((k) => !requiredSet.has(k)),
   };
 });
-
-export const ERROR_CODES: readonly string[] =
-  raw.$defs["BedstoneErrorCode"]?.enum ?? [];
 
 export const ARTIFACT_KINDS: readonly string[] =
   raw.$defs["ArtifactKind"]?.enum ?? [];

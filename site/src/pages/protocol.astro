@@ -1,408 +1,511 @@
 ---
 import GuideLayout from "../layouts/GuideLayout.astro";
 import CodeBlock from "../components/CodeBlock.astro";
+import { SPEC_URL } from "../lib/nav";
 
 const toc = [
-  { id: "dag-jcs", label: "Signed DAG & RFC 8785 JCS" },
-  { id: "artifact-kinds", label: "The 9 artifact kinds" },
-  { id: "signatures", label: "Ed25519 & WebAuthn ES256" },
-  { id: "verification-rules", label: "Verification rules (V0–V7)" },
-  { id: "delegation", label: "1-hop delegated issuers" },
-  { id: "emergency-revocation", label: "Monotonic emergency revocation" },
-  { id: "approval-gates", label: "Per-repo scoped approval gates" },
-  { id: "checkpoints", label: "GC-safe TUF checkpoints" },
-  { id: "ticket-chaining", label: "Optional ticket chaining" },
-  { id: "explain-conformance", label: "Deterministic explain & conformance/v0.2" },
+  { id: "log", label: "The signed log" },
+  { id: "artifact-kinds", label: "The nine artifact kinds" },
+  { id: "keys", label: "Keys & signatures" },
+  { id: "lifecycle", label: "Retiring algorithms" },
+  { id: "verification", label: "Verification" },
+  { id: "policy", label: "Policy & roles" },
+  { id: "content", label: "Trees, deltas & log refs" },
+  { id: "approval-gates", label: "Approvals & gates" },
+  { id: "integration", label: "Integrated stages" },
+  { id: "delegation", label: "Delegation" },
+  { id: "revocation", label: "Revocation" },
+  { id: "records", label: "Records" },
+  { id: "durability", label: "Permanent history" },
+  { id: "fingerprint", label: "State fingerprint" },
+  { id: "checkpoints", label: "Checkpoints" },
+  { id: "bundles", label: "Bundles & delta sync" },
+  { id: "explain", label: "Explain" },
 ];
 
-const delegationExample = `{
-  "format": 1,
-  "type": "delegation_cert",
-  "bedstone_id": "bedstone:<64-hex-inception-sha256>",
-  "issuer_id": "ci-issuer",
-  "policy_ref": "<active-policy-sha256>",
-  "delegate_id": "ephemeral-worker-42",
-  "delegate_algorithm": "ed25519",
-  "delegate_public_key": { "kty": "OKP", "crv": "Ed25519", "x": "<base64url-32B>" },
-  "allowed_kinds": ["stage", "note"],
-  "allowed_path_prefixes": ["services/billing/"],
-  "allowed_target_refs": ["main"],
-  "allowed_base_commits": ["<main-head-sha256>"],
-  "max_stage_ttl_ms": 3600000,
-  "issued_at": 1767052800000,
-  "not_before": 1767052800000,
-  "not_after": 1767056400000,
-  "issuer_signature": { "signer_id": "ci-issuer", "algorithm": "ed25519", "signature": "..." }
-}`;
-
-const checkpointExample = `{
-  "format": 1,
-  "type": "checkpoint",
-  "bedstone_id": "bedstone:<64-hex>",
-  "checkpoint_version": 12,
-  "prev_checkpoint_digest": "<checkpoint-v11-sha256>",
-  "signed_at": 1767056500000,
-  "policy_ref": "<active-policy-sha256>",
-  "active_policy_digest": "<active-policy-sha256>",
-  "refs": { "main": "<commit-sha256>", "policy": "<active-policy-sha256>" },
-  "permanent_non_branch_digest": "<log-ordered-sha256>",
-  "permanent_non_branch_count": 47,
+const stageExample = `{
+  "version": "0.3",
+  "kind": "stage",
+  "repoId": "bedstone:<digest of the inception artifact>",
+  "policyRef": "<digest of the active policy>",
+  "signedAt": 1798827553958,
+  "signers": [
+    { "keyId": "run-42", "delegation": "<digest of a delegation>" }
+  ],
+  "targetRef": "main",
+  "refMode": "tree",
+  "baseCommit": "<digest of the head of main>",
+  "treeDelta": {
+    "set": {
+      "prompts/triage.md": { "sha256": "<digest>", "size": 812, "mode": "100644" }
+    },
+    "remove": ["prompts/old.md"]
+  },
+  "treeDigest": "<digest of the complete tree>",
+  "summary": "Ask for a log citation before p0",
+  "ttlMs": 86400000,
   "signatures": [
-    { "signer_id": "witness-1", "algorithm": "ed25519", "signature": "..." }
+    { "type": "ml-dsa-65", "sig": "<base64url>" }
   ]
 }`;
+
+const keyTypesPolicy = `"allowedKeyTypes": [
+  "ml-dsa-65", "ecdsa-p384+ml-dsa-65", "webauthn-es256+ml-dsa-65"
+],
+"allowedKeyTypesByKind": {
+  "approval": ["webauthn-es256+ml-dsa-65"]
+}`;
+
+const policyExample = `{
+  "keys": {
+    "founder": {
+      "id": "founder",
+      "type": "ml-dsa-65",
+      "publicKey": "<base64url>",
+      "roles": ["promoter", "steward"]
+    },
+    "release-officer": {
+      "id": "release-officer",
+      "type": "webauthn-es256",
+      "publicKey": "<base64url>",
+      "companion": { "type": "ml-dsa-65", "publicKey": "<base64url>" },
+      "roles": ["approver"],
+      "approvalScopes": ["release"]
+    }
+  },
+  "promotionQuorum": { "k": 1, "distinctFromAuthor": true },
+  "policyQuorum": { "k": 1 },
+  "approvalGates": [
+    { "scope": "release", "k": 1, "refs": ["main"], "requireWebAuthn": true }
+  ],
+  "refModes": { "builds": "log" }
+}`;
+
+const delegationExample = `{
+  "kind": "delegation",
+  "issuerKeyId": "orchestrator",
+  "delegateKeyId": "run-42",
+  "delegateKey": { "type": "ml-dsa-65", "publicKey": "<base64url>" },
+  "allowedKinds": ["stage", "record"],
+  "allowedRefs": ["main"],
+  "allowedPathPrefixes": ["prompts"],
+  "allowedTopics": ["eval"],
+  "maxStageTtlMs": 86400000,
+  "notBefore": 1798827553958,
+  "expiresAt": 1798829353958,
+  "claims": { "job": "run-42" }
+}`;
+
+const recordExample = `{
+  "kind": "record",
+  "topic": "tag",
+  "series": "release/stable",
+  "prevRecordDigest": "<digest of the newest record in the series>",
+  "targetDigests": ["<digest of a promotion>"],
+  "payload": { "name": "2.4" }
+}`;
+
+const fingerprintExample = `{
+  "version": "0.3",
+  "repoId": "bedstone:<digest>",
+  "stateFingerprint": "sha256:<hex>",
+  "durableCount": 4,
+  "durableOrderDigest": "sha256:<hex>",
+  "governanceDigest": "sha256:<hex>",
+  "recordsDigest": "sha256:<hex>",
+  "refsDigest": "sha256:<hex>"
+}`;
+
+const bundleExample = `{"blobs":"all","fromSeq":0,"headStateFingerprint":"sha256:…","logId":"…","mode":"full","repoId":"bedstone:…","toSeq":4,"type":"bundle","version":"0.3"}
+{"digest":"…","manifest":{"kind":"inception", …},"seq":1,"type":"artifact"}
+{"digest":"…","manifest":{"kind":"policy", …},"seq":2,"type":"artifact"}
+{"bytes":"…","sha256":"…","size":50,"type":"blob"}
+{"atSeq":4,"checkpoint":{ … },"digest":"…","type":"checkpoint"}
+{"artifactCount":4,"blobCount":1,"checkpointCount":1,"toSeq":4,"type":"end"}`;
 ---
 
 <GuideLayout
   title="Protocol & Verification — Bedstone"
   heading="Protocol & verification"
-  description="Signed artifact DAG, RFC 8785 JCS canonicalization, 9 artifact kinds, Ed25519 and WebAuthn ES256 cryptography, V0–V7 verification rules, 1-hop delegation, scoped approval gates, and GC-safe TUF checkpoints."
+  description="How protocol 0.3 works: nine kinds of signed artifact in one log, post-quantum and hybrid keys, approval gates, delegation, revocation, and results that every implementation computes alike."
   currentPath="/protocol/"
   toc={toc}
 >
-  <section class="guide-section" id="dag-jcs">
-    <h2>Signed artifact DAG &amp; RFC 8785 JCS</h2>
+  <section class="guide-section" id="log">
+    <h2>The signed log</h2>
     <p>
-      Every Bedstone repository is an append-only directed acyclic graph (DAG) of JSON manifests
-      and content-addressed binary blobs. An artifact's unsigned payload is serialized with
-      <strong>RFC 8785 JSON Canonicalization Scheme (JCS)</strong>—lexicographically sorted keys,
-      no insignificant whitespace, and deterministic IEEE-754 number formatting—and hashed with
-      <code>SHA-256</code> to yield its immutable 64-hex <code>artifact_digest</code>.
+      A repository is an ordered log of signed JSON artifacts plus the files they name by SHA-256.
+      <strong>Validity lives in that log and not in the host.</strong> Whoever holds the log and the
+      repository ID can decide everything on this page without trusting the server it came from.
+    </p>
+    <ul>
+      <li><strong>One form:</strong> every artifact is canonical JSON (RFC 8785) with lowerCamelCase names and <code>"version": "0.3"</code>. Unknown and repeated members are errors.</li>
+      <li><strong>One name:</strong> an artifact is identified by the SHA-256 digest of everything in it except its signatures.</li>
+      <li><strong>One root:</strong> the digest of the first artifact is the repository ID, <code>bedstone:&lt;digest&gt;</code>.</li>
+    </ul>
+    <CodeBlock label="A stage that an agent signed under a delegation" code={stageExample} />
+    <p style="margin-top: 20px;">
+      <code>signers</code> is inside the digest. Nobody can add, drop, or reorder signers, or point a
+      signature at another delegation, without making a different artifact. Signature bytes are
+      outside, because signing twice gives different bytes.
     </p>
     <p>
-      The very first artifact is an <code>inception</code> manifest (which omits
-      <code>bedstone_id</code> and <code>parents</code>). Its SHA-256 digest permanently names the
-      repository: <code>bedstone:&lt;inception_digest&gt;</code>. Every subsequent artifact binds
-      that exact <code>bedstone_id</code>, its causal <code>parents</code>, and a governing
-      <code>policy_ref</code>.
+      This page explains the design. The <a href={SPEC_URL} target="_blank" rel="noreferrer">specification</a>
+      has the exact rules. Version 0.3 does not read repositories, bundles, keys, or tokens of 0.2.
     </p>
   </section>
 
   <section class="guide-section" id="artifact-kinds">
-    <h2>The 9 artifact kinds</h2>
-    <p>
-      Bedstone models files, repository authority, ephemeral proposals, and Fossil-style review
-      records inside one unified cryptographic DAG.
-    </p>
+    <h2>The nine artifact kinds</h2>
     <div class="guide-table-wrap">
       <table class="guide-table">
         <thead>
           <tr>
             <th>Kind</th>
-            <th>Advances ref?</th>
-            <th>GC-able?</th>
             <th>Purpose</th>
+            <th>Permanent</th>
           </tr>
         </thead>
         <tbody>
-          <tr>
-            <td><code>inception</code></td>
-            <td>Initializes <code>main</code> &amp; <code>policy</code></td>
-            <td>No</td>
-            <td>Root of trust establishing <code>bedstone:&lt;sha256&gt;</code>, <code>rp_id</code>, <code>allowed_origins</code>, and initial policy.</td>
-          </tr>
-          <tr>
-            <td><code>policy</code></td>
-            <td>Yes (protected ref, default <code>policy</code>)</td>
-            <td>No</td>
-            <td>Updates repository authority (signers, roles, quorums, delegation, emergency revocation, approval gates, checkpoint signers).</td>
-          </tr>
-          <tr>
-            <td><code>commit</code></td>
-            <td>Yes</td>
-            <td>No</td>
-            <td>Direct signed file-tree commit onto a ref (blocked when ref has active <code>approvalGates</code> or empty <code>commitRolesByRef</code>).</td>
-          </tr>
-          <tr>
-            <td><code>stage</code></td>
-            <td>No</td>
-            <td>Yes (unpromoted)</td>
-            <td>Ephemeral proposed file tree pinned to <code>base_commit</code> and <code>policy_ref</code> with optional <code>ttl_ms</code> and <code>target_ref</code>.</td>
-          </tr>
-          <tr>
-            <td><code>promote</code></td>
-            <td>Yes (CAS on head)</td>
-            <td>No</td>
-            <td>Promotes a verified <code>stage_digest</code> onto a committed ref, preserving the promoted stage permanently.</td>
-          </tr>
-          <tr>
-            <td><code>ticket_delta</code></td>
-            <td>No</td>
-            <td>No</td>
-            <td>Immutable review ticket event carrying status, structured fields, comments, linked digests, and optional <code>prev_ticket_delta</code>.</td>
-          </tr>
-          <tr>
-            <td><code>note</code></td>
-            <td>No</td>
-            <td>No</td>
-            <td>Timestamped technical note anchored to the DAG with optional <code>target_digests</code> and tags.</td>
-          </tr>
-          <tr>
-            <td><code>alert</code></td>
-            <td>No</td>
-            <td>No</td>
-            <td>Durable governance or security alert with severity, code, target digests, and optional <code>resolves_alert</code> pointer.</td>
-          </tr>
-          <tr>
-            <td><code>approval</code></td>
-            <td>No</td>
-            <td>No</td>
-            <td>Cryptographic <code>approved</code> or <code>rejected</code> sign-off over a <code>target_digest</code> with optional canonical <code>scope</code>.</td>
-          </tr>
+          <tr><td><code>inception</code></td><td>Creates the repository, its first policy, and the first tree of <code>main</code></td><td>Yes</td></tr>
+          <tr><td><code>policy</code></td><td>Replaces the rules: keys, roles, quorums, gates, and ref modes</td><td>Yes</td></tr>
+          <tr><td><code>commit</code></td><td>Puts content on a ref directly, where the policy allows it</td><td>Yes</td></tr>
+          <tr><td><code>stage</code></td><td>Proposes content for one ref and changes nothing</td><td>Once it lands or a record pins it</td></tr>
+          <tr><td><code>approval</code></td><td>Approves or rejects one stage, for a scope or for none</td><td>With its stage</td></tr>
+          <tr><td><code>promote</code></td><td>Lands a stage on its ref</td><td>Yes</td></tr>
+          <tr><td><code>delegation</code></td><td>Lets another key sign stages or records, within bounds and for a limited time</td><td>Yes</td></tr>
+          <tr><td><code>revocation</code></td><td>Revokes keys and delegations for good</td><td>Yes</td></tr>
+          <tr><td><code>record</code></td><td>States something about artifacts or anything else</td><td>Yes, unless <code>ephemeral</code></td></tr>
         </tbody>
       </table>
     </div>
   </section>
 
-  <section class="guide-section" id="signatures">
-    <h2>Ed25519 &amp; WebAuthn ES256 cryptography</h2>
-    <p>
-      Bedstone uses standard WebCrypto (<code>crypto.subtle</code>) across Node 24+, Bun, Cloudflare
-      <code>workerd</code>, and browsers, supporting three signature modes:
+  <section class="guide-section" id="keys">
+    <h2>Keys and signatures</h2>
+    <div class="guide-table-wrap">
+      <table class="guide-table">
+        <thead>
+          <tr>
+            <th>Type</th>
+            <th>Algorithm</th>
+            <th>Alone, under NIST guidance</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>ml-dsa-65</code></td><td>ML-DSA-65 (FIPS 204), post-quantum. The default.</td><td>Acceptable</td></tr>
+          <tr><td><code>ecdsa-p384</code></td><td>ECDSA on P-384 with SHA-384</td><td>Acceptable through 2028, then deprecated. Planned to end after 2032.</td></tr>
+          <tr><td><code>ecdsa-p256</code></td><td>ECDSA on P-256 with SHA-256</td><td>Deprecated. No new signatures after 2027.</td></tr>
+          <tr><td><code>ed25519</code></td><td>Ed25519 (RFC 8032)</td><td>Deprecated. No new signatures after 2027.</td></tr>
+          <tr><td><code>webauthn-es256</code></td><td>Passkey assertion on P-256</td><td>Deprecated. No new signatures after 2027.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p style="margin-top: 20px;">
+      The last column follows the NIST transition schedule as revised on December 30, 2026. It is
+      guidance and not a protocol rule, so check it against current NIST publications. Verifying old
+      signatures stays fine.
     </p>
     <ul>
-      <li>
-        <strong><code>ed25519</code>:</strong> Accepts JWK (<code>kty: "OKP", crv: "Ed25519"</code>),
-        raw 32-byte base64url, or canonical DER SPKI keys. Small-order RFC 8032 torsion points and
-        non-canonical SPKI encodings are rejected fail-closed with <code>InvalidManifest</code> so
-        OpenSSL and BoringSSL never disagree on validity.
-      </li>
-      <li>
-        <strong><code>webauthn-es256</code>:</strong> Verifies ECDSA P-256 WebAuthn assertions
-        (strict ASN.1 DER signatures only; raw IEEE P1363 signatures are rejected with
-        <code>InvalidManifest</code>) bound to the repository's <code>rp_id</code>,
-        <code>allowed_origins</code>, and exact <code>artifact_digest</code> challenge. Always
-        enforces <code>UP = 1</code> and <code>UV = 1</code> (user presence &amp; biometric/PIN user
-        verification; otherwise <code>UserVerificationRequired</code>), and enforces
-        <code>BE = 0</code> (non-synced hardware-bound key; otherwise
-        <code>DeviceBoundKeyRequired</code>) whenever repo policy or a gate sets
-        <code>deviceBoundOnly: true</code>.
-      </li>
-      <li>
-        <strong><code>delegated-ed25519</code>:</strong> Carries an inline signed 1-hop
-        <code>DelegationCertificate</code> alongside the delegate's Ed25519 signature over the
-        artifact digest.
-      </li>
+      <li><strong>Hybrid keys</strong> pair any classical type with an ML-DSA-65 <code>companion</code>. It is one key with one seat in a quorum, and both signatures must verify. This is how passkeys and hardware keys get post-quantum protection.</li>
+      <li><strong>One encoding for each type.</strong> Keys and signatures have exact lengths, and points must be on the curve. Small-order Ed25519 keys and signatures are rejected. These checks run before any library sees the bytes, because libraries disagree about them.</li>
+      <li><strong>Passkeys</strong> must show user presence and user verification, sign the artifact's digest as their challenge, and come from an allowed origin. A policy can change the list with <code>allowedOrigins</code>.</li>
+      <li><strong>Unsupported is not invalid.</strong> A runtime without an algorithm reports <code>UnsupportedAlgorithm</code>, never a failed signature.</li>
     </ul>
   </section>
 
-  <section class="guide-section" id="verification-rules">
-    <h2>Verification rules (V0–V7)</h2>
+  <section class="guide-section" id="lifecycle">
+    <h2>Retiring algorithms</h2>
     <p>
-      Every write and every offline bundle replay enforces the same deterministic verification
-      pipeline, returning typed <code>BedstoneError</code> codes on any violation:
+      Validity never depends on a calendar date. A repository retires a key type with its policy.
+      <code>allowedKeyTypes</code> sets what may sign at all, and <code>allowedKeyTypesByKind</code>
+      narrows it for one kind:
+    </p>
+    <CodeBlock label="Policy: post-quantum only, and hybrid passkeys for approvals" code={keyTypesPolicy} />
+    <p style="margin-top: 20px;">
+      This governs new artifacts. Everything signed before stays valid under the policy of its time.
+    </p>
+  </section>
+
+  <section class="guide-section" id="verification">
+    <h2>Verification</h2>
+    <p>
+      Each artifact is checked against the state that the ones before it produced. The order of the
+      checks is fixed, and the first failure decides the error code, so every implementation reports
+      the same one.
     </p>
     <dl class="guide-role-list">
       <div>
-        <dt>V0 — Inception root of trust</dt>
+        <dt>1. The artifact alone</dt>
+        <dd>Size, strict JSON, canonical form, schema, key and signature encodings, and digests.</dd>
+      </div>
+      <div>
+        <dt>2. Placement and signatures</dt>
         <dd>
-          The first artifact must be a valid <code>inception</code> manifest whose SHA-256 digest
-          matches <code>expectedBedstoneId</code> (if pinned). No subsequent artifact may use kind
-          <code>inception</code>.
+          Not a duplicate, in the right repository, and signed under the policy in force now. Then
+          each signer: registered, not revoked, in its time window, of an allowed type, and with a
+          valid signature.
         </dd>
       </div>
       <div>
-        <dt>V1 — Single active policy lineage</dt>
+        <dt>3. Repository state</dt>
         <dd>
-          Every <code>policy</code> artifact must descend from <code>activePolicyDigest</code>.
-          Committed branch writes (<code>policy</code>, <code>commit</code>, <code>promote</code>)
-          are authorized against the repository-wide active policy, preventing revoked keys from
-          forking a pre-revocation parent onto another ref.
+          References exist and are older, heads match, roles and quorums suffice, gates are met, and
+          files have the right digests.
         </dd>
       </div>
       <div>
-        <dt>V2 — No self-authorization</dt>
+        <dt>Offline and live</dt>
         <dd>
-          A <code>policy</code> update is authorized strictly by its parent policy. It cannot rely
-          on any key it adds, unrevokes, or elevates into <code>policyQuorum</code>,
-          <code>emergencyRevocation</code>, <code>approvalGateExecutorRoles</code>, or
-          <code>checkpointPolicy</code> (<code>SelfAuthorization</code>).
-        </dd>
-      </div>
-      <div>
-        <dt>V3 — Cryptographic binding</dt>
-        <dd>
-          Signatures bind <code>bedstone_id</code>, <code>kind</code>, <code>ref</code>,
-          <code>parents</code>, <code>policy_ref</code>, <code>tree_digest</code>, and
-          <code>target_digest</code>, preventing cross-repo, cross-ref, and wrong-parent replay
-          (<code>BindingMismatch</code>).
-        </dd>
-      </div>
-      <div>
-        <dt>V4 — Key windows, revocation &amp; causality</dt>
-        <dd>
-          Checks <code>[notBefore, notAfter]</code> and <code>revoked</code>/<code>revokedAt</code>
-          in the governing policy (against <code>artifact.signed_at</code> in offline mode and also
-          host clock in live mode), plus causal monotonicity (<code>promote.signed_at &gt;=
-          stage.signed_at</code>).
-        </dd>
-      </div>
-      <div>
-        <dt>V5 — WebAuthn assertions</dt>
-        <dd>
-          Validates <code>rpIdHash</code>, origin allowlist, challenge digest binding,
-          <code>UP = 1</code>, <code>UV = 1</code>, and <code>BE = 0</code> when
-          <code>deviceBoundOnly: true</code>.
-        </dd>
-      </div>
-      <div>
-        <dt>V6 — Quorums, path rules &amp; approval gates</dt>
-        <dd>
-          Enforces <code>k</code> distinct signer IDs and canonical key fingerprints,
-          <code>pathRules</code>, <code>commitRolesByRef</code>, <code>distinctFromAuthor</code>,
-          and all matching <code>approvalGates</code> (<code>QuorumNotMet</code>).
-        </dd>
-      </div>
-      <div>
-        <dt>V7 — Deterministic projection integrity</dt>
-        <dd>
-          Replaying the verified artifact log reproduces refs, trees, stages, tickets, notes,
-          alerts, approvals, and active policy identically; any divergence in a claimed or cached
-          SQLite projection fails closed with <code>CorruptProjection</code>.
+          Replaying history never reads a clock, so a log that verifies once verifies forever. A host
+          adds five checks of the current time to each <em>new</em> artifact. They can only make it
+          refuse more.
         </dd>
       </div>
     </dl>
+    <p style="margin-top: 20px;">
+      A <code>policy</code> artifact is verified under the policy it replaces, so it cannot authorize
+      itself. An artifact signed under an older policy fails with <code>PolicyRefStale</code>: read
+      the policy again and sign again.
+    </p>
   </section>
 
-  <section class="guide-section" id="delegation">
-    <h2>1-hop delegated issuers (<code>delegated-ed25519</code>)</h2>
+  <section class="guide-section" id="policy">
+    <h2>Policy and roles</h2>
     <p>
-      To let short-lived CI workers or automated agents propose changes without mutating repository
-      policy for every key rotation, a policy signer may be granted an explicit
-      <code>delegation: DelegationAuthority</code> block.
+      The policy lists the keys and says what each may do. It lives outside every ref, so no file
+      change can touch it.
     </p>
-    <ul>
-      <li>Strictly <strong>1-hop</strong>: nested delegation is rejected.</li>
-      <li>Restricted exclusively to <code>stage</code>, <code>ticket_delta</code>, <code>note</code>, and <code>alert</code>—delegates can never <code>promote</code>, <code>commit</code>, <code>approve</code>, or update <code>policy</code>.</li>
-      <li>Cannot impersonate an existing registered signer ID (<code>BindingMismatch</code>) or widen the issuer's <code>[notBefore, notAfter]</code> validity window (<code>KeyExpired</code>).</li>
-      <li>Monotonically attenuated against issuer bounds: <code>allowedKinds</code>, <code>maxTtlMs</code>, <code>allowedPathPrefixes</code>, <code>allowedTargetRefs</code>, optional <code>allowedBaseCommits</code>, and optional <code>maxStageTtlMs</code>.</li>
-      <li>Delegated <code>alert</code> artifacts cannot resolve alerts authored by other signers.</li>
-    </ul>
-    <CodeBlock label="DelegationCertificate (1-hop attenuated)" code={delegationExample} />
+    <CodeBlock label="A policy" code={policyExample} />
+    <div class="guide-table-wrap">
+      <table class="guide-table">
+        <thead>
+          <tr>
+            <th>To sign</th>
+            <th>A key needs</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>policy</code>, <code>promote</code></td><td>A role of <code>policyQuorum</code> or <code>promotionQuorum</code>, <code>promoter</code> by default. Enough keys must sign together.</td></tr>
+          <tr><td><code>commit</code></td><td>A role in <code>commitRolesByRef</code>. By default a promotion role on <code>main</code> and other protected refs. Never on a ref with a gate.</td></tr>
+          <tr><td><code>stage</code></td><td><code>stage</code>, <code>contributor</code>, <code>steward</code>, or <code>promoter</code></td></tr>
+          <tr><td><code>approval</code></td><td><code>approver</code> or <code>promoter</code></td></tr>
+          <tr><td><code>record</code></td><td><code>contributor</code>, <code>steward</code>, <code>promoter</code>, or <code>observer</code></td></tr>
+          <tr><td><code>delegation</code></td><td><code>steward</code> or <code>promoter</code></td></tr>
+          <tr><td><code>revocation</code></td><td>The policy quorum, an emergency quorum, or being the issuer of the delegation</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p style="margin-top: 20px;">
+      <code>kindRoles</code> and <code>topicRoles</code> change the roles for everyday kinds, and
+      <code>pathRules</code> restricts who may land changes under a path. A policy that could never
+      be replaced, or whose gates could never be met, is rejected.
+    </p>
   </section>
 
-  <section class="guide-section" id="emergency-revocation">
-    <h2>Monotonic <code>emergencyRevocation</code></h2>
+  <section class="guide-section" id="content">
+    <h2>Trees, deltas, and log refs</h2>
     <p>
-      Configuring <code>policy.emergencyRevocation: &#123; k, roles &#125;</code> lets designated
-      responders publish a low-ceremony revocation policy artifact without assembling the full
-      <code>policyQuorum</code>.
+      A <strong>tree</strong> ref is a sequence of complete file trees. <code>main</code> always is
+      one. A stage or commit can write its tree in full or as a <code>treeDelta</code> with only the
+      changed paths, which keeps frequent changes to large trees small. In both forms
+      <code>treeDigest</code> covers the whole tree, so what is approved is always one exact tree.
     </p>
     <p>
-      Emergency revocations must be <strong>strictly monotonic</strong>: the new policy may only
-      set <code>revoked: true</code> on one or more existing signers (no other field edits). Built-in
-      anti-lockout guards reject any emergency revocation that targets a <code>policyQuorum</code>
-      or <code>promotionQuorum</code> role holder, or that would drop eligible active signers below
-      <code>gate.k</code> for any configured <code>approvalGate</code> or below
-      <code>checkpointPolicy.k</code> for <code>checkpointPolicy</code>.
+      A <strong>log</strong> ref is an append-only list of entries, for event streams and results.
+      Only the policy can declare one. Its stages never go stale, and one promotion can append up to
+      64 of them. The mode of a ref, <code>refMode</code>, never changes once it is set.
+    </p>
+    <p>
+      A promotion lands exactly what its stage proposed. On a tree ref the stage must be based on the
+      current head. Each stage lands once, and not after <code>signedAt + ttlMs</code>.
     </p>
   </section>
 
   <section class="guide-section" id="approval-gates">
-    <h2>Per-repo scoped <code>approvalGates</code></h2>
+    <h2>Approvals and gates</h2>
     <p>
-      <code>policy.approvalGates</code> enforce multi-discipline cryptographic sign-off before a
-      stage can promote onto a matching ref (for example, requiring distinct approvals for scopes
-      <code>security</code> and <code>release</code>):
+      An approval is one decision by one key about one stage. A gate asks for <code>k</code> of them
+      in a scope, such as <code>security</code>, before a stage may land on a ref.
     </p>
     <ul>
-      <li><strong>No bypass:</strong> Direct <code>commit</code> artifacts are blocked on gated refs, and gated promotions must be fast-forward onto the ref head.</li>
-      <li><strong>Log-order (<code>seq</code>) latest-decision-wins:</strong> Each signer's effective decision (<code>approved</code> vs. <code>rejected</code>) for a <code>(stage, scope)</code> is ordered strictly by append-only artifact log sequence—immune to backdated <code>signed_at</code> timestamps or clock skew.</li>
-      <li><strong>Hardware floor:</strong> Repo-wide <code>policy.deviceBoundOnly: true</code> acts as an unbypassable floor across every gate, requiring <code>webauthn-es256</code> with <code>UV = 1</code> and <code>BE = 0</code>.</li>
-      <li><strong><code>distinctFromAuthor</code>:</strong> Excludes both the stage author (including delegated keys) and the delegating issuer from counting toward approval quorum.</li>
-      <li><strong>Executor separation:</strong> Once all gates pass, one signer holding a role in <code>approvalGateExecutorRoles</code> (or signers who meet <code>promotionQuorum</code>) can submit the fast-forward <code>promote</code> referencing explicit <code>approval_digests</code>.</li>
+      <li><strong>By path:</strong> with <code>pathPrefixes</code>, a gate applies only to stages that change a file under them. The ref still takes no direct commits.</li>
+      <li><strong>By key:</strong> a gate can require a passkey (<code>requireWebAuthn</code>), or one that cannot be synced (<code>deviceBoundOnly</code>).</li>
+      <li><strong>By person:</strong> with <code>distinctFromAuthor</code>, no author of the stage counts. For a delegated stage, both the delegate and the issuer are authors.</li>
+      <li><strong>Latest decision wins:</strong> decisions are ordered by <code>signedAt</code> and then by digest, never by arrival. Two copies of a log that received them in a different order agree.</li>
+      <li><strong>Rejections hold:</strong> a rejection blocks an unmet gate until the same key approves, other keys meet the gate, or the key loses its say. It does not lapse with time, and re-registering the key under another name or type does not lift it.</li>
+    </ul>
+    <p style="margin-top: 16px;">
+      An approval can target only a stage. To attest to something that already landed, add a
+      <a href="#records">record</a>.
+    </p>
+  </section>
+
+  <section class="guide-section" id="integration">
+    <h2>Integrated stages</h2>
+    <p>
+      Parallel stages are merged into a new stage whose <code>sourceStages</code> names them. It is
+      reviewed and promoted like any other. The verifier does not judge the merge: people approve
+      the resulting tree.
+    </p>
+    <ul>
+      <li>Every author of a source stage is an author of the result, and so is whoever integrated it.</li>
+      <li>If a key that signed any source stage is revoked, the result can no longer land.</li>
+      <li><code>blame</code> follows the sources back to the stage that introduced each file.</li>
     </ul>
   </section>
 
-  <section class="guide-section" id="stage-lifetime">
-    <h2>Stage expiry, single use &amp; ungated rejections</h2>
+  <section class="guide-section" id="delegation">
+    <h2>Delegation</h2>
+    <p>
+      A <code>delegation</code> gives a short-lived key a bounded right to sign, without a policy
+      change for every job:
+    </p>
+    <CodeBlock label="The body of a delegation" code={delegationExample} />
     <ul>
-      <li><strong>Portable expiry:</strong> A stage with <code>ttl_ms</code> expires at <code>stage.signed_at + stage.ttl_ms</code>. A <code>promote</code> signed at or after that time fails with <code>BindingMismatch</code>, offline and live.</li>
-      <li><strong>Host expiry:</strong> Cloudflare hosts garbage-collect unpromoted stages at <code>min(signed_at, ingested_at) + ttl_ms</code>, so an author cannot extend a stage's life with a future <code>signed_at</code>. This only decides when the host frees storage. Verification and <code>explain</code> use the portable rule.</li>
-      <li><strong>Single use:</strong> Each stage can be promoted once. A second <code>promote</code> of the same <code>stage_digest</code> fails with <code>BindingMismatch</code>, even onto another ref.</li>
-      <li><strong>Rejections without a gate:</strong> When no approval gate applies, an unscoped rejection blocks promotion (<code>QuorumNotMet</code>) if its signer holds both a promotion role and an approval role. Scoped rejections are ignored, and each signer's latest decision in log order wins. The block lifts once no rejection is active or <code>promotionQuorum.k</code> such signers approve.</li>
+      <li>Only <code>stage</code> and <code>record</code> can be delegated. Approving, promoting, and changing the policy cannot.</li>
+      <li>A delegate cannot delegate further, and its key cannot be a passkey.</li>
+      <li>It can never do more than its issuer may do at the moment of use. Narrowing the issuer's role narrows every delegate at once.</li>
+      <li><code>targetDigests</code> can limit it to exact artifacts, and <code>claims</code> carries your own labels into <code>blame</code> and <code>explain</code>.</li>
     </ul>
+  </section>
+
+  <section class="guide-section" id="revocation">
+    <h2>Revocation</h2>
+    <p>
+      A <code>revocation</code> applies to everything after its position in the log. Backdating an
+      artifact does not help a thief, and history signed before stays valid.
+    </p>
+    <ul>
+      <li><strong>It binds the key and not its name.</strong> The same public key cannot come back under another ID or type.</li>
+      <li><strong>It is permanent.</strong> To restore someone's access, register a new key.</li>
+      <li><strong>It cascades.</strong> Every delegation that the key issued ends with it.</li>
+      <li><strong>It stops what is pending.</strong> A stage signed by the key can no longer land, and neither can one that integrates it.</li>
+      <li><strong>It can be fast.</strong> An <code>emergencyRevocation</code> quorum may revoke operational keys, but never those that govern the repository. A revocation that would make a quorum or gate impossible to meet is refused.</li>
+    </ul>
+  </section>
+
+  <section class="guide-section" id="records">
+    <h2>Records</h2>
+    <p>
+      A <code>record</code> is a signed statement with a <code>topic</code> and a JSON
+      <code>payload</code>. Bedstone never interprets either. Notes, alerts, tags, corrections, and
+      receipts are all records.
+    </p>
+    <CodeBlock label="The body of a record that moves a tag" code={recordExample} />
+    <ul>
+      <li><strong>Series:</strong> records with the same topic and <code>series</code> form one linear chain. Each names the one before it, so two writers cannot both extend it, and "the latest" is always one record.</li>
+      <li><strong>Ephemeral:</strong> with <code>"ephemeral": true</code>, a record about an open stage shares its fate. It becomes permanent if the stage lands and is collected with it otherwise.</li>
+      <li><strong>Pinning:</strong> an ordinary record that targets an open stage makes that stage permanent. That needs a role in <code>pinRoles</code>.</li>
+      <li><strong>Other repositories:</strong> <code>externalTargets</code> names artifacts elsewhere. Like <code>forkedFrom</code> on an inception, it is a signed claim that core never resolves.</li>
+    </ul>
+  </section>
+
+  <section class="guide-section" id="durability">
+    <h2>Permanent history and cleanup</h2>
+    <p>
+      Committed history is never edited or dropped. The only things a host may discard are stages
+      that never landed and that nothing permanent refers to, together with the approvals and
+      ephemeral records on them.
+    </p>
+    <p>
+      Discarding them changes no conclusion about anything that stays, and no fingerprint at any
+      position. Two hosts with different cleanup schedules still agree.
+    </p>
+  </section>
+
+  <section class="guide-section" id="fingerprint">
+    <h2>State fingerprint</h2>
+    <p>
+      One hash identifies the permanent state and the order in which it came about. Two copies with
+      the same <code>stateFingerprint</code> hold the same permanent history.
+    </p>
+    <CodeBlock label="bedstone fingerprint --json (the fingerprint member)" code={fingerprintExample} />
+    <p style="margin-top: 20px;">
+      The parts say what kind of thing changed. A new <code>governanceDigest</code> means that
+      authority may have changed, and a new <code>refsDigest</code> that a ref moved. Open stages,
+      signature bytes, positions, and host settings are not in it.
+    </p>
   </section>
 
   <section class="guide-section" id="checkpoints">
-    <h2>GC-safe TUF checkpoints &amp; extension-proof pins</h2>
+    <h2>Checkpoints</h2>
     <p>
-      A signed artifact DAG prevents forged artifacts, but an adversarial host could still omit
-      recent commits or roll a consumer back to an older snapshot. When
-      <code>policy.checkpointPolicy</code> is configured, permanent writes advance a strictly
-      monotonic TUF-style <code>SignedCheckpoint</code>:
+      A checkpoint is a statement about the whole state, signed by keys that the policy names in
+      <code>checkpointPolicy</code>. It carries a version that grows by one, the digest of the
+      checkpoint before it, every head, and the fingerprint.
     </p>
-    <CodeBlock label="SignedCheckpoint" code={checkpointExample} />
-    <ul>
-      <li>
-        <strong>GC-safe commitment:</strong> <code>permanent_non_branch_digest</code> hashes every
-        <code>ticket_delta</code>, <code>note</code>, <code>alert</code>, and <code>approval</code>
-        in append-only log sequence order, deliberately excluding GC-able unpromoted
-        <code>stage</code> artifacts. Running <code>gcStages()</code> never decrements
-        <code>checkpoint_version</code> or invalidates prior checkpoints.
-      </li>
-      <li>
-        <strong>Extension-proof <code>PinnedCheckpoint</code>:</strong> Local clients persist a
-        7-field pin (<code>bedstoneId</code>, <code>checkpointVersion</code>,
-        <code>checkpointDigest</code>, <code>activePolicyDigest</code>, <code>refs</code>,
-        <code>permanentNonBranchCount</code>, <code>permanentNonBranchDigest</code>). During offline
-        verification, <code>verifyStateExtendsPin</code> cryptographically proves policy ancestry,
-        ref ancestry, and ordered prefix extension of the permanent non-branch log—rejecting rollback,
-        ref deletion, truncation, reordering, or same-version equivocation.
-      </li>
-    </ul>
-  </section>
-
-  <section class="guide-section" id="ticket-chaining">
-    <h2>Optional <code>prev_ticket_delta</code> chaining</h2>
     <p>
-      Fossil-style <code>ticket_delta</code> artifacts optionally include
-      <code>prev_ticket_delta: &lt;sha256&gt;</code> pointing to the immediately preceding delta for
-      the same <code>ticket_id</code>. When used, mid-thread omission fails offline verification
-      with <code>BindingMismatch</code>, and concurrent unchained updates in live mode fail CAS with
-      <code>HeadMismatch</code>.
+      A consumer that pins the last checkpoint it accepted detects a rollback, a removed or reordered
+      artifact, and two different histories with the same version. Who holds the checkpoint keys
+      decides what this protects against, as <a href="/security/#checkpoint-boundary">Security</a>
+      explains.
     </p>
   </section>
 
-  <section class="guide-section" id="explain-conformance">
-    <h2>Deterministic <code>explain</code> &amp; <code>conformance/v0.2/</code></h2>
+  <section class="guide-section" id="bundles">
+    <h2>Bundles and delta sync</h2>
     <p>
-      Bedstone is designed for <strong>independent implementability</strong>: two separate
-      implementations (TypeScript, Rust, Go, etc.) given identical repository history, protocol
-      version, trust anchors, verification mode, and evaluation inputs must reach identical
-      conclusions on artifact validity, identity/delegation boundaries, active policy, gate
-      readiness, repository state, and <code>explain</code> results.
+      A bundle is a repository in one NDJSON file: a header, artifacts in order, files, checkpoints,
+      and an end record that reveals truncation.
     </p>
-    <ul>
-      <li>
-        <strong>Portable <code>explainArtifact</code> (<code>schemaVersion: 1</code>):</strong>
-        Evaluates open stages against the snapshot's active policy at an explicit
-        <code>asOfMs</code> timestamp and evaluates historical promotions against the policy active
-        at promotion sequence—without wall clocks, network calls, or host-only telemetry. Host
-        capacity refusals (<code>413</code>/<code>429</code>/<code>507</code>) and observer
-        telemetry stay strictly outside signed history, bundles, checkpoints, and portable
-        <code>explain</code>.
-      </li>
-      <li>
-        <strong>Language-agnostic conformance suite (<code>conformance/v0.2/</code>):</strong>
-        Ships <strong>83 normative vectors</strong> across <strong>53 static NDJSON fixtures</strong>
-        covering <code>verify</code> (37), <code>gates</code> (11), <code>explain</code> (29),
-        <code>checkpoint</code> (4), and enriched <code>promote_error</code> (2), verified on every
-        CI run via <code>pnpm test:conformance</code> across Node 24+ and Bun, and by the independent
-        Rust verifier.
-      </li>
-      <li>
-        <strong>Independent Rust verifier (<a href="https://github.com/IntentionalitySoftware/bedstone/tree/main/reference/rust-verifier"><code>reference/rust-verifier/</code></a>):</strong>
-        Implements verification, gates, checkpoints, and <code>explain</code> without sharing any
-        code with <code>@bedstone/core</code>, and passes all 83 vectors. It verifies and explains
-        repositories; it does not sign, store, or serve them.
-      </li>
-    </ul>
+    <CodeBlock label="Shape of a bundle (shortened)" code={bundleExample} />
+    <p style="margin-top: 20px;">
+      A <strong>delta</strong> bundle holds what follows a cursor <code>(logId, seq)</code>. It also
+      brings earlier open stages that the new artifacts depend on, with every decision about them, so
+      a replica that had discarded them reaches the same conclusions. It applies as a whole or not at
+      all.
+    </p>
+    <div class="guide-callout">
+      <strong>A bundle proves validity, not completeness</strong>
+      <p>
+        An exporter can leave out an artifact that nothing else refers to. Results therefore include
+        <code>attestedThroughSeq</code>: how far a checkpoint or a trusted fingerprint shows that
+        nothing is missing.
+      </p>
+    </div>
+  </section>
+
+  <section class="guide-section" id="explain">
+    <h2>Explain</h2>
+    <p>
+      <code>explain</code> answers what an artifact is, what it changed, and where it stands, as one
+      JSON value with <code>schemaVersion: 2</code>. The time is an input, so the result can be
+      reproduced. An open stage has one of seven statuses:
+    </p>
+    <div class="guide-table-wrap">
+      <table class="guide-table">
+        <thead>
+          <tr>
+            <th>Status</th>
+            <th>Meaning</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>ready_to_promote</code></td><td>Every gate that applies is met</td></tr>
+          <tr><td><code>awaiting_approval</code></td><td>At least one gate is not met. <code>nextActions</code> names the scopes.</td></tr>
+          <tr><td><code>rejected</code></td><td>A rejection blocks it</td></tr>
+          <tr><td><code>head_advanced</code></td><td>The ref has moved since. Integrate the stage or propose it again.</td></tr>
+          <tr><td><code>superseded</code></td><td>Another stage with the same base landed</td></tr>
+          <tr><td><code>integrated</code></td><td>It landed as part of an integrated stage</td></tr>
+          <tr><td><code>expired</code></td><td>Its lifetime is over</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p style="margin-top: 20px;">
+      The status covers the head, the lifetime, and the gates. It does not look at revocation: a stage
+      whose author was revoked can still read <code>ready_to_promote</code>, and promoting it fails
+      with <code>KeyRevoked</code>.
+    </p>
+    <p style="margin-top: 20px;">
+      For a promotion, <code>explain</code> reports the gates as they were met at that time. Nothing
+      logged later changes that answer.
+    </p>
   </section>
 
   <div class="guide-next">
     <a href="/architecture/">Next: Storage &amp; HTTP API →</a>
-    <a href="/schemas/">View manifest schemas →</a>
-    <a href="/security/">Read threat model →</a>
+    <a href="/schemas/">Schemas &amp; error codes →</a>
+    <a href="/conformance/">Conformance &amp; testing →</a>
   </div>
 </GuideLayout>

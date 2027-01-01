@@ -3,432 +3,406 @@ import GuideLayout from "../layouts/GuideLayout.astro";
 import CodeBlock from "../components/CodeBlock.astro";
 
 const toc = [
-  { id: "core-design", label: "@bedstone/core runtime" },
-  { id: "bedstone-do", label: "BedstoneDO SQLite + R2" },
-  { id: "incremental-tx", label: "Incremental verification & tx seam" },
-  { id: "capability-tokens", label: "bst1 capability tokens" },
-  { id: "resource-budgets", label: "Resource budgets & 4-band hysteresis" },
-  { id: "observer-telemetry", label: "Observer telemetry (proposal_activity)" },
-  { id: "outbox", label: "Claim-Check outbox" },
-  { id: "http-api", label: "HTTP API reference" },
-  { id: "partial-hydration", label: "Partial hydration & streaming" },
+  { id: "packages", label: "Four packages" },
+  { id: "hosts", label: "What a host stores" },
+  { id: "write-path", label: "How a write is accepted" },
+  { id: "http-api", label: "HTTP API" },
+  { id: "partial-hydration", label: "Reading part of a repository" },
+  { id: "sync", label: "Syncing a replica" },
+  { id: "caching", label: "ETags & caching" },
+  { id: "access-tokens", label: "Access tokens" },
+  { id: "resource-budgets", label: "Budgets & refusals" },
+  { id: "events", label: "Events" },
+  { id: "operations", label: "Operations" },
 ];
 
-const tokenSnippet = `import { issueCapabilityTokenHs256, verifyCapabilityToken } from "@bedstone/cloudflare/tokens";
-
-const issued = await issueCapabilityTokenHs256(
+const routes = [
   {
-    bedstoneId: "bedstone:<64-hex>",
-    scopes: ["read", "stage"],
-    keyId: "builder",
-    ttlMs: 15_000, // No 60s minimum floor
+    title: "Write",
+    rows: [
+      ["POST /inception", "promote", "Create the repository from a signed inception artifact"],
+      ["POST /artifacts", "by kind", "Append one signed artifact"],
+      ["PUT /blobs", "stage, record, or promote", "Upload the bytes of one file. Uploads work before the repository exists."],
+    ],
   },
-  env.BEDSTONE_TOKEN_HMAC_SECRET,
-);
-// Returns compact bst1.hs256.<payload>.<sig> bearer token
-// (or use issueCapabilityTokenEd25519 for asymmetric Ed25519 tokens)`;
+  {
+    title: "Artifacts and files",
+    rows: [
+      ["GET /artifacts/:digest", "read", "One artifact, as { seq, digest, manifest }"],
+      ["GET /blobs/:sha256", "read", "The bytes of one blob"],
+      ["GET /files", "read", "Files of a tree, by ref or digest: prefix, inline, limit, cursor"],
+      ["GET /files/*path", "read", "The bytes of one file, by ref or digest"],
+      ["GET /log", "read", "Entries of a log ref: ref, start, end"],
+    ],
+  },
+  {
+    title: "State and history",
+    rows: [
+      ["GET /fingerprint", "read", "{ fingerprint, logId, atSeq }, now or at an earlier position with atSeq"],
+      ["GET /state", "read", "Permanent state: refs, active policy, series, fingerprint"],
+      ["GET /refs", "read", "{ activePolicyDigest, refs }"],
+      ["GET /stages", "read", "Stages that have not landed: targetRef, authorKeyId, delegation, status, afterSeq, includeManifest"],
+      ["GET /stages/:digest/gates", "read", "Approval gates of one stage, at asOfMs"],
+      ["GET /timeline", "read", "Artifacts in log order: ref, kind, topic, series, authorKeyId, targetDigest, externalTarget, sinceSeq, beforeSeq, order"],
+      ["GET /diff", "read", "Files that differ between from and to. With content=true, what changed inside them."],
+      ["GET /blame", "read", "Who introduced a path, or the entries from start to end"],
+      ["GET /explain", "read", "What an artifact is and where it stands, by digest or ref"],
+      ["GET /search", "read", "Full-text search: q, ref or digest, pathPrefix, kinds, limit"],
+    ],
+  },
+  {
+    title: "Sync",
+    rows: [
+      ["GET /bundle", "read", "A full bundle, or with sinceSeq, logId, and baseStateFingerprint a delta"],
+      ["GET /checkpoint", "read", "The latest signed checkpoint"],
+      ["GET /checkpoints", "read", "Checkpoints after afterVersion, oldest first"],
+    ],
+  },
+  {
+    title: "Operations",
+    rows: [
+      ["GET /health", "none", "Whether the host runs, and which key types it can verify"],
+      ["GET /resources", "read", "Capabilities, budgets in force, and usage"],
+      ["GET /telemetry", "telemetry", "Counters of reads, writes, and refusals by time window"],
+      ["GET /repos", "read", "Repositories that the caller may read, on a host with several"],
+      ["POST /tokens", "admin", "Issue an access token for this repository"],
+      ["POST /gc-stages", "admin", "Collect expired stages now"],
+      ["POST /verify-and-rebuild", "admin", "Verify the log and rebuild everything derived from it"],
+      ["POST /erase", "admin", "Remove the repository from this host for good"],
+    ],
+  },
+] as const;
 
-const telemetrySnippet = `# Read bounded 15-minute proposal activity using a dedicated telemetry-scoped token
-curl -H "Authorization: Bearer $TELEMETRY_TOKEN" \\
-  "https://your-worker.example/repos/my-repo/telemetry/proposal-activity?windowSeconds=900&limit=20"`;
+const partialHydration = String.raw`AUTH="Authorization: Bearer $BEDSTONE_TOKEN"
 
-const partialHydration = `# 1. Tiny metadata bootstrap (567 B typical) with ETag/304
-curl -H "Authorization: Bearer $TOKEN" \
-  https://your-worker.example/repos/my-repo/refs
+# A page of files under one prefix, with contents up to 64 KiB each (base64url)
+curl -sS -H "$AUTH" "$REPO_URL/files?ref=main&prefix=config&inline=65536"
 
-# 2. Prefix-filtered batch hydration with inline content (up to 4 MiB/page)
-curl -H "Authorization: Bearer $TOKEN" \
-  "https://your-worker.example/repos/my-repo/files?ref=main&prefix=config/&inline=true&limit=256"
+# Stages that still need an approval
+curl -sS -H "$AUTH" "$REPO_URL/stages?targetRef=main&status=awaiting_approval"
 
-# 3. Check scoped approval gate readiness before promotion
-curl -H "Authorization: Bearer $TOKEN" \
-  https://your-worker.example/repos/my-repo/stages/<stage_digest>/gates?ref=main
+# The newest records on a topic
+curl -sS -H "$AUTH" "$REPO_URL/timeline?topic=eval&order=desc&limit=20"`;
 
-# 4. Stream deterministic NDJSON bundle in O(1) isolate RAM
-curl -H "Authorization: Bearer $TOKEN" \
-  https://your-worker.example/repos/my-repo/bundle -o repo.ndjson`;
+const syncCode = String.raw`# Where is the host?
+curl -sS -H "$AUTH" "$REPO_URL/fingerprint"
+
+# Everything after position 120, for a replica whose state has this fingerprint
+curl -sS -H "$AUTH" -G "$REPO_URL/bundle" \
+  -d sinceSeq=120 -d logId="$LOG_ID" \
+  --data-urlencode baseStateFingerprint="$FINGERPRINT" > delta.ndjson`;
+
+const tokenSnippet = `import { issueTokenHs256 } from "@bedstone/cloudflare/tokens";
+
+const now = Date.now();
+const token = await issueTokenHs256(
+  {
+    repoKey: "my-repo",
+    subject: "agent-run-42", // for your logs
+    scopes: ["read", "stage"],
+    refs: ["main"],
+    pathPrefixes: ["prompts"],
+    issuedAt: now,
+    expiresAt: now + 1_800_000,
+  },
+  secret,
+);`;
+
+const eventCode = `{
+  "repoKey": "my-repo",
+  "logId": "c7bb976e81d6ee0119be76feb0666ad7",
+  "seq": 121,
+  "kind": "promote",
+  "digest": "<64 hex characters>",
+  "changedRefs": ["main"],
+  "stateFingerprint": "sha256:<64 hex characters>"
+}`;
 ---
 
 <GuideLayout
   title="Storage & HTTP API — Bedstone"
   heading="Storage & HTTP API"
-  description="Architecture of @bedstone/core (0 runtime dependencies across Node 24, Bun, and workerd) and @bedstone/cloudflare (BedstoneDO SQLite + FTS5 + R2, incremental V0–V6 verification, bst1 tokens, Claim-Check outbox, and partial-hydration HTTP API)."
+  description="How a Bedstone host stores a repository, accepts writes, and serves it. The Cloudflare and Rivet hosts share one HTTP API, one token model, and one set of budgets."
   currentPath="/architecture/"
   toc={toc}
 >
-  <section class="guide-section" id="core-design">
-    <h2><code>@bedstone/core</code> — zero-dependency runtime</h2>
-    <p>
-      <code>@bedstone/core</code> has <strong>zero external runtime dependencies</strong> and uses
-      only standard WebCrypto (<code>crypto.subtle</code>), <code>TextEncoder</code>, and
-      <code>ReadableStream</code>. Every verification routine, JCS serializer, deterministic tree
-      diff, and NDJSON bundle codec produces byte-for-byte identical outputs across
-      <strong>Node 24+</strong>, <strong>Bun 1.4+</strong>, <strong>Cloudflare
-      <code>workerd</code></strong>, and modern browsers.
-    </p>
-    <ul>
-      <li><strong>Explicit results:</strong> Expected verification and validation failures return typed <code>Result&lt;T, BedstoneError&gt;</code> values rather than thrown exceptions.</li>
-      <li><strong>Plain-object ports:</strong> Side effects are injected through minimal interfaces (<code>clock</code>, <code>blobs</code>, <code>crypto</code>, <code>events</code>) so storage adapters stay small and testable.</li>
-    </ul>
-  </section>
-
-  <section class="guide-section" id="bedstone-do">
-    <h2><code>BedstoneDO</code> — SQLite + FTS5 + R2 spillover</h2>
-    <p>
-      <code>@bedstone/cloudflare</code> runs one SQLite-backed Cloudflare Durable Object
-      (<code>BedstoneDO</code>) per repository, routing requests at
-      <code>/repos/:repoKey/&lt;endpoint&gt;</code>. Storage splits cleanly into authoritative state
-      and rebuildable projections:
-    </p>
+  <section class="guide-section" id="packages">
+    <h2>Four packages</h2>
     <div class="guide-grid">
       <div class="guide-card">
-        <h3>Authoritative tables</h3>
+        <h3>@bedstone/core</h3>
+        <p>The protocol: sign, verify, explain, and sync. No dependencies, no I/O, no clock. <a href="/core/">Library guide</a></p>
+      </div>
+      <div class="guide-card">
+        <h3>@bedstone/cloudflare</h3>
+        <p>A host on Cloudflare Workers: one SQLite Durable Object for each repository, large files in R2. <a href="/deploy/">Deploy guide</a></p>
+      </div>
+      <div class="guide-card">
+        <h3>@bedstone/rivet</h3>
+        <p>The same host on Rivet Actors, with typed actions and realtime events. <a href="/deploy/rivet/">Deploy guide</a></p>
+      </div>
+      <div class="guide-card">
+        <h3>@bedstone/cli</h3>
+        <p>The <code>bedstone</code> command for local repositories, both hosts, and offline verification. <a href="/cli/">Reference</a></p>
+      </div>
+    </div>
+    <p style="margin-top: 20px;">
+      A host adds storage, access control, and availability. It adds no authority: what it says about
+      a repository can be recomputed from an exported bundle. The exceptions are search results and
+      the status of the host itself.
+    </p>
+  </section>
+
+  <section class="guide-section" id="hosts">
+    <h2>What a host stores</h2>
+    <div class="guide-grid">
+      <div class="guide-card">
+        <h3>The log and its files</h3>
         <p>
-          <code>artifacts</code> (append-only log ordered by monotonic <code>seq</code>) and
-          <code>inline_blobs</code> for payloads <code>&lt;= 256 KiB</code> by default (configurable
-          <code>4 KiB</code>–<code>1 MiB</code> via <code>inlineBlobMaxBytes</code>). Larger blobs
-          spill over to R2 at
-          <code>blobs/&lt;bedstone_id&gt;/&lt;sha256&gt;</code> with fail-closed SHA-256 verification
-          on every read.
+          Artifacts in order, byte for byte, each with a position <code>seq</code>. Files are stored
+          once by SHA-256: up to 256 KiB in SQLite, larger ones in R2 or your blob store.
         </p>
       </div>
       <div class="guide-card">
-        <h3>Rebuildable derived projections</h3>
+        <h3>Everything derived</h3>
         <p>
-          <code>refs</code>, <code>files</code>, <code>stages</code>, <code>tickets</code>,
-          <code>notes</code>, <code>alerts</code>, <code>approvals</code>,
-          <code>policy_state</code>, <code>gc_stage_tombstones</code>, and
-          <code>search_fts</code> (SQLite FTS5 indexing inline blobs full-text and R2 spillover blobs
-          by path + metadata).
+          Refs, open stages, decisions, series, fingerprints, and the full-text index. These can be
+          thrown away and rebuilt from the log.
         </p>
       </div>
     </div>
-    <p>
-      Calling <code>POST /verify-and-rebuild</code> replays the entire authoritative log and blobs
-      through <code>@bedstone/core</code>, reports any derived-table drift, and atomically rebuilds
-      every derived table and FTS5 index inside one SQLite transaction.
+    <p style="margin-top: 20px;">
+      <code>seq</code> and the <code>logId</code> that names the numbering are host metadata. They
+      are not signed, and no validity rule depends on their values.
     </p>
   </section>
 
-  <section class="guide-section" id="incremental-tx">
-    <h2>Incremental verification, write complexity &amp; async/sync seam</h2>
-    <p>
-      Cloudflare Durable Object SQLite transactions (<code>ctx.storage.transactionSync</code>) are
-      synchronous, while WebCrypto and R2 I/O are asynchronous. <code>BedstoneDO</code> enforces a
-      strict two-phase seam on every write:
-    </p>
+  <section class="guide-section" id="write-path">
+    <h2>How a write is accepted</h2>
     <ol>
-      <li>
-        <strong>Async phase (outside SQLite tx):</strong> Verify the <code>bst1</code> capability
-        token, verify uploaded blob SHA-256 digests, fetch referenced R2 blobs, and run
-        <code>verifyArtifactIncremental()</code> from <code>@bedstone/core</code> (100% of V0–V6
-        rules backed by indexed SQLite lookups and a bounded committed-blob verification cache).
-      </li>
-      <li>
-        <strong>Sync commit phase (inside <code>transactionSync</code>):</strong> Re-check CAS head
-        and active policy head atomically, insert into <code>artifacts</code>, update derived
-        projections + FTS5, advance <code>SignedCheckpoint</code> (when host 1-of-1 checkpoint
-        signing is configured), and insert the Claim-Check outbox row in the exact same transaction.
-      </li>
+      <li><strong>Authenticate.</strong> The access token is checked before anything is hashed or verified.</li>
+      <li><strong>Check budgets.</strong> A request that is too large or too frequent is refused here.</li>
+      <li><strong>Verify.</strong> The artifact is checked against the log with the host's clock, including its files. The <a href="/protocol/#verification">check order</a> is part of the protocol.</li>
+      <li><strong>Commit.</strong> The artifact, the derived tables, the new fingerprint, and the event are written in one transaction.</li>
+      <li><strong>Checkpoint.</strong> A host with checkpoint keys signs the new state, at most once per <code>checkpointIntervalMs</code>.</li>
     </ol>
-    <div class="guide-callout">
-      <strong>Write complexity scope (verified in <code>workerd</code> at 0 / 1,000 / 10,000 prior permanent non-branch artifacts)</strong>
-      <p>
-        Incremental V0–V6 DAG verification, <code>stage</code> writes, and non-checkpointed
-        <code>promote</code> writes are <strong>O(1)</strong> in history length (<code>stage</code>:
-        2–3 ms <code>workerd</code> p50; non-checkpointed <code>promote</code>: 63 SQLite rows read
-        via O(1) <code>search_fts_keys</code> rowid cleanup, 3.0 ms p50 across 0–10,000 prior
-        permanent non-branch artifacts). When <strong>host 1-of-1 checkpoint signing is
-        active</strong>, permanent writes (<code>promote</code>, <code>policy</code>,
-        <code>commit</code>, <code>note</code>, <code>approval</code>, <code>alert</code>,
-        <code>ticket_delta</code>) are <strong>O(N)</strong> in prior permanent non-branch
-        artifacts because v1 checkpoints hash the ordered JCS array of all N permanent non-branch
-        digests (4.0 ms @ 0, 6.0 ms @ 1k, 30.0 ms @ 10k <code>workerd</code> p50).
-      </p>
-    </div>
-    <p>
-      Alarm-driven <code>gcStages()</code> uses an indexed O(1)
-      <code>stages(status, protected_count, expires_at)</code> alarm query, removes only
-      unpromoted stages that are expired, superseded, canonically rejected, or have no TTL and a
-      revoked author, plus unreferenced inline/R2 blobs, expired
-      delivered outbox rows, and expired telemetry windows—freeing heavy rows before recording
-      compact replay tombstones in <code>gc_stage_tombstones</code> so cleanup remains
-      <code>SQLITE_FULL</code>-safe while keeping promoted stages, checkpoints, and undelivered
-      outbox events permanently intact.
-    </p>
-  </section>
-
-  <section class="guide-section" id="capability-tokens">
-    <h2><code>bst1</code> capability tokens</h2>
-    <p>
-      <code>@bedstone/cloudflare/tokens</code> issues compact short-lived bearer tokens signed with
-      <code>hs256</code> or <code>ed25519</code>. Tokens have <strong>no 60-second TTL floor</strong>,
-      bind a single <code>bedstoneId</code>, <code>keyId</code>, and explicit scopes
-      (<code>read</code>, <code>stage</code>, <code>append</code>, <code>promote</code>,
-      <code>telemetry</code>), and accept
-      explicit algorithm allowlists to prevent cross-algorithm confusion.
-    </p>
-    <CodeBlock label="@bedstone/cloudflare/tokens" code={tokenSnippet} />
-    <p>
-      When tokens are required, the Worker verifies the bearer token before it opens a Durable
-      Object, so unauthenticated requests cannot create repository databases. The Durable Object
-      still checks repository binding and scope. The Worker uses the token bindings by default. If
-      your Durable Object calls <code>setTokenVerifierConfig()</code> with other keys, pass the same
-      config as <code>createBedstoneWorker(&#123; tokenVerifier &#125;)</code>, or the Worker refuses
-      their tokens. <code>tokenVerifier: null</code> only checks that a token is present and leaves
-      verification to the Durable Object; set <code>BEDSTONE_REQUIRE_TOKENS</code> to
-      <code>"true"</code> with it.
+    <p style="margin-top: 16px;">
+      A successful submission returns
+      <code>&#123; digest, seq, logId, stateFingerprint &#125;</code>. The digest identifies the
+      artifact everywhere. The rest is the position to continue from.
     </p>
     <div class="guide-callout">
-      <strong>Network admission vs. artifact signatures</strong>
+      <strong>Containment is never held up</strong>
       <p>
-        Capability tokens govern network admission and rate-limit isolation at the Worker boundary.
-        Even if a <code>promote</code>-scoped bearer token leaks, the attacker still cannot forge
-        V0–V6 artifact signatures or bypass active policy quorums.
+        A revocation or a policy change is never refused for a rate or a quota, and goes ahead of
+        other waiting writes. Otherwise an attacker could flood the host to delay losing a key.
       </p>
     </div>
-  </section>
-
-  <section class="guide-section" id="resource-budgets">
-    <h2>Configurable resource budgets &amp; 4-band hysteresis</h2>
-    <p>
-      <code>@bedstone/cloudflare</code> enforces configurable <code>BedstoneResourceLimits</code>
-      (via <code>BEDSTONE_RESOURCE_LIMITS</code>, <code>createBedstoneWorker(&#123; resourceLimits &#125;)</code>,
-      or <code>setResourceLimits()</code>) strictly at the host layer so busy repositories stay
-      healthy without altering offline verification, signed bundles, checkpoints, or portable
-      <code>explain</code>.
-    </p>
-    <ul>
-      <li>
-        <strong>Fail-closed configuration:</strong> <code>BEDSTONE_RESOURCE_LIMITS</code> is a JSON
-        object. Invalid JSON, an unknown key, or a value of the wrong type makes every
-        <code>/repos/*</code> request return <code>500</code> with a message naming the problem,
-        instead of running on defaults you did not choose.
-      </li>
-      <li>
-        <strong>Typed host capacity refusals:</strong> Oversized bodies, manifests, SQLite rows, or
-        trees fail with <code>413 PayloadTooLarge</code>; Worker <code>BEDSTONE_RATE_LIMITER</code>,
-        in-flight concurrency, and per-repository / verified-signer / verified-issuer sliding-window
-        limits fail with <code>429 RateLimited</code> (with <code>retryAfterMs</code> &amp;
-        <code>Retry-After</code>); storage pressure, open-stage caps, R2 upload/orphan caps, and
-        outbox backpressure fail with <code>507 CapacityExceeded</code> (<code>408</code> for a
-        stalled request body, <code>503</code> for an R2 outage). Host capacity refusals
-        carry <code>retryable</code> and <code>nextAction</code>, leave zero signed artifacts or
-        outbox events, and remain strictly distinct from protocol errors like
-        <code>HeadMismatch</code> or <code>QuorumNotMet</code>.
-      </li>
-      <li>
-        <strong>4-band storage utilization hysteresis:</strong> Evaluated against an operating
-        budget below the provider ceiling (default 8 GB decimal Paid / 800 MB Free preset) with an
-        explicit <code>recoveryReserveBytes</code> carve-out and persisted across DO restarts:
-        <code>normal</code> (&lt; 70% / resume &lt; 65%), <code>elevated</code> (70–85% / resume
-        &lt; 80%: warns and schedules bounded cleanup), <code>constrained</code> (85–95% / resume
-        &lt; 90%: pauses speculative <code>stage</code> and <code>PUT /blobs</code>), and
-        <code>critical</code> (&gt;= 95%: pauses discretionary writes while preserving room for
-        <code>approval</code>, <code>promote</code>, emergency revocation, and cleanup).
-      </li>
-    </ul>
-  </section>
-
-  <section class="guide-section" id="observer-telemetry">
-    <h2>Separately authorized observer telemetry (<code>proposal_activity</code>)</h2>
-    <p>
-      <code>GET /telemetry/proposal-activity</code> (and DO RPC <code>getProposalActivity()</code> /
-      <code>purgeTelemetry()</code>) exposes bounded, expiring time-bucket aggregates strictly
-      outside signed history, NDJSON bundles, checkpoints, derived projections, and portable
-      <code>explain</code>. Changing or purging telemetry leaves verified bundles, checkpoints,
-      <code>explainArtifact()</code>, and <code>POST /verify-and-rebuild</code> 100% unchanged.
-    </p>
-    <ul>
-      <li>
-        <strong>Separate <code>telemetry</code> scope:</strong> Standard <code>read</code>,
-        <code>stage</code>, <code>append</code>, and <code>promote</code> tokens receive
-        <code>403 InsufficientRole</code> on <code>/telemetry/proposal-activity</code>; a
-        <code>telemetry</code>-only token can inspect <code>/telemetry/proposal-activity</code> and
-        <code>/resources</code> while receiving <code>403</code> on <code>/files</code>,
-        <code>/bundle</code>, <code>/blobs</code>, and write routes.
-      </li>
-      <li>
-        <strong>Bounded cost &amp; clean separation:</strong> Fixed time windows
-        (<code>telemetryWindowSeconds</code> default 900s, <code>maxTelemetryWindows</code> default
-        96) cap distinct signer, issuer, and proposal-group cardinality per window and set
-        <code>partial: true</code> on overflow or critical-band pressure. Exact file proposals group
-        by <code>(targetRef, baseCommit, policyDigest, treeDigest)</code> without ever transferring
-        approvals across stage digests or storing raw manifests, file bodies, private comments, or
-        keys. Unauthenticated rejections increment <code>preAuthRefusals</code> separately from
-        <code>verifiedSubmissions</code>, <code>distinctSigners</code>, <code>distinctIssuers</code>,
-        and <code>exactRetries</code>.
-      </li>
-      <li>
-        <strong>Optional deduplicated threshold hook:</strong> <code>BedstoneDO</code> supports an
-        optional <code>onTelemetryThreshold</code> callback rate-limited per window independently of
-        accepting writes—never writing into <code>event_outbox</code> or signed history.
-      </li>
-    </ul>
-    <CodeBlock label="Observer telemetry endpoint" code={telemetrySnippet} />
-  </section>
-
-  <section class="guide-section" id="outbox">
-    <h2>Transactional Claim-Check outbox</h2>
-    <p>
-      Every accepted artifact writes a lightweight <code>ClaimCheckEvent</code> row into
-      <code>event_outbox</code> inside the same SQLite transaction—carrying <code>bedstoneId</code>,
-      <code>seq</code>, <code>digest</code>, <code>kind</code>, <code>ref</code>,
-      <code>actorKeyId</code>, optional <code>delegation</code> attribution
-      (<code>issuerId</code>, <code>delegateId</code>, <code>certDigest</code>), and
-      <code>occurredAt</code>.
-    </p>
-    <p>
-      Outbox rows drain idempotently via a Cloudflare Queue binding (<code>BEDSTONE_EVENTS</code>)
-      or a pluggable host callback, dead-lettering after 5 failed attempts
-      (<code>DEFAULT_OUTBOX_MAX_ATTEMPTS</code>) and inspectable via cursor-paginated
-      <code>GET /outbox</code>.
-    </p>
   </section>
 
   <section class="guide-section" id="http-api">
-    <h2>HTTP API reference</h2>
+    <h2>HTTP API</h2>
     <p>
-      All repository endpoints are served under <code>/repos/:repoKey/&lt;endpoint&gt;</code>
-      (with <code>GET /health</code> at the Worker root). JSON write bodies are bounded at 16 MiB
-      and raw <code>PUT /blobs</code> uploads at 32 MiB.
+      Routes are relative to one repository, which is <code>/repos/&lt;name&gt;</code> on the
+      Cloudflare host. <code>GET /health</code> and <code>GET /repos</code> are at the root.
+      Responses are <code>&#123; "ok": true, "value": … &#125;</code> or
+      <code>&#123; "ok": false, "error": … &#125;</code>, except for file bytes and bundles.
+    </p>
+    {routes.map(({ title, rows }) => (
+      <>
+        <h3>{title}</h3>
+        <div class="guide-table-wrap" style="margin-top: 0;">
+          <table class="guide-table">
+            <thead>
+              <tr>
+                <th>Route</th>
+                <th>Scope</th>
+                <th>Purpose</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map(([route, scope, purpose]) => (
+                <tr>
+                  <td><code>{route}</code></td>
+                  <td>{scope}</td>
+                  <td>{purpose}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </>
+    ))}
+    <p style="margin-top: 20px;">
+      A subject is passed as exactly one of <code>digest</code> and <code>ref</code>. An unknown or
+      repeated parameter is an error and is never ignored. <code>POST /tokens</code> and
+      <code>GET /search</code> are optional for a host, and <code>GET /resources</code> says whether
+      they exist.
+    </p>
+  </section>
+
+  <section class="guide-section" id="partial-hydration">
+    <h2>Reading part of a repository</h2>
+    <p>
+      A service rarely needs the whole tree. Ask for one path prefix and include the contents:
+    </p>
+    <CodeBlock label="Targeted reads" code={partialHydration} />
+    <ul>
+      <li>A page holds up to 256 files with contents, or 1,000 without. <code>nextCursor</code> is present when more follow.</li>
+      <li>If <code>main</code> moves between two pages, the second answers <code>CursorStale</code>. For a stable listing, read the first page by <code>ref</code> and the rest by the <code>digest</code> it returned.</li>
+      <li>Search covers files stored in the database. <code>partial: true</code> says that some file in the tree could not be searched.</li>
+    </ul>
+  </section>
+
+  <section class="guide-section" id="sync">
+    <h2>Syncing a replica</h2>
+    <p>
+      A replica verifies everything itself and then needs the host only for what is new. The CLI does
+      this with <a href="/cli/#hosts"><code>bedstone sync</code></a>, and the library with
+      <a href="/core/#sync"><code>applyDelta</code></a>. Underneath are two requests:
+    </p>
+    <CodeBlock label="Fetch a delta" code={syncCode} />
+    <p style="margin-top: 20px;">
+      If the host's history up to that position is not the replica's, the answer is
+      <code>CursorStale</code>. Add <code>checkpointsAfter</code> with your pinned version to receive
+      the chain of checkpoints since then, and <code>blobs=none</code> to fetch files separately.
+    </p>
+  </section>
+
+  <section class="guide-section" id="caching">
+    <h2>ETags and caching</h2>
+    <div class="guide-table-wrap">
+      <table class="guide-table">
+        <thead>
+          <tr>
+            <th>Response</th>
+            <th>ETag</th>
+            <th>Cache</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>Artifacts, blobs, and files by digest</td><td>The digest</td><td>Immutable for a year, private</td></tr>
+          <tr><td><code>/files</code> by ref</td><td>The artifact that the ref points at</td><td>Revalidate</td></tr>
+          <tr><td><code>/files/*path</code> by ref</td><td>The SHA-256 of the file</td><td>Revalidate</td></tr>
+          <tr><td><code>/state</code></td><td>The state fingerprint</td><td>Revalidate</td></tr>
+          <tr><td><code>/fingerprint</code></td><td>Fingerprint, <code>logId</code>, and position</td><td>Revalidate</td></tr>
+          <tr><td>Everything else</td><td>None</td><td>Not stored</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p style="margin-top: 20px;">
+      To learn whether there is anything new, poll <code>GET /fingerprint</code> with
+      <code>If-None-Match</code>. Its ETag also changes when a new stage arrives, which the
+      fingerprint alone does not show. The host checks the token before it answers 304.
+    </p>
+  </section>
+
+  <section class="guide-section" id="access-tokens">
+    <h2>Access tokens</h2>
+    <p>
+      A token says who may use the host. It never stands in for a signature, so a leaked token cannot
+      forge an approval or move <code>main</code>. Each token is for one repository and has a fixed
+      lifetime.
     </p>
     <div class="guide-table-wrap">
       <table class="guide-table">
         <thead>
           <tr>
-            <th>Method &amp; Path</th>
             <th>Scope</th>
-            <th>Caching / Notes</th>
+            <th>Allows</th>
           </tr>
         </thead>
         <tbody>
-          <tr>
-            <td><code>POST /inception</code></td>
-            <td><code>promote</code></td>
-            <td>Initializes the repository with its root <code>inception</code> artifact and optional base64url blob map.</td>
-          </tr>
-          <tr>
-            <td><code>POST /artifacts</code></td>
-            <td><code>stage</code>, <code>append</code>, <code>promote</code></td>
-            <td>Submits any signed artifact; enforces live host clock window &amp; active policy head.</td>
-          </tr>
-          <tr>
-            <td><code>PUT /blobs</code></td>
-            <td><code>stage</code>, <code>append</code>, <code>promote</code></td>
-            <td>Pre-uploads raw binary blobs (inline &lt;= 256 KiB default, configurable 4 KiB–1 MiB; larger to R2) with optional <code>?sha256=</code> check.</td>
-          </tr>
-          <tr>
-            <td><code>GET /blobs/:sha256</code></td>
-            <td><code>read</code></td>
-            <td>Content-addressed raw bytes; <code>ETag</code> / <code>304</code> + <code>private, immutable</code> cache header.</td>
-          </tr>
-          <tr>
-            <td><code>GET /refs</code></td>
-            <td><code>read</code></td>
-            <td>Compact refs, active policy digest, and projection counts; <code>ETag</code> / <code>304</code>.</td>
-          </tr>
-          <tr>
-            <td><code>GET /files</code></td>
-            <td><code>read</code></td>
-            <td>Prefix-filtered file listing (<code>?ref=&amp;prefix=&amp;inline=true&amp;limit=&amp;cursor=</code>; up to 256 inline files / 4 MiB or 1,000 metadata entries).</td>
-          </tr>
-          <tr>
-            <td><code>GET /files/:path</code></td>
-            <td><code>read</code></td>
-            <td>Single file bytes or <code>?meta=true</code> JSON; fast-path <code>ETag</code> / <code>304</code> before reading R2.</td>
-          </tr>
-          <tr>
-            <td><code>GET /history</code></td>
-            <td><code>read</code></td>
-            <td>Paginated DAG history filtered by <code>ref</code>, <code>kind</code>, <code>limit</code>, <code>cursor</code>, <code>reverse</code>.</td>
-          </tr>
-          <tr>
-            <td><code>GET /diff</code></td>
-            <td><code>read</code></td>
-            <td>Deterministic tree diff between any two refs, commits, or stage digests (<code>?from=&amp;to=</code>).</td>
-          </tr>
-          <tr>
-            <td><code>GET /search</code></td>
-            <td><code>read</code></td>
-            <td>SQLite FTS5 search across files, tickets, notes, and alerts (<code>?q=&amp;kind=&amp;ref=&amp;limit=</code>).</td>
-          </tr>
-          <tr>
-            <td><code>GET /stages/:digest/gates</code></td>
-            <td><code>read</code></td>
-            <td>Evaluates scoped <code>approvalGates</code> readiness (<code>ready</code>, <code>missingScopes</code>, per-gate approvals/rejections).</td>
-          </tr>
-          <tr>
-            <td><code>GET /checkpoint</code></td>
-            <td><code>read</code></td>
-            <td>Latest monotonic <code>SignedCheckpoint</code> with <code>ETag</code> / <code>304</code> (404 if unset or multi-signer external witness quorum).</td>
-          </tr>
-          <tr>
-            <td><code>GET /bundle</code></td>
-            <td><code>read</code></td>
-            <td>Streaming canonical NDJSON bundle with <code>x-bedstone-bundle-sha256</code> in O(1) isolate RAM.</td>
-          </tr>
-          <tr>
-            <td><code>GET /state</code></td>
-            <td><code>read</code></td>
-            <td>Full verified state snapshot (pass <code>?includeTrees=false</code> to omit heavy file maps).</td>
-          </tr>
-          <tr>
-            <td><code>POST /verify-and-rebuild</code></td>
-            <td><code>promote</code></td>
-            <td>Full async log + blob verification and atomic derived projection / FTS5 rebuild.</td>
-          </tr>
-          <tr>
-            <td><code>POST /gc-stages</code></td>
-            <td><code>promote</code></td>
-            <td>Triggers immediate stage garbage collection using the DO's authoritative clock.</td>
-          </tr>
-          <tr>
-            <td><code>GET /outbox</code>, <code>POST /drain-outbox</code></td>
-            <td><code>read</code>, <code>promote</code></td>
-            <td>Inspect cursor-paginated pending Claim-Check events or trigger manual queue drain.</td>
-          </tr>
-          <tr>
-            <td><code>GET /resources</code> / <code>GET /health</code></td>
-            <td><code>read</code> | <code>telemetry</code></td>
-            <td>Live DO SQLite size, operating budget, hysteresis <code>capacityBand</code>, open stages, outbox &amp; tombstone counts.</td>
-          </tr>
-          <tr>
-            <td><code>GET</code> / <code>DELETE /telemetry/proposal-activity</code></td>
-            <td><code>telemetry</code></td>
-            <td>Bounded <code>proposal_activity</code> time-bucket aggregate (<code>?windowSeconds=&amp;sinceMs=&amp;limit=</code>) or full telemetry purge.</td>
-          </tr>
+          <tr><td><code>read</code></td><td>Every <code>GET</code> route except <code>/telemetry</code></td></tr>
+          <tr><td><code>stage</code></td><td>Submitting a <code>stage</code></td></tr>
+          <tr><td><code>approve</code></td><td>Submitting an <code>approval</code></td></tr>
+          <tr><td><code>record</code></td><td>Submitting a <code>record</code></td></tr>
+          <tr><td><code>promote</code></td><td>Submitting any other kind: <code>inception</code>, <code>policy</code>, <code>commit</code>, <code>promote</code>, <code>delegation</code>, <code>revocation</code></td></tr>
+          <tr><td><code>telemetry</code></td><td><code>GET /telemetry</code></td></tr>
+          <tr><td><code>admin</code></td><td>Collecting, rebuilding, issuing tokens, and erasing. It can neither read nor submit.</td></tr>
         </tbody>
       </table>
     </div>
+    <p style="margin-top: 20px;">
+      No scope contains another. A tool that reads and stages needs both. <code>refs</code> and
+      <code>pathPrefixes</code> confine a token further, and the host refuses whatever it cannot tell
+      to be inside them.
+    </p>
+    <CodeBlock label="A token for one agent run" code={tokenSnippet} />
+    <p style="margin-top: 20px;">
+      <code>issueTokenEd25519</code> signs with a private key instead, and the host then needs only
+      the public key. On Rivet, <code>createToken</code> covers both. To create a repository, a token
+      must name it by <code>repoKey</code>, because the ID does not exist yet.
+      <code>POST /tokens</code> never issues an <code>admin</code> token.
+    </p>
   </section>
 
-  <section class="guide-section" id="partial-hydration">
-    <h2>Partial hydration &amp; streaming NDJSON bundles</h2>
+  <section class="guide-section" id="resource-budgets">
+    <h2>Budgets and refusals</h2>
     <p>
-      Agents and services rarely need to download an entire repository to read one subtree or check
-      whether a branch moved. Bedstone supports two complementary access patterns: fast conditional
-      partial hydration for day-to-day reads, and streaming full-bundle export for zero-trust
-      offline audits.
+      A host limits sizes, rates, open stages, and storage. A refusal is not a verdict on the
+      artifact, and has its own error codes: <code>PayloadTooLarge</code> (413),
+      <code>RateLimited</code> (429), and <code>CapacityExceeded</code> (507). Some of the defaults,
+      which both hosts share:
     </p>
-    <CodeBlock label="Partial hydration & streaming bundle export" code={partialHydration} />
+    <div class="guide-table-wrap">
+      <table class="guide-table">
+        <thead>
+          <tr>
+            <th>Key</th>
+            <th>Default</th>
+            <th>Limits</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>maxBlobRequestBytes</code></td><td>32 MiB</td><td>One file</td></tr>
+          <tr><td><code>inlineBlobMaxBytes</code></td><td>256 KiB</td><td>Files up to this size stay in the database. From 4 KiB to 1 MiB.</td></tr>
+          <tr><td><code>maxTreeFiles</code></td><td>10,000</td><td>Files in one tree</td></tr>
+          <tr><td><code>maxOpenStagesPerRepo</code></td><td>1,000</td><td>Stages that are not permanent</td></tr>
+          <tr><td><code>maxOpenStagesPerSigner</code></td><td>500</td><td>The same, for one key</td></tr>
+          <tr><td><code>defaultStageRetentionMs</code></td><td>30 days</td><td>When a stage without a lifetime may be collected</td></tr>
+          <tr><td><code>repoMaxWritesPerWindow</code></td><td>10,000 per minute</td><td>Writes to one repository</td></tr>
+          <tr><td><code>operatingStorageBudgetBytes</code></td><td>8 GB</td><td>Size of the database</td></tr>
+          <tr><td><code>checkpointIntervalMs</code></td><td>1 second</td><td>Least time between two checkpoints</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p style="margin-top: 20px;">
+      Set them with <code>BEDSTONE_RESOURCE_LIMITS</code> on Cloudflare and
+      <code>resourceLimits</code> on Rivet. An unknown or malformed value stops the host instead of
+      falling back to a default. <code>GET /resources</code> reports every budget in force, the
+      current usage, and a <code>capacityBand</code> from <code>normal</code> to
+      <code>critical</code>. Part of the storage budget is kept for policies, revocations,
+      promotions, and cleanup.
+    </p>
+  </section>
+
+  <section class="guide-section" id="events">
+    <h2>Events</h2>
     <p>
-      <code>GET /bundle</code> streams manifests and one blob at a time through WebCrypto's
-      <code>DigestStream("SHA-256")</code>, keeping Workers isolate memory flat regardless of
-      repository size while failing closed on any missing or corrupted blob.
+      A host can tell other systems about each accepted artifact: through a queue on Cloudflare, and
+      through an emitter or WebSocket clients on Rivet. Events carry no content.
     </p>
-    <p>
-      For repeat reads of R2-backed blobs, <code>createBedstoneWorker(&#123; edgeBlobCache: true
-      &#125;)</code> or <code>BEDSTONE_EDGE_BLOB_CACHE = "true"</code> turns on an optional cache in
-      the Worker's data center (off by default). The Durable Object authorizes every request before
-      the cache is consulted, and bytes are SHA-256 verified before they are cached. Responses carry
-      <code>x-bedstone-edge-cache: hit | miss</code>.
+    <CodeBlock label="Event" code={eventCode} />
+    <p style="margin-top: 20px;">
+      The queue and the emitter deliver at least once and in no fixed order. Ignore an event whose
+      <code>(logId, seq)</code> you have processed. An unchanged <code>stateFingerprint</code> means
+      that nothing permanent changed.
     </p>
+  </section>
+
+  <section class="guide-section" id="operations">
+    <h2>Operations</h2>
+    <ul>
+      <li><strong>Collection</strong> removes expired stages that nothing permanent refers to, with their approvals and ephemeral records. The host answers <code>StageCollected</code> (410) for them from then on, and no fingerprint changes.</li>
+      <li><strong>Rebuild</strong> verifies the log and its files, writes every derived table again, and names those it had to repair. It changes nothing when the log itself is damaged.</li>
+      <li><strong>Erasure</strong> removes the whole repository from one host and keeps only its ID and the time. Replicas and exported bundles are not affected. There is no way to erase a single artifact, because the rest would no longer verify.</li>
+    </ul>
   </section>
 
   <div class="guide-next">
-    <a href="/cli/">Next: CLI reference →</a>
+    <a href="/protocol/">Next: Protocol &amp; verification →</a>
     <a href="/deploy/">Self-host on Cloudflare →</a>
-    <a href="/protocol/">Back to protocol →</a>
+    <a href="/deploy/rivet/">Self-host on Rivet →</a>
   </div>
 </GuideLayout>

@@ -1,7 +1,7 @@
 {
   "name": "Bedstone",
   "short_name": "Bedstone",
-  "description": "Self-hosted cryptographic artifact repository for Cloudflare Durable Objects SQLite and R2.",
+  "description": "Self-hosted cryptographic artifact repositories for Cloudflare Workers and Rivet Actors.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#ffffff",

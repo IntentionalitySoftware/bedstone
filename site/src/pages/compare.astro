@@ -38,7 +38,7 @@ const toc = [
         <tbody>
           <tr>
             <td><strong>Hosting model</strong></td>
-            <td>Self-hosted in your own Cloudflare account (DO SQLite + R2) or local filesystem.</td>
+            <td>Self-hosted on Cloudflare Workers or Rivet Actors, or a local directory.</td>
             <td>Managed Git-compatible repository service hosted by Cloudflare.</td>
             <td>SaaS or self-hosted server + database + filesystem.</td>
             <td>Managed key-value object bucket.</td>
@@ -52,35 +52,42 @@ const toc = [
           </tr>
           <tr>
             <td><strong>Offline verification</strong></td>
-            <td>Full V0–V7 DAG, quorum, approval gate &amp; TUF checkpoint verification from one NDJSON bundle.</td>
+            <td>Every signature, quorum, gate, and checkpoint, from one NDJSON bundle.</td>
             <td>Standard Git object hash integrity (no built-in policy/approval verification).</td>
             <td>Optional GPG/SSH commit signatures; PR approvals &amp; branch rules live only in host DB.</td>
             <td>Checksum/ETag per object only.</td>
           </tr>
           <tr>
             <td><strong>Staging vs. promotion</strong></td>
-            <td>First-class ephemeral <code>stage</code> + CAS <code>promote</code> + alarm GC.</td>
+            <td>Signed <code>stage</code> proposals that expire, landed by a separate <code>promote</code>.</td>
             <td>Standard Git branches / refs.</td>
             <td>Branches + platform pull requests.</td>
             <td>Manual prefix conventions.</td>
           </tr>
           <tr>
             <td><strong>Delegation &amp; approvals</strong></td>
-            <td>1-hop attenuated Ed25519 certs, WebAuthn <code>UV=1/BE=0</code>, per-scope <code>approvalGates</code>.</td>
+            <td>Short-lived delegations bounded by ref, path, and topic. Approval gates by scope and path, with passkeys if you want them.</td>
             <td>Platform-level API tokens.</td>
             <td>Platform review rules &amp; PATs / GitHub Apps.</td>
             <td>Short-lived STS / presigned URLs.</td>
           </tr>
           <tr>
-            <td><strong>Tickets, notes &amp; alerts</strong></td>
-            <td>Signed, immutable DAG artifacts indexed by FTS5 and exported inside bundles.</td>
+            <td><strong>Notes, tags &amp; alerts</strong></td>
+            <td>Signed records in the same log, searchable, and exported inside bundles.</td>
             <td>Not built in.</td>
-            <td>Platform database (separate from Git DAG).</td>
+            <td>Platform database, separate from the Git history.</td>
             <td>Not built in.</td>
           </tr>
           <tr>
-            <td><strong>Partial hydration</strong></td>
-            <td><code>GET /refs</code> (ETag/304) + prefix-filtered inline <code>GET /files</code> + FTS5 <code>GET /search</code>.</td>
+            <td><strong>Signature algorithms</strong></td>
+            <td>ML-DSA-65 by default, P-384, P-256, Ed25519, passkeys, and hybrids. The policy decides.</td>
+            <td>Whatever Git supports for commits.</td>
+            <td>GPG, SSH, or S/MIME commit signatures.</td>
+            <td>None on objects.</td>
+          </tr>
+          <tr>
+            <td><strong>Reading a part</strong></td>
+            <td>Files by path prefix with contents, full-text search, and verified delta sync.</td>
             <td>Git smart HTTP / clone / sparse fetch.</td>
             <td>REST/GraphQL APIs + Git partial clone.</td>
             <td>Single-object <code>GET</code> + prefix <code>ListObjects</code>.</td>
@@ -100,11 +107,10 @@ const toc = [
       is the simpler fit.
     </p>
     <p>
-      <strong>Bedstone</strong> is self-hosted inside your own Workers account and replaces Git's
-      mutable server-side branch protection with an explicit cryptographic protocol: RFC 8785 JCS
-      manifests, parent-policy lineage (V1/V2), 1-hop attenuated delegation certificates, WebAuthn
-      hardware-bound approval gates, Fossil-style embedded tickets/notes/alerts, and GC-safe TUF
-      checkpoints verifiable completely offline.
+      <strong>Bedstone</strong> runs in your own account and replaces server-side branch protection
+      with rules that travel in the repository: a signed policy, delegations with narrow bounds,
+      approval gates, signed records, and checkpoints that anyone can verify offline. It does not
+      speak the Git protocol.
     </p>
   </section>
 
@@ -119,9 +125,9 @@ const toc = [
       revoked before promotion.
     </p>
     <p>
-      Bedstone keeps governance, proposals, approvals, tickets, notes, and alerts inside the same
-      signed DAG so any downstream verifier can audit both the files and the exact authorization
-      chain offline.
+      Bedstone keeps policies, proposals, approvals, and records in the same signed log as the
+      files, so any verifier can check both the content and who authorized it, offline. In return it
+      has no line-level merge of its own: stages that change the same file need your merge code.
     </p>
   </section>
 
@@ -129,11 +135,10 @@ const toc = [
     <h2>Bedstone vs. plain object storage (R2 / S3)</h2>
     <p>
       Plain R2 or S3 buckets are ideal for immutable static assets, backups, and large media files
-      where you only need bucket IAM and key-value reads. They do not provide atomic multi-file tree
-      snapshots, compare-and-swap ref promotion, FTS5 search, cryptographic quorum enforcement, or
-      rollback-resistant checkpoints. Bedstone uses R2 where object storage shines—storing spillover
-      blobs <code>&gt; 256 KiB</code> (configurable) content-addressed by SHA-256—while letting a per-repository
-      SQLite Durable Object enforce atomic CAS, incremental verification, and indexing.
+      where you only need bucket IAM and key-value reads. They have no atomic changes across several
+      files, no review, and no signed history. Bedstone uses object storage for what it is good at:
+      files over 256 KiB go to R2 or a store of your choice, named by SHA-256, while the database of
+      each repository keeps the log, the refs, and the index.
     </p>
   </section>
 
@@ -142,9 +147,8 @@ const toc = [
     <ul>
       <li>
         <strong>Use Bedstone</strong> when multiple automated workers, services, or human reviewers
-        propose and promote versioned artifacts and you want host-independent cryptographic proof of
-        policy lineage, scoped approvals, and rollback protection inside a single self-hosted
-        Cloudflare Worker.
+        propose and promote versioned files, and you want proof of the rules, the approvals, and the
+        history that does not depend on the host.
       </li>
       <li>
         <strong>Use a Git server or Cloudflare Artifacts</strong> when you need standard Git CLI

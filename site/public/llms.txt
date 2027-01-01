@@ -1,29 +1,36 @@
 # Bedstone
 
-> Versioned file repositories where automated agents stage proposals, humans or policies approve and promote them, and anyone can verify the exported history offline—locally or self-hosted on Cloudflare Workers (Durable Objects SQLite + FTS5 + R2).
+> Versioned repositories where automated agents stage proposals, humans approve and promote them, and anyone can verify the signed history offline. Runs locally, on Cloudflare Workers, or on Rivet Actors.
 
-Bedstone v0.2.0 is MIT-licensed, written in plain strict ESM TypeScript for Node 24+, Bun, and Cloudflare Workers, and ships as three packages: `@bedstone/core` (zero external runtime dependencies, including pure `explainArtifact`), `@bedstone/cloudflare` (Durable Objects SQLite + R2 host with configurable `BedstoneResourceLimits`, 4-band storage hysteresis, typed 413/429/507 capacity refusals, and separately authorized `telemetry` observer buckets), and `@bedstone/cli` (offline-first and `--remote` CLI including `bedstone explain <digest-or-ref> --json`). Every artifact is canonicalized with RFC 8785 (JCS), content-addressed by SHA-256, signed with Ed25519 or WebAuthn ES256, exportable as offline-verifiable NDJSON bundles with GC-safe TUF checkpoints, and backed by 83 language-agnostic protocol conformance vectors in `conformance/v0.2/`.
+Bedstone v0.3.0 is MIT-licensed, strict ESM TypeScript in four packages: `@bedstone/core` (the protocol, without runtime dependencies), `@bedstone/cloudflare` (a host on Durable Objects with SQLite and R2), `@bedstone/rivet` (the same host on Rivet Actors, with typed actions and WebSocket events), and `@bedstone/cli` (the `bedstone` command). A repository is one append-only log of signed artifacts in canonical JSON (RFC 8785), named by SHA-256 digests. There are nine kinds: `inception`, `policy`, `commit`, `stage`, `approval`, `promote`, `delegation`, `revocation`, and `record`. Keys are ML-DSA-65 by default, with ECDSA P-384 and P-256, Ed25519, passkeys, and hybrids of these with ML-DSA-65. Node.js 24.7 or later or Bun 1.4 or later is required. Version 0.3 does not read v0.2 repositories, bundles, keys, or tokens.
 
-## Getting Started & Examples
+## Getting started
 
-- [Overview](https://bedstone.dev/): How the stage -> approve -> promote -> verify workflow operates, common use cases, local vs. Cloudflare setup modes, and a 5-command demo.
-- [Quickstart](https://bedstone.dev/quickstart/): Install the CLI, initialize a local repository, separate agent staging keys from promoters, configure an approval gate, verify an exported bundle offline, and use `@bedstone/core` from TypeScript.
-- [Examples](https://bedstone.dev/examples/): End-to-end walkthroughs for 1-hop delegated AI agent sandboxes, selective HTTP prefix hydration and FTS5 search, multi-party release gates with embedded tickets, and offline release bundles.
-- [Self-Hosting on Cloudflare](https://bedstone.dev/deploy/): `package.json`, `wrangler.toml`, Durable Object SQLite migrations, R2 bindings, minting `bst1` capability tokens, `POST /inception` remote bootstrap, and host checkpoint pinning.
+- [Overview](https://bedstone.dev/): How stage, approve, promote, and verify fit together, with a short local demo.
+- [Quickstart](https://bedstone.dev/quickstart/): Build the CLI, create a repository, let an agent key propose a change, land it, add an approval gate, and verify a bundle offline.
+- [Examples](https://bedstone.dev/examples/): Sandboxed agents with short-lived delegations, merging parallel stages, approval gates by path, selective HTTP reads, log refs and moving tags, and offline bundles with rollback protection.
+- [Self-hosting on Cloudflare](https://bedstone.dev/deploy/): Worker entry point, `wrangler.toml` with the required `webcrypto_modern_algorithms` flag, secrets, access tokens, remote bootstrap, and signed checkpoints.
+- [Self-hosting on Rivet](https://bedstone.dev/deploy/rivet/): `createBedstoneActor`, matching `rivetkit` to the engine, actions, realtime events, file stores, and the outbox.
 
-## Reference & Assurance
+## Reference
 
-- [CLI Reference](https://bedstone.dev/cli/): Offline-first and `--remote` commands for `@bedstone/cli` v0.2.0 (`init`, `keygen`, `policy`, `delegate`, `stage`, `approve`, `promote`, `explain`, `tickets`, `notes`, `alerts`, `inspect`, `log`, `diff`, `files`, `export`, `verify`).
-- [Storage & HTTP API](https://bedstone.dev/architecture/): `@bedstone/core` zero-dependency design, `BedstoneDO` SQLite + FTS5 + R2 architecture, O(1) incremental DAG verification & FTS5 cleanup (and O(N) permanent-log checkpoint hashing when host signing is active), `bst1` capability tokens (`read`, `stage`, `append`, `promote`, `telemetry`), configurable `BedstoneResourceLimits` with 4-band hysteresis & typed 413/429/507 capacity refusals, fail-closed `BEDSTONE_RESOURCE_LIMITS` parsing, `inlineBlobMaxBytes` (default 256 KiB), Worker-side token checks (`tokenVerifier`), the optional `edgeBlobCache`, separately authorized `GET /telemetry/proposal-activity` observer telemetry, Claim-Check outbox, and complete HTTP API reference.
-- [Protocol & Verification](https://bedstone.dev/protocol/): Signed artifact DAG, RFC 8785 JCS, 9 artifact kinds, Ed25519 + WebAuthn ES256, V0–V7 verification rules, 1-hop delegated issuers, emergency revocation, scoped approval gates, GC-safe TUF checkpoints, optional ticket chaining, deterministic `explain`, and the 83-vector language-agnostic `conformance/v0.2/` suite.
-- [Schemas & Tool Catalog](https://bedstone.dev/schemas/): All 17 tool contracts (including `bedstone_explain`), 72 JSON Schema definitions, manifest shapes, and `BedstoneErrorCode` reference.
-- [Security & Threat Model](https://bedstone.dev/security/): Trust boundaries, WYSIWYS guidance, host-signed vs. external witness checkpoint guarantees, adversarial audits, and stateful/differential fuzzing posture.
-- [Comparisons](https://bedstone.dev/compare/): Honest comparison of Bedstone vs. Cloudflare Artifacts, Git servers, and plain object storage.
+- [CLI reference](https://bedstone.dev/cli/): Every command, including `keygen`, `policy`, `delegate`, `stage`, `integrate`, `record`, `explain`, `blame`, `timeline`, `sign` and `submit`, `sync`, and `verify`.
+- [Core library](https://bedstone.dev/core/): Create, verify, accept, explain, and sync in TypeScript, custom integrators, passkeys, and `setCryptoProvider`.
+- [Storage & HTTP API](https://bedstone.dev/architecture/): What a host stores, how it accepts a write, every route with its scope, caching, access tokens, budgets, and events.
+- [Protocol & verification](https://bedstone.dev/protocol/): The signed log, key types, verification order, policy and roles, tree deltas and log refs, gates, integration, delegation, revocation, records, fingerprints, checkpoints, and delta bundles.
+- [Schemas & tool catalog](https://bedstone.dev/schemas/): All tool contracts, example shapes, and every error code with its class and HTTP status.
 
-## Machine-Readable Schemas & Source
+## Assurance
 
-- [Bedstone v0.2.0 Tool Catalog JSON Schema](https://bedstone.dev/schemas/tools-v0.json): Draft 2020-12 JSON Schema covering all 17 operations and 72 signed manifest and contract definitions.
-- [Language-Agnostic Conformance Suite (conformance/v0.2/)](https://github.com/IntentionalitySoftware/bedstone/tree/main/conformance/v0.2): 83 normative protocol vectors across 53 static NDJSON fixtures for independent TypeScript, Rust, or Go implementations.
-- [Independent Rust Verifier (reference/rust-verifier/)](https://github.com/IntentionalitySoftware/bedstone/tree/main/reference/rust-verifier): Verifies and explains repositories without sharing code with `@bedstone/core`; passes all 83 conformance vectors in CI.
-- [GitHub Repository](https://github.com/IntentionalitySoftware/bedstone): Source code for `@bedstone/core`, `@bedstone/cloudflare`, and `@bedstone/cli` (MIT licensed).
-- [Security Policy & Threat Model (SECURITY.md)](https://github.com/IntentionalitySoftware/bedstone/blob/main/SECURITY.md): Formal threat model, cryptographic invariants, checkpoint anti-rollback guarantees, and security reporting.
+- [Security & threat model](https://bedstone.dev/security/): What is protected, what is not, who should sign checkpoints, and what to do about a stolen key.
+- [Conformance & testing](https://bedstone.dev/conformance/): More than 1,000 vectors that TypeScript and Rust both pass, differential fuzzing, TLA+ model checking, and the limits of each.
+- [Comparisons](https://bedstone.dev/compare/): Bedstone next to Cloudflare Artifacts, Git servers, and plain object storage.
+
+## Machine-readable schemas and source
+
+- [Tool catalog (JSON Schema)](https://bedstone.dev/schemas/tools-v0.3.json): Draft 2020-12 schemas for every operation, signed artifact, result, and error.
+- [Protocol specification](https://github.com/IntentionalitySoftware/bedstone/blob/main/specs/v0.3.md): The normative text.
+- [Conformance suite](https://github.com/IntentionalitySoftware/bedstone/tree/main/conformance/v0.3): Language-independent vectors and NDJSON fixtures.
+- [Rust verifier](https://github.com/IntentionalitySoftware/bedstone/tree/main/reference/rust-verifier): An independent implementation, written from the specification alone.
+- [GitHub repository](https://github.com/IntentionalitySoftware/bedstone): Source code of all packages.
+- [Security policy](https://github.com/IntentionalitySoftware/bedstone/blob/main/SECURITY.md): Threat model and how to report a vulnerability.
