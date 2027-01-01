@@ -227,7 +227,7 @@ function versionOf(input: JsonInput): number | undefined {
   return typeof version === "number" ? version : undefined;
 }
 
-/** The unsigned checkpoint that describes `state`. Sign it with `signCheckpoint`. */
+/** The unsigned checkpoint that describes `state`. Sign it with `signManifest`. */
 export function buildCheckpoint(
   state: RepositoryState,
   input: {
