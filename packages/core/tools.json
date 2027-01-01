@@ -3489,6 +3489,7 @@
     },
     "ExplainCheckpoint": {
       "type": "object",
+      "description": "What a caller of explainArtifact in the library states about a checkpoint it has verified itself. Core copies it into basis and does not verify it, so no tool takes it as an input: whatever runs bedstone_explain establishes it.",
       "additionalProperties": false,
       "required": [
         "status"
@@ -4746,9 +4747,6 @@
           },
           "expectedId": {
             "$ref": "#/$defs/RepoId"
-          },
-          "checkpoint": {
-            "$ref": "#/$defs/ExplainCheckpoint"
           },
           "bounds": {
             "$ref": "#/$defs/ExplainBounds"

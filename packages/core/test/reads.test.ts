@@ -233,20 +233,23 @@ describe("the package", () => {
     expect(new Set(tools.map(({ name }: { name: string }) => name)).size).toBe(tools.length);
   });
 
-  it("has a tool catalog in which every definition of an input or a result is used, and explain takes every input of §19.1", () => {
+  it("has a tool catalog in which every definition is used or is a documented type of the library, and explain takes no statement about a checkpoint", () => {
     const { $defs, tools } = catalog;
     const used = new Set([...JSON.stringify(catalog).matchAll(/"\$ref":"#\/\$defs\/([^"]+)"/g)].map(([, name]) => name));
-    // These two name a whole union for readers of the catalog. Tools refer to the members.
-    expect(Object.keys($defs).filter((name) => !used.has(name))).toEqual(["Artifact", "BedstoneError"]);
+    // Artifact and BedstoneError name a whole union for readers of the catalog, and tools refer to the members.
+    // ExplainCheckpoint is what a caller of explainArtifact states in the library (§19.1). No tool refers to it.
+    expect(Object.keys($defs).filter((name) => !used.has(name))).toEqual(["Artifact", "BedstoneError", "ExplainCheckpoint"]);
     const explain = tools.find(({ name }: { name: string }) => name === "bedstone_explain");
+    // Core copies the statement into basis without verifying it, so a caller of the tool must not be the one to make it.
     expect(explain.inputSchema.properties).toEqual({
       subject: { $ref: "#/$defs/Subject" },
       asOfMs: { $ref: "#/$defs/Timestamp" },
       expectedId: { $ref: "#/$defs/RepoId" },
-      checkpoint: { $ref: "#/$defs/ExplainCheckpoint" },
       bounds: { $ref: "#/$defs/ExplainBounds" },
     });
-    expect(explain.inputSchema.required).toEqual(["subject", "asOfMs"]);
+    expect([explain.inputSchema.required, explain.inputSchema.additionalProperties]).toEqual([["subject", "asOfMs"], false]);
+    expect(JSON.stringify(tools.map(({ inputSchema }: { inputSchema: object }) => inputSchema))).not.toContain("ExplainCheckpoint");
+    expect(typeof $defs.ExplainCheckpoint.description).toBe("string");
     expect(Object.keys($defs.ExplainCheckpoint.properties)).toEqual(["status", "digest", "version", "pinned"]);
   });
 
