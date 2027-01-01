@@ -16,10 +16,12 @@ use crate::verify::Blobs;
 /// What the caller established about a checkpoint (§15).
 #[derive(Clone, Copy, Debug)]
 pub struct CheckpointStatus<'a> {
-    pub verified: bool,
+    /// `verified`, `absent`, or `present_unverified`.
+    pub status: &'a str,
     pub digest: Option<&'a str>,
     pub version: Option<u64>,
-    pub pinned: bool,
+    /// Whether it was verified against a pin, when the caller says.
+    pub pinned: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -95,22 +97,15 @@ pub fn explain(state: &State, input: &ExplainInput<'_>) -> Result<Value> {
         .set("repoId", state.repo_id())
         .set("repositoryVerified", true)
         .set("expectedIdMatched", input.expected_id.map(|_| true))
-        .set(
-            "checkpoint",
-            match checkpoint {
-                None => "absent",
-                Some(c) if c.verified => "verified",
-                Some(_) => "present_unverified",
-            },
-        )
+        .set("checkpoint", checkpoint.map_or("absent", |c| c.status))
         .maybe("checkpointDigest", checkpoint.and_then(|c| c.digest))
         .maybe("checkpointVersion", checkpoint.and_then(|c| c.version))
         .set(
             "freshness",
-            match checkpoint.filter(|c| c.verified) {
+            match checkpoint.and_then(|c| c.pinned) {
                 None => "unknown",
-                Some(c) if c.pinned => "pinned",
-                Some(_) => "unpinned",
+                Some(true) => "pinned",
+                Some(false) => "unpinned",
             },
         )
         .set("stateFingerprint", state.fingerprint().state_fingerprint)
@@ -333,7 +328,13 @@ impl<'a> Explainer<'a> {
             now: None,
             candidates: Candidates::Cited(&promote.approval_digests),
         });
-        let base = stage.as_stage().base_commit.as_str();
+        // A log stage may be based on another ref, so a promotion names its own parent.
+        let base = if entry.kind() == Kind::Promote {
+            promote.parents.first()
+        } else {
+            Some(&stage.as_stage().base_commit)
+        };
+        let base = base.map(String::as_str);
         let mut out = Explained {
             evaluation: "historical_promotion",
             policy: landed.policy_digest.clone(),
@@ -343,7 +344,7 @@ impl<'a> Explainer<'a> {
             ..Explained::default()
         };
         out.basis
-            .set("baseCommit", base)
+            .maybe("baseCommit", base)
             .set("head", landed.digest())
             .set("stagePolicy", stage.policy_digest.as_str());
         let lineage = (!stage.lineage.is_empty()).then(|| stage.lineage.clone());
@@ -363,7 +364,7 @@ impl<'a> Explainer<'a> {
             .set("approvalDigests", promote.approval_digests.clone())
             .maybe("message", promote.message.as_deref());
         out.extra.set("promotion", promotion.0);
-        self.content(entry, Some(base), &mut out)?;
+        self.content(entry, base, &mut out)?;
         Ok(out)
     }
 

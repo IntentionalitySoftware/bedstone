@@ -804,6 +804,10 @@
     "witness/ed25519": {
       "type": "ed25519",
       "publicKey": "ojXmy1hQY3V44eluL6tAR3BUSmlfG1Xxt70-vzVtKSQ"
+    },
+    "writer/ed25519": {
+      "type": "ed25519",
+      "publicKey": "wF-IQPF8-9H6Ds6ifjglrXrpR-ySJZ7aAaU6ow_P6zw"
     }
   }
 }

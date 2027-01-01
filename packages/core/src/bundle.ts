@@ -73,7 +73,7 @@ const deltaHeader: Check = object({
 const RECORDS = {
   artifact: object({ type: anyText, seq, digest, manifest: anyObject }),
   blob: object({ type: anyText, sha256: digest, size: integer(), bytes: anyText }),
-  checkpoint: object({ type: anyText, atSeq: seq, digest, checkpoint: anyObject }),
+  checkpoint: object({ type: anyText, atSeq: integer(), digest, checkpoint: anyObject }),
   end: object({
     type: anyText,
     artifactCount: integer(),
@@ -213,10 +213,9 @@ class BundleDecoder {
     for (const sha256 of blobs.keys()) {
       if (header.blobs === "none" || !named.has(sha256)) return rejectRecord(`No artifact in the bundle names blob ${sha256}`);
     }
-    for (const sha256 of header.blobs === "all" ? named : []) {
-      if (!blobs.has(sha256)) {
-        return err({ code: "BlobUnavailable", message: `The bundle lacks blob ${sha256}`, sha256 });
-      }
+    if (header.blobs === "all") {
+      const [sha256] = [...named].filter((name) => !blobs.has(name)).sort(compareCodeUnits);
+      if (sha256 !== undefined) return err({ code: "BlobUnavailable", message: `The bundle lacks blob ${sha256}`, sha256 });
     }
     return ok({ header, artifacts, blobs, checkpoints });
   }

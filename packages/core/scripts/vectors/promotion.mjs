@@ -46,6 +46,18 @@ export async function promotionVectors(suite) {
   const proposal = await agent.stage({}, { by: delegated(delegation) });
   await agent.revoke({ delegations: [delegation] });
   await suite.append("neg-promote-stage-delegation-revoked", "The delegation the stage was signed through was revoked after it", agent, ["promote", await agent.promoteBody(proposal)], "DelegationRevoked");
+  const granted = async () => {
+    const world = await base(kit, { keys: { lead: ["steward"] } });
+    const signed = await world.stage({}, { by: delegated(await world.delegate({ issuer: "lead" })) });
+    return { world, signed };
+  };
+  const seized = await granted();
+  await seized.world.setPolicy({ keys: { robot: { key: kit.key("agent"), roles: ["observer"] } } });
+  await seized.world.revoke({ keyIds: ["robot"] });
+  await suite.append("neg-promote-stage-delegate-key-revoked", "The delegate key that signed the stage was registered and revoked after it", seized.world, ["promote", await seized.world.promoteBody(seized.signed)], "DelegationRevoked");
+  const cascaded = await granted();
+  await cascaded.world.revoke({ keyIds: ["lead"] });
+  await suite.append("neg-promote-stage-issuer-key-revoked", "The issuer key of the delegation the stage was signed through was revoked after it", cascaded.world, ["promote", await cascaded.world.promoteBody(cascaded.signed)], "DelegationRevoked");
 
   await integrationVectors(suite);
 }

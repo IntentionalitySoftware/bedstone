@@ -734,17 +734,13 @@ impl<'a> Verifier<'a> {
         stages.map(|digest| self.state.logged(digest)).collect()
     }
 
-    /// No key that signed `stage` is revoked now (§8.2 step 5).
+    /// No policy key that signed `stage` is revoked now (§8.2 step 5). A delegate key belongs to
+    /// its delegation, which is tested after this.
     fn check_stage_signers(&self, stage: &Entry) -> Result<()> {
-        let delegate = stage
-            .delegation_digest()
-            .and_then(|digest| self.state.logged(digest).manifest.as_delegation())
-            .map(|delegation| &delegation.delegate_key);
         let signers = 0..stage.manifest.signers.len();
         let revoked = signers
-            .filter_map(|i| stage.signer_key(i).map(|entry| &entry.key))
-            .chain(delegate)
-            .any(|key| self.state.is_key_revoked(key));
+            .filter_map(|i| stage.signer_key(i))
+            .any(|entry| self.state.is_key_revoked(&entry.key));
         ensure(
             !revoked,
             Code::KeyRevoked,
@@ -1188,7 +1184,8 @@ impl<'a> Verifier<'a> {
                 "the promotion needs approvals from device-bound keys",
             ));
         }
-        let reason = if excluded.is_empty() && !cited.excluded_author {
+        let author_approved = cited.excluded_authors.iter().any(|key| may_sit(key));
+        let reason = if excluded.is_empty() && !author_approved {
             "insufficient_signatures"
         } else {
             "distinct_from_author"

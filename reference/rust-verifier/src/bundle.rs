@@ -468,6 +468,11 @@ pub fn verify_bundle(bundle: &Bundle, options: VerifyOptions<'_>) -> Result<Veri
             expected_id: options.expected_id,
         },
     )?;
+    ensure(
+        bundle.header.repo_id == state.repo_id(),
+        Code::BindingMismatch,
+        "the header names another repository than the artifacts",
+    )?;
     let (checkpoint, mut result) = attest(bundle, &state, options)?;
     let refs: Vec<Value> = state
         .refs()
@@ -503,10 +508,12 @@ pub struct Replica {
 }
 
 /// `applyDelta` (§16.5). Returns the replica after the delta, and the result. The replica passed in
-/// is never changed.
+/// is never changed. With `blobs`, the replica's own, every artifact verified here has its blobs
+/// checked.
 pub fn apply_delta(
     replica: &Replica,
     bundle: &Bundle,
+    blobs: Option<&Blobs>,
     require_checkpoint: bool,
     expected_head_fingerprint: Option<&str>,
 ) -> Result<(Replica, Value)> {
@@ -558,7 +565,15 @@ pub fn apply_delta(
     log.extend(range);
     let mut state = replica.state.at_seq(earliest - 1);
     let unverified = log.partition_point(|item| item.seq < earliest);
-    let options = Options::default();
+    let available = blobs.map(|held| {
+        let mut all = held.clone();
+        all.extend(bundle.blobs.clone());
+        all
+    });
+    let options = Options {
+        blobs: available.as_ref(),
+        expected_id: None,
+    };
     extend(&mut state, &log[unverified..], options)?;
     ensure(
         state

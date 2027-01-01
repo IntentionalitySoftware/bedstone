@@ -12,6 +12,13 @@ function failure(error) {
   return { ok: false, errorCode: error.code, ...Object.fromEntries(detail.map((name) => [name, error[name]])) };
 }
 
+/** A result without the free text of its evidence gaps, which is never compared (§19.4). */
+export function comparable(result) {
+  if (!result.evidenceGaps) return result;
+  const isFreeText = (message) => typeof message === "string" && message !== "";
+  return { ...result, evidenceGaps: result.evidenceGaps.map((gap) => (isFreeText(gap.message) ? { ...gap, message: true } : gap)) };
+}
+
 const outcome = (result, view = (value) => value) => (result.ok ? { ok: true, ...view(result.value) } : failure(result.error));
 
 /**
@@ -96,6 +103,7 @@ export function createEvaluator(core, load) {
     async checkpoint({ fixture, input: { atSeq, ...options } }) {
       const { bundle, state } = await open(fixture);
       const described = await core.stateAt(state, atSeq);
+      if (!described) return { ok: false, errorCode: "BindingMismatch" };
       return outcome(await core.verifyCheckpoint(described, bundle.checkpoints.at(-1).checkpoint, options));
     },
 
@@ -114,10 +122,11 @@ export function createEvaluator(core, load) {
         : outcome(core.stateFingerprintAt(state, atSeq));
     },
 
-    async sync({ fixture, input: { baseFixture, cursor, pinnedCheckpoint, ...options } }) {
-      const { state } = await open(baseFixture);
+    async sync({ fixture, input: { baseFixture, cursor, pinnedCheckpoint, verifyBlobs, ...options } }) {
+      const { bundle, state } = await open(baseFixture);
       const replica = { state, cursor, ...(pinnedCheckpoint ? { pinnedCheckpoint } : {}) };
-      return outcome(await core.applyDelta(replica, await load(fixture), options), ({ result }) => result);
+      const held = verifyBlobs ? { blobs: bundle.blobs } : {};
+      return outcome(await core.applyDelta(replica, await load(fixture), { ...options, ...held }), ({ result }) => result);
     },
 
     async timeline({ fixture, input }) {
@@ -138,7 +147,7 @@ export function createEvaluator(core, load) {
     async explain({ fixture, input }) {
       const { bundle, state } = await open(fixture);
       const blobs = bundle.header.blobs === "all" ? bundle.blobs : undefined;
-      return outcome(await core.explainArtifact({ ...input, state, source: "bundle", ...(blobs ? { blobs } : {}) }));
+      return outcome(await core.explainArtifact({ source: "bundle", ...input, state, ...(blobs ? { blobs } : {}) }));
     },
   };
 

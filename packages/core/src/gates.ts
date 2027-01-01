@@ -99,14 +99,16 @@ function evaluateGate(context: EvaluationContext, gate: EffectiveGate): GateOutc
   const authors = gate.distinctFromAuthor ? authorsOf(state, stageDigest, policy) : undefined;
   const approvalRoles = kindRoles(policy, "approval");
 
+  const signedWith = ({ artifact }: Decision): KeyEntry =>
+    own(governingPolicy(state, artifact).keys, artifact.signers[0]!.keyId)!;
+
   // Every policy key has distinct materials, so a key ID identifies one key fingerprint here. A
   // decision belongs to it when the signer's key had the same fingerprint under its own policy.
   const byKey = new Map<string, { key: KeyEntry; decisions: Decision[] }>();
   for (const decision of decisions) {
     const { keyId } = decision.artifact.signers[0]!;
     const key = own(policy.keys, keyId);
-    const signedWith = own(governingPolicy(state, decision.artifact).keys, keyId)!;
-    if (!key || !sameKey(key, signedWith) || isKeyRevoked(state, key, bound)) continue;
+    if (!key || !sameKey(key, signedWith(decision)) || isKeyRevoked(state, key, bound)) continue;
     if (!holdsRole(key, gate.roles) || !holdsRole(key, approvalRoles)) continue;
     if (gate.scope !== undefined && !key.approvalScopes?.includes(gate.scope)) continue;
     const group = byKey.get(keyId) ?? { key, decisions: [] };
@@ -120,18 +122,21 @@ function evaluateGate(context: EvaluationContext, gate: EffectiveGate): GateOutc
   const byAuthors: CountedDecision[] = [];
   for (const { key, decisions: ranked } of byKey.values()) {
     const excluded = authors !== undefined && isAuthor(authors, key);
-    const lastRejection = ranked.findLastIndex(
-      ({ artifact: { decision, scope } }) => decision === "rejected" && (scope === undefined || scope === gate.scope),
-    );
+    const isRejection = ({ artifact: { decision, scope } }: Decision): boolean =>
+      decision === "rejected" && (scope === undefined || scope === gate.scope);
+    const activeRejection = ranked.findLast(isRejection);
+    // The key may have signed its last rejection under another ID that an earlier policy gave it.
+    const lastRejection = decisions.findLast((decision) => isRejection(decision) && sameKey(key, signedWith(decision)));
     const eligible =
       isProfileAllowed(policy, "approval", key) &&
       isInWindow(key, at) &&
       (nowMs === undefined || isInWindow(key, nowMs));
     // Only approvals after the key's last relevant rejection can count, so a counting approval
     // always lifts that rejection as well.
-    const standing = ranked.slice(lastRejection + 1).filter(
-      ({ digest, artifact }) =>
+    const standing = ranked.filter(
+      ({ digest, artifact }, i) =>
         eligible &&
+        (!lastRejection || compareDecisions(lastRejection, ranked[i]!) < 0) &&
         artifact.decision === "approved" &&
         artifact.scope === gate.scope &&
         (candidates?.has(digest) ?? true) &&
@@ -147,7 +152,7 @@ function evaluateGate(context: EvaluationContext, gate: EffectiveGate): GateOutc
       approvals.push({ decision: counting, key });
     } else {
       if (standing.length > 0) notDeviceBound.push({ decision: standing.at(-1)!, key });
-      if (lastRejection >= 0) rejections.push({ decision: ranked[lastRejection]!, key });
+      if (activeRejection) rejections.push({ decision: activeRejection, key });
     }
   }
   const inDecisionOrder = (counted: CountedDecision[]): readonly CountedDecision[] =>

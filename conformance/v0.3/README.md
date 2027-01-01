@@ -20,7 +20,7 @@ Two implementations that are given the same history and the same inputs must rea
 { "id": "…", "category": "…", "description": "…", "fixture": "fixtures/….ndjson", "input": {}, "expected": { "ok": true } }
 ```
 
-`expected` is `{ "ok": true, … }` with the members of the complete result, or `{ "ok": false, "errorCode": "…" }`. Compare all of it, in canonical form. An error also carries the detail that §20 makes normative:
+`expected` is `{ "ok": true, … }` with the members of the complete result, or `{ "ok": false, "errorCode": "…" }`. Compare all of it, in canonical form, with one exception: `evidenceGaps[].message` in an `explain` result is free text (§19.4). Check that it is a non-empty string and do not compare its wording. An error also carries the detail that §20 makes normative:
 
 | Code | Detail |
 | --- | --- |
@@ -34,8 +34,8 @@ Two implementations that are given the same history and the same inputs must rea
 - **`accept`, `promote_error`, and the read categories** start from the state of the fixture, which verifies offline. With `verifyBlobs`, blobs come from the fixture.
 - **`checkpoint`** verifies the last checkpoint record of the fixture against the state at `atSeq`. The fixture may hold a log that the checkpoint does not match, so decode it and verify its artifacts without verifying its checkpoint.
 - **`durable` with `collect`** discards the named stages, every stage that integrates one of them, and the approvals of all of these (§13.3). Every `seq` stays as it was.
-- **`sync`** builds the replica from `baseFixture`, sets its cursor and pin from the input, and applies `fixture`.
-- **`explain`** uses `source: "bundle"`. Blobs are available when the header of the fixture says `blobs: "all"`. Some inputs also carry `expectedId` or `checkpoint`, as §19.1 defines them.
+- **`sync`** builds the replica from `baseFixture`, sets its cursor and pin from the input, and applies `fixture`. With `verifyBlobs`, the blobs of `baseFixture` are the replica's own (§16.5).
+- **`explain`** uses `source: "bundle"` unless the input has a `source`. Blobs are available when the header of the fixture says `blobs: "all"`. Some inputs also carry `expectedId` or `checkpoint`, as §19.1 defines them. `checkpoint` is the caller's statement: do not derive it from the checkpoint records of the fixture.
 - **`crypto`** works below the artifact layer. `message` is verified as it is, and `digest` through the signing input of §3.4.
 
 ## Run it
@@ -47,6 +47,14 @@ corepack pnpm --filter @bedstone/core build
 node packages/core/scripts/run-conformance.mjs
 bun packages/core/scripts/run-conformance.mjs
 node packages/core/scripts/cross-runtime-parity.mjs   # Node and Bun, compared byte for byte
+```
+
+The Rust verifier runs the same suite, and a fuzzer compares both implementations on random repositories (§22.4):
+
+```bash
+cargo test --locked --manifest-path reference/rust-verifier/Cargo.toml --test conformance
+cargo build --locked --release --manifest-path reference/rust-verifier/Cargo.toml
+node --no-warnings packages/core/scripts/differential-fuzz.mjs --scenarios 5000
 ```
 
 ## Generate it

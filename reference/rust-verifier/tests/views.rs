@@ -662,7 +662,21 @@ fn explain_reports_the_checkpoint() {
     let bundle = repo.export(None, &[(1, checkpoint)]);
     let pin = ask(&bundle, "checkpoint", json!({}))["nextPin"].clone();
     let input = json!({"subject": {"digest": repo.root()}, "asOfMs": T0});
-    let basis = ask(&bundle, "explain", input.clone())["basis"].clone();
+    let unstated = ask(&bundle, "explain", input.clone())["basis"].clone();
+    assert_eq!(
+        (&unstated["checkpoint"], &unstated["freshness"]),
+        (&json!("absent"), &json!("unknown"))
+    );
+    let stated = |pinned: bool| {
+        let checkpoint = json!({
+            "status": "verified",
+            "digest": pin["checkpointDigest"],
+            "version": 1,
+            "pinned": pinned,
+        });
+        merge(input.clone(), json!({"checkpoint": checkpoint}))
+    };
+    let basis = ask(&bundle, "explain", stated(false))["basis"].clone();
     assert_eq!(
         (&basis["checkpoint"], &basis["freshness"]),
         (&json!("verified"), &json!("unpinned"))
@@ -671,9 +685,8 @@ fn explain_reports_the_checkpoint() {
         (&basis["checkpointVersion"], &basis["checkpointDigest"]),
         (&json!(1), &pin["checkpointDigest"])
     );
-    let pinned = merge(input, json!({"pinnedCheckpoint": pin}));
     assert_eq!(
-        ask(&bundle, "explain", pinned)["basis"]["freshness"],
+        ask(&bundle, "explain", stated(true))["basis"]["freshness"],
         "pinned"
     );
 }

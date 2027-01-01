@@ -161,6 +161,7 @@ async function changeVectors(suite, explain) {
     const world = await base(kit, { files: { [path]: before } });
     return explain(id, description, world, await world.stage({ files: { [path]: after } }), { changes: Array.isArray(change) ? change : [{ path, ...change }], ...input.expect }, input.options);
   };
+  await edit("explain-final-line-feed-only", "A change of the final line feed alone has a hunk of context lines", "notes.txt", "one\ntwo\n", "one\ntwo", { patch: "@@ -1,2 +1,2 @@\n one\n two" });
   const long = new Uint8Array(100);
   await edit("explain-oversized-not-read", "A binary file over its size limit", "blob.bin", long, new Uint8Array(101), { omittedReason: "oversized" }, { expect: { truncated: true }, options: { bounds: { maxTextPatchBytes: 50 } } });
   await edit("explain-invalid-utf8-is-binary", "A file that is not UTF-8", "a.txt", new Uint8Array([0xff]), "text", { omittedReason: "binary" }, { expect: { truncated: false } });
@@ -189,6 +190,14 @@ async function kindVectors(suite, explain) {
   });
   const promote = await stream.promote(stage);
   await explain("explain-log-promote", "A promotion onto a log ref", stream, promote, { status: "promoted", changes: [], entries: entries.map((entry, i) => ({ index: i + 1, ...entry })), promotion: { refMode: "log", resultingRef: "events" } }, streamed);
+
+  const fresh = await base(kit, EVENTS);
+  const opening = await fresh.stage({ ref: "events" });
+  const landing = await fresh.promote(opening);
+  const began = { name: "explain-log-first-promote" };
+  await explain("explain-log-first-promote", "The promotion that creates a log ref has no parent", fresh, landing, { status: "promoted", basis: { head: landing, baseCommit: undefined } }, began);
+  await explain("explain-log-first-promote-stage", "The stage of that promotion is based on the head of main", fresh, opening, { status: "promoted", basis: { head: landing, baseCommit: fresh.heads.main } }, began);
+  await explain("explain-source-remote", "The source is the one the caller states", fresh, landing, { basis: { source: "remote" } }, { ...began, source: "remote" });
 
   const log = await base(kit, { keys: { lead: ["steward"] } });
   const proposal = await log.stage();

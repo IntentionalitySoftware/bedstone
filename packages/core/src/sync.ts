@@ -114,6 +114,7 @@ export async function verifyBundle(input: BundleInput, options: VerifyBundleOpti
   if (!verified.ok) return verified;
   const state = verified.value;
   if (!state) return err(invalid("A log begins with its inception artifact"));
+  if (header.repoId !== state.repoId) return fail("BindingMismatch", "The header names another repository than the artifacts");
   const evidence = await checkEvidence(state, bundle.value, options, options.pinnedCheckpoint);
   if (!evidence.ok) return evidence;
   const { fingerprint, attestedThroughSeq, checkpoint } = evidence.value;

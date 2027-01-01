@@ -10,7 +10,7 @@
  */
 import { readFileSync } from "node:fs";
 import * as core from "../dist/index.js";
-import { createEvaluator } from "./evaluate-vector.mjs";
+import { comparable, createEvaluator } from "./evaluate-vector.mjs";
 
 const SUITE = new URL("../../../conformance/v0.3/", import.meta.url);
 const suite = JSON.parse(readFileSync(new URL("vectors.json", SUITE), "utf8"));
@@ -27,12 +27,13 @@ const printResults = process.argv.includes("--results");
 const counts = new Map();
 let failures = 0;
 for (const vector of suite.vectors) {
-  const actual = canonical(await evaluate(vector));
+  const result = await evaluate(vector);
+  const actual = canonical(result);
   if (printResults) console.log(`${vector.id} ${actual}`);
   const count = counts.get(vector.category) ?? { passed: 0, total: 0 };
   counts.set(vector.category, count);
   count.total++;
-  if (actual === canonical(vector.expected)) {
+  if (canonical(comparable(result)) === canonical(comparable(vector.expected))) {
     count.passed++;
   } else {
     failures++;

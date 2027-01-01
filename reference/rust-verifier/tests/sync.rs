@@ -360,7 +360,14 @@ fn checkpoints_chain_to_a_pin() {
         check(&issued[3..], with(json!({}))),
         refusal("CheckpointRequired")
     );
-    assert_eq!(check(&issued[1..], with(json!({})))["checkpointVersion"], 4);
+    // The records of a bundle link its last checkpoint to a pin. Alone, a checkpoint has only what
+    // it is given.
+    let whole = ask(&repo.export(None, &issued[1..]), "verify", with(json!({})));
+    assert_eq!(whole["checkpoint"]["checkpointVersion"], 4);
+    assert_eq!(
+        check(&issued[1..], with(json!({}))),
+        refusal("CheckpointRequired")
+    );
     let given = json!({"intermediates": [issued[1].1, issued[2].1]});
     assert_eq!(check(&issued[3..], with(given))["checkpointVersion"], 4);
     let broken = merge(issued[1].1.clone(), json!({"signedAt": T0}));
@@ -443,7 +450,7 @@ fn replica(repo: &Repo, seq: u64) -> Replica {
 
 fn apply(replica: &Replica, delta: &str) -> Result<(Replica, Value), Code> {
     let bundle = Bundle::decode(delta.as_bytes()).map_err(|e| e.code)?;
-    apply_delta(replica, &bundle, false, None).map_err(|e| e.code)
+    apply_delta(replica, &bundle, None, false, None).map_err(|e| e.code)
 }
 
 #[test]

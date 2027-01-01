@@ -92,8 +92,8 @@ pub struct Evaluation<'a> {
     pub rejections: Vec<&'a Arc<Entry>>,
     /// Keys whose approval fails only the device-bound rule.
     pub not_device_bound: Vec<&'a KeyEntry>,
-    /// Whether a key's approval fails only because the key is an author.
-    pub excluded_author: bool,
+    /// Keys whose approval fails only because the key is an author.
+    pub excluded_authors: Vec<&'a KeyEntry>,
 }
 
 /// The key IDs and materials behind a stage and its lineage (§8.5).
@@ -273,7 +273,11 @@ impl<'a> Evaluation<'a> {
             }
         }
         Self {
-            excluded_author: approvals.iter().any(|a| a.by_author && a.device_bound),
+            excluded_authors: approvals
+                .iter()
+                .filter(|a| a.by_author && a.device_bound)
+                .map(|a| a.key)
+                .collect(),
             approvals: reported,
             rejections,
             not_device_bound,

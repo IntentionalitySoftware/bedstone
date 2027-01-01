@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::bundle::{self, Bundle, Replica, VerifyOptions, apply_delta, verify_bundle};
 use crate::checkpoint::{CheckpointOptions, Pin, verify_checkpoint};
 use crate::crypto::{KeyType, PublicKey, decode_b64u};
-use crate::error::{Code, Result, err, valid};
+use crate::error::{Code, Result, ensure, err, valid};
 use crate::explain::{CheckpointStatus, ExplainInput, explain};
 use crate::fields::{Fields, is_digest, is_fingerprint, is_log_id, is_repo_id};
 use crate::gates::evaluate_stage_gates;
@@ -188,7 +188,8 @@ fn verify(bytes: &[u8], input: &Value) -> Result<Value> {
 }
 
 fn sync(base: &[u8], bytes: &[u8], input: &Value) -> Result<Value> {
-    let base = verify_bundle(&Bundle::decode(base)?, VerifyOptions::default())?;
+    let held = Bundle::decode(base)?;
+    let base = verify_bundle(&held, VerifyOptions::default())?;
     let cursor = input.get("cursor").unwrap_or(&Value::Null);
     let mut fields = Fields::new(cursor, "cursor")?;
     let replica = Replica {
@@ -201,6 +202,7 @@ fn sync(base: &[u8], bytes: &[u8], input: &Value) -> Result<Value> {
     let (_, result) = apply_delta(
         &replica,
         &Bundle::decode(bytes)?,
+        (input["verifyBlobs"] == true).then_some(&held.blobs),
         input["requireCheckpoint"] == true,
         opt_text(input, "expectedHeadFingerprint", is_fingerprint)?,
     )?;
@@ -210,25 +212,18 @@ fn sync(base: &[u8], bytes: &[u8], input: &Value) -> Result<Value> {
 fn checkpoint(bytes: &[u8], input: &Value) -> Result<Value> {
     let bundle = Bundle::decode(bytes)?;
     let state = verify_repository(&bundle.artifacts, Options::default())?;
-    let at_seq = opt_integer(input, "atSeq")?;
-    let records = &bundle.checkpoints;
-    let offered = records
-        .iter()
-        .rposition(|record| at_seq.is_none_or(|seq| record.at_seq == seq))
-        .or(records.len().checked_sub(1));
-    let Some(offered) = offered else {
+    let Some(record) = bundle.checkpoints.last() else {
         return err(Code::CheckpointRequired, "the bundle has no checkpoint");
     };
-    let record = &records[offered];
+    let at_seq = opt_integer(input, "atSeq")?;
     let state = state.at_seq(at_seq.unwrap_or(record.at_seq));
-    valid(!state.is_empty(), "atSeq precedes the repository")?;
-    let intermediates = match input["intermediates"].as_array() {
-        Some(given) => given.clone(),
-        None => {
-            let earlier = records[..offered].iter();
-            earlier.map(|r| r.checkpoint.raw.clone()).collect()
-        }
-    };
+    ensure(
+        !state.is_empty(),
+        Code::BindingMismatch,
+        "atSeq precedes the repository",
+    )?;
+    let given = input["intermediates"].as_array();
+    let intermediates = given.cloned().unwrap_or_default();
     let pin = pin(input)?;
     let options = CheckpointOptions {
         pin: pin.as_ref(),
@@ -308,27 +303,28 @@ fn at_position(state: &State, input: &Value) -> Result<State> {
         return Ok(state.clone());
     };
     valid(seq >= 1, "atSeq is at least 1")?;
-    Ok(state.at_seq(seq))
+    let state = state.at_seq(seq);
+    ensure(
+        !state.is_empty(),
+        Code::CursorStale,
+        "atSeq precedes the repository",
+    )?;
+    Ok(state)
+}
+
+/// What the caller of `explain` states about a checkpoint (§19.1).
+fn checkpoint_status(value: &Value) -> Result<CheckpointStatus<'_>> {
+    Ok(CheckpointStatus {
+        status: text(value, "status", |s| {
+            matches!(s, "verified" | "absent" | "present_unverified")
+        })?,
+        digest: opt_text(value, "digest", is_digest)?,
+        version: opt_integer(value, "version")?,
+        pinned: value.get("pinned").and_then(Value::as_bool),
+    })
 }
 
 fn explain_request(bundle: &Bundle, state: &State, input: &Value) -> Result<Value> {
-    let pin = pin(input)?;
-    let verified = bundle
-        .checkpoints
-        .last()
-        .map(|record| {
-            let earlier = &bundle.checkpoints[..bundle.checkpoints.len() - 1];
-            let intermediates: Vec<Value> =
-                earlier.iter().map(|c| c.checkpoint.raw.clone()).collect();
-            let options = CheckpointOptions {
-                pin: pin.as_ref(),
-                intermediates: &intermediates,
-                timestamp_hook: None,
-            };
-            verify_checkpoint(&state.at_seq(record.at_seq), &record.checkpoint, options)
-        })
-        .transpose()?;
-    let blobs: Option<&Blobs> = (input["metadataOnly"] != true).then_some(&bundle.blobs);
     explain(
         state,
         &ExplainInput {
@@ -339,14 +335,11 @@ fn explain_request(bundle: &Bundle, state: &State, input: &Value) -> Result<Valu
             })?
             .unwrap_or("bundle"),
             expected_id: opt_text(input, "expectedId", is_repo_id)?,
-            checkpoint: verified.as_ref().map(|checkpoint| CheckpointStatus {
-                verified: true,
-                digest: Some(&checkpoint.digest),
-                version: Some(checkpoint.version),
-                pinned: pin.is_some(),
-            }),
+            checkpoint: input.get("checkpoint").map(checkpoint_status).transpose()?,
             bounds: input.get("bounds"),
-            blobs,
+            // `metadataOnly` is an extension of this program. Vectors leave blobs out of the bundle.
+            blobs: (bundle.header.has_blobs && input["metadataOnly"] != true)
+                .then_some(&bundle.blobs),
         },
     )
 }

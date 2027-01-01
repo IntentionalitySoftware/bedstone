@@ -69,6 +69,11 @@ export async function checkpointVectors(suite) {
   const claimed = await kit.checkpoint(before, { at: lapsed.now, edit: (unsigned) => ({ ...unsigned, policyRef: lapsed.policyDigest }) });
   await check("neg-checkpoint-without-checkpoint-policy", "A checkpoint of a repository whose policy defines no checkpointPolicy", lapsed, { ...claimed, atSeq: 2 }, "BindingMismatch");
 
+  await suite.verify("neg-checkpoint-at-seq-zero", "A checkpoint record with atSeq 0", log, "BindingMismatch", { checkpoints: [{ ...v1, atSeq: 0 }] });
+  const shifted = log.clone();
+  shifted.entries = shifted.entries.map((entry) => ({ ...entry, seq: entry.seq + 2 }));
+  await suite.verify("neg-checkpoint-at-seq-before-inception", "A checkpoint record placed before the inception artifact, whose seq is 3", shifted, "BindingMismatch", { checkpoints: [{ ...v1, atSeq: 2 }] });
+
   const two = await base(kit, { checkpointPolicy: { keyIds: ["witness", "founder"], k: 2 } });
   await check("neg-checkpoint-quorum", "One signer where checkpointPolicy.k is 2", two, await kit.checkpoint(two), { errorCode: "QuorumNotMet", reason: "insufficient_signatures", required: 2, achieved: 1 });
 
@@ -91,10 +96,10 @@ export async function syncVectors(suite) {
   const fingerprintAt = async (log, seq) => (await suite.core.stateAt(await kit.stateOf(log), seq).then(suite.core.computeStateFingerprint)).stateFingerprint;
 
   /** A `sync` vector: a replica that holds `held`, with its cursor at `seq`, applies `lines`. */
-  const sync = async (id, description, held, seq, delta, expect, { name = id, base: baseName = `${id}-replica`, cursor, ...input } = {}) =>
+  const sync = async (id, description, held, seq, delta, expect, { name = id, base: baseName = `${id}-replica`, heldBlobs = "all", cursor, ...input } = {}) =>
     suite.add(id, "sync", description, {
       fixture: suite.fixture(name, delta),
-      input: { baseFixture: await suite.log(baseName, held, { logId, toSeq: seq }), cursor: { logId, seq, ...cursor }, ...input },
+      input: { baseFixture: await suite.log(baseName, held, { logId, toSeq: seq, blobs: heldBlobs }), cursor: { logId, seq, ...cursor }, ...input },
       expect,
     });
   /** The records of a bundle with some replaced. The end record follows the others. */
@@ -125,6 +130,18 @@ export async function syncVectors(suite) {
   const without = log.upTo(3).without(stage, approval);
   await sync("sync-delta-with-prerequisite-stage", "A replica without the stage and the approval that the delta promotes", without, 3, since3, applied, { ...bare, name: "sync-delta-apply" });
   await sync("sync-delta-with-prerequisite-for-approval", "A replica without the stage that the delta approves", log.upTo(2).without(stage), 2, await cut(log.upTo(3), 2), { cursor: { logId, seq: 3 } });
+  const contested = log.upTo(1);
+  await contested.stage({ base: log.entries[0].digest, summary: "rival" });
+  await sync("neg-sync-prerequisite-seq-taken", "A prerequisite has the seq of another stage that the replica holds", contested, 3, since3, "DigestMismatch", { name: "sync-delta-apply" });
+  const sided = await base(kit, WITNESSED);
+  const behind = await sided.stage();
+  const content = "only the replica has this\n";
+  await sided.commit({ ref: "side", files: { "side.txt": content } });
+  await sided.promote(behind);
+  const held = sided.upTo(3).without(behind);
+  const reverified = { name: "sync-verify-blobs-from-replica", verifyBlobs: true };
+  await sync("sync-verify-blobs-from-replica", "A commit after an inserted prerequisite is verified again with the blobs of the replica", held, 3, await cut(sided, 3), { cursor: { logId, seq: 4 }, appliedCount: 2 }, reverified);
+  await sync("neg-sync-verify-blobs-unavailable", "The same delta and a replica without its blobs", held, 3, await cut(sided, 3), { errorCode: "BlobUnavailable", sha256: sided.blob(content).sha256 }, { ...reverified, heldBlobs: "none" });
   const nested = await base(kit, WITNESSED);
   const inner = await nested.stage({ sources: [await nested.stage()] });
   await nested.stage({ sources: [inner] });
@@ -195,6 +212,8 @@ export async function syncVectors(suite) {
   [swapped[x], swapped[y]] = [swapped[y], swapped[x]];
   await full("neg-bundle-seq-not-increasing", "Two artifact records in the wrong order", swapped);
   await full("neg-bundle-blobs-out-of-order", "Blob records in descending order", [...whole.filter((line) => !blobs.includes(line) && !line.includes('"type":"end"')), ...[...blobs].reverse(), whole.at(-1)]);
+  await full("neg-bundle-false-header-repo-id", "A header that names another repository than the artifacts, verified without an expectedId", edited(`${whole.join("\n")}\n`, ([header, ...rest]) => [{ ...header, repoId: `bedstone:${"0".repeat(64)}` }, ...rest]), "BindingMismatch");
+  await full("neg-bundle-bad-line-precedes-missing-line-feed", "A bundle with an empty line and without its final line feed", [whole[0], "", ...whole.slice(1)].join("\n"), "DigestMismatch");
   const extra = log.clone().blob("nobody names this");
   await full("neg-bundle-unreferenced-blob", "A blob that no artifact names", edited(`${whole.join("\n")}\n`, (records) => {
     const all = [...records.filter(({ type }) => type === "blob"), { type: "blob", ...extra, bytes: Buffer.from("nobody names this").toString("base64url") }].sort((p, q) => (p.sha256 < q.sha256 ? -1 : 1));
@@ -202,6 +221,9 @@ export async function syncVectors(suite) {
   }));
   const [lost] = blobs.map((line) => JSON.parse(line).sha256);
   await full("neg-bundle-blobs-all-missing-blob", "A bundle with blobs all that lacks one", await kit.bundleLines(log, { logId, omitBlobs: [lost] }), { errorCode: "BlobUnavailable", sha256: lost });
+  const [lower, higher] = ["one", "two"].map((content) => ({ content, ...log.clone().blob(content) })).sort((p, q) => (p.sha256 < q.sha256 ? -1 : 1));
+  const pair = await base(kit, { files: { a: higher.content, b: lower.content } });
+  await full("neg-bundle-blobs-all-missing-two-blobs", "A bundle with blobs all that lacks two, where the tree names the one with the higher digest first", await kit.bundleLines(pair, { logId, omitBlobs: [lower.sha256, higher.sha256] }), { errorCode: "BlobUnavailable", sha256: lower.sha256 });
   await sync("neg-bundle-full-verified-as-delta", "A full bundle applied as a delta", log.upTo(3), 3, whole, "InvalidManifest", replica);
   await suite.add("neg-bundle-delta-verified-as-full", "verify", "A delta verified as a full bundle", { fixture: suite.fixture("sync-delta-apply", since3), expect: "InvalidManifest" });
 }

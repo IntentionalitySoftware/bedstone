@@ -12,7 +12,7 @@ import {
   type Members,
   type Problem,
 } from "./checks.js";
-import { canonicalizeJcs, digestJson, digestSigned, utf8Decode, utf8Encode } from "./encoding.js";
+import { canonicalizeJcs, compareCodeUnits, digestJson, digestSigned, utf8Decode, utf8Encode } from "./encoding.js";
 import { err, invalid, ok, type PlainError, type Result } from "./errors.js";
 import {
   LIMITS,
@@ -491,7 +491,10 @@ export async function decodeCheckpoint(input: JsonInput, expectedDigest?: string
 
 /** The blobs an artifact names (§7.9), each with its declared size. A blob can appear more than once. */
 export function namedBlobs(artifact: Artifact): readonly { readonly sha256: string; readonly size: number }[] {
-  if ("tree" in artifact) return Object.values(artifact.tree);
+  if ("tree" in artifact) {
+    const { tree } = artifact;
+    return Object.keys(tree).sort(compareCodeUnits).map((path) => tree[path]!);
+  }
   if ("entries" in artifact) return artifact.entries;
   if (artifact.kind === "record") return artifact.attachments ?? [];
   return [];

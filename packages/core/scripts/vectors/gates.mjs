@@ -180,6 +180,17 @@ export async function gateVectors(suite) {
 
   {
     const { log, stage } = await start();
+    await log.approve(stage, scoped);
+    const { reviewer, ...others } = log.policy.keys;
+    const critic = await log.keyEntries({ critic: { key: kit.key("reviewer"), ...scopes("security") } });
+    await log.push("policy", { policy: { ...log.policy, keys: { ...others, ...critic } } });
+    await log.reject(stage, { ...scoped, by: "critic" });
+    await log.push("policy", { policy: { ...log.policy, keys: { ...others, reviewer } } });
+    await suite.gates("gates-rejection-under-another-key-id-supersedes-approval", "A key approves, rejects under another key ID, and is registered under the first ID again", log, stage, UNMET, { status: "awaiting_approval", nextActions: REQUEST });
+  }
+
+  {
+    const { log, stage } = await start();
     await suite.append("neg-approval-two-signers", "An approval with two signers", log, ["approval", log.approvalBody(stage, scoped), { by: ["reviewer", "founder"] }], "InvalidManifest");
     const delegation = await log.delegate();
     await suite.append("neg-approval-delegated", "An approval signed through a delegation", log, ["approval", log.approvalBody(stage, scoped), { by: delegated(delegation) }], "InvalidManifest");
@@ -242,6 +253,17 @@ async function ungatedVectors(suite) {
   const own = await seats.log.approve(seats.stage, { by: "founder" });
   await suite.promoteError("ungated-seat-key-signs-promote-and-approval-counts-once", "One key signs the promotion and a cited approval, where two seats are needed", seats.log, await seats.log.make("promote", await seats.log.promoteBody(seats.stage, { approvals: [own] })), {
     reason: "insufficient_signatures", required: 2, achieved: 1, stageDigest: seats.stage, unmetGates: [], nextActions: [{ kind: "collect_quorum_signatures", required: 2, achieved: 1, roles: ["promoter"] }],
+  });
+  const guarded = await base(kit, {
+    keys: { writer: ["stage", "approver", "promoter"] },
+    promotionQuorum: { k: 2, distinctFromAuthor: true },
+    policyQuorum: { k: 1 },
+    pathRules: [{ prefix: "docs", allowedRoles: ["steward"] }],
+  });
+  const draft = await guarded.stage({ files: { "README.md": "# Example\n", "docs/a.md": "a" } }, { by: "writer" });
+  const self = await guarded.approve(draft, { by: "writer" });
+  await suite.promoteError("promote-error-author-approval-outside-path-rules", "The cited approval of an author, who may not change the paths either", guarded, await guarded.make("promote", await guarded.promoteBody(draft, { approvals: [self] })), {
+    reason: "insufficient_signatures", required: 2, achieved: 1, stageDigest: draft,
   });
   const other = await seats.log.approve(seats.stage, { by: "deputy" });
   await suite.append("ungated-seat-filled-by-cited-approval", "A second key fills the second seat with an unscoped approval", seats.log, ["promote", await seats.log.promoteBody(seats.stage, { approvals: [other] })]);

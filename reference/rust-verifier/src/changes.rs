@@ -192,7 +192,7 @@ fn describe_file(
                 "path": path,
                 "sha256": file.sha256,
                 "message": format!(
-                    "Blob content for \"{path}\" was omitted in metadata-only view; only file hashes are reported."
+                    "Blob content for \"{path}\" is unavailable; only file hashes are reported."
                 ),
             })),
         }

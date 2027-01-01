@@ -31,6 +31,15 @@ export async function liveVectors(suite) {
   const approval = await gated.approve(stage, { by: "checker", scope: "security" });
   await suite.accept("neg-live-approver-key-expired-at-now", "The window of the approving key ended between the promotion's signedAt and nowMs", gated, await gated.make("promote", await gated.promoteBody(stage, { approvals: [approval] }), { at: END }), END + 1, { errorCode: "QuorumNotMet", reason: "unmet_gates", required: 1, achieved: 0 }, { offline: true });
 
+  const bare = await base(kit);
+  const unseen = bare.clone();
+  const numbered = await unseen.make("commit", await unseen.commitBody({ files: { 9: "nine", 10: "ten" } }));
+  await suite.add("neg-live-two-blobs-unavailable", "accept", "A commit of the files 10 and 9, neither of which is available. 10 sorts first", {
+    fixture: await suite.log("live-two-blobs-unavailable-log", bare),
+    input: { candidate: numbered.artifact, nowMs: numbered.artifact.signedAt, verifyBlobs: true },
+    expect: { errorCode: "BlobUnavailable", sha256: unseen.blob("ten").sha256 },
+  });
+
   const brief = await base(kit);
   const short = await brief.stage({ ttlMs: 50_000 });
   const expiry = brief.get(short).signedAt + 50_000;

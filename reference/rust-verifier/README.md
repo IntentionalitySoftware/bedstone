@@ -16,7 +16,7 @@ cargo test --manifest-path reference/rust-verifier/Cargo.toml
 cargo test --manifest-path reference/rust-verifier/Cargo.toml --test conformance -- --nocapture
 ```
 
-The conformance test runs every vector of `conformance/v0.3/vectors.json` and compares complete results. When that file is not in the checkout, the test says so and passes without checking anything.
+The conformance test runs every vector of `conformance/v0.3/vectors.json` and compares complete results.
 
 The other tests need no fixtures from outside this folder. `tests/seeds` holds the BEDS-61 signature vectors. The remaining tests build and sign their own repositories from fixed seeds.
 
