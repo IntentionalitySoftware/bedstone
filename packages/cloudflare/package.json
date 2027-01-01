@@ -1,7 +1,7 @@
 {
   "name": "@bedstone/cloudflare",
-  "version": "0.2.0",
-  "description": "Cloudflare Durable Objects (SQLite + FTS5) and R2 adapter, scoped capability tokens, atomic checkpoints, and Claim-Check outbox emitter for Bedstone.",
+  "version": "0.3.0",
+  "description": "Bedstone v0.3 host for Cloudflare Workers: one SQLite Durable Object for each repository, R2 for large blobs, scoped access tokens, signed checkpoints, and an outbox.",
   "license": "MIT",
   "homepage": "https://bedstone.dev",
   "repository": {
@@ -21,7 +21,7 @@
     "fts5",
     "r2",
     "artifact-repository",
-    "capability-tokens",
+    "access-tokens",
     "outbox"
   ],
   "type": "module",

@@ -1,0 +1,16 @@
+# The host without the compatibility flag that ML-DSA-65 needs (§3.8, §21.4).
+name = "bedstone-cloudflare-no-flag"
+main = "../../src/worker.ts"
+compatibility_date = "2025-05-01"
+
+[[durable_objects.bindings]]
+name = "BEDSTONE_DO"
+class_name = "BedstoneDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["BedstoneDO"]
+
+[[r2_buckets]]
+binding = "BEDSTONE_BLOBS"
+bucket_name = "bedstone-blobs"
