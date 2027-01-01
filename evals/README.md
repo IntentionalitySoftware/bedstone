@@ -1,28 +1,13 @@
-# Bedstone Eval Suite — Fuzzing & Performance Benchmarks
+# Evals
 
-Property-based / differential fuzzing and cross-runtime performance benchmarking for `@bedstone/core` and `@bedstone/cloudflare` across **Node 24**, **Bun 1.4.4**, and **Cloudflare Workers (`workerd`)**.
+Fuzzers and benchmarks for Bedstone v0.3. Run `pnpm build` first.
 
-## Quick Commands
+| Command | What it does | Options |
+| --- | --- | --- |
+| `pnpm fuzz` | Mutates the valid bundles of `conformance/v0.3` and verifies each one in Node, in Bun, and in workerd. The three must give the same result, none may throw, and a change that is still accepted must not change the repository or its state. | `--seed <n>`, `--cases <n>` (10,000) |
+| `pnpm fuzz:smoke` | The same with 1,000 cases. CI runs it. | `--seed <n>` |
+| `pnpm fuzz:rust` | Grows random repositories and compares `@bedstone/core` with the Rust reference verifier (§22.4 of the specification). Needs Cargo. | `--seed <n>`, `--scenarios <n>` |
+| `pnpm bench` | Times signatures, hashing, and bundle verification in Node, in Bun, and in workerd | `--batch-ms <n>` |
+| `pnpm bench:host` | Times accepted writes against the Cloudflare host in a local workerd, as the log grows | `--artifacts <n>`, `--samples <n>` |
 
-Build workspace packages first (`pnpm build`), then run:
-
-| Script | Description | Key Flags |
-| :--- | :--- | :--- |
-| `pnpm fuzz` | Run all 3 fuzzing suites (stateful DO, mutation, cross-runtime differential) | `--seed=<N>`, `--runs=<N>`, `--steps=<N>`, `--mutations=<N>`, `--cases=<N>`, `--json` |
-| `pnpm fuzz:smoke` | Fast bounded CI smoke run (< 2 s) | `--seed=<N>`, `--json` |
-| `pnpm fuzz:stateful` | Seeded Stateful DAG + Reducer + `BedstoneDO` SQLite/FTS5/R2 + Node/Bun offline verifier | `--seed=<N>`, `--runs=<N>`, `--steps=<N>`, `--json` |
-| `pnpm fuzz:mutation` | Fail-closed mutation fuzzer across manifests, JCS, DER, WebAuthn, bundles, and blobs | `--seed=<N>`, `--mutations=<N>`, `--json` |
-| `pnpm fuzz:diff` | Cross-runtime differential fuzzer (Node 24 vs. Bun 1.4.4 vs. `workerd`) | `--seed=<N>`, `--cases=<N>`, `--json` |
-| `pnpm bench` | Core microbenchmarks across Node 24, Bun 1.4.4, and `workerd` | `--batch-ms=<N>`, `--json` |
-| `pnpm bench:workers` | Cloudflare `BedstoneDO` SQLite + FTS5 + R2 scale, spillover, GC & CAS benchmarks | `--samples=<N>`, `--quick`, `--json` |
-| `pnpm bench:all` | Run both `bench` and `bench:workers` | — |
-
-## Layout
-
-```text
-evals/
-  shared/      # Deterministic PRNG, percentile stats, Markdown tables, crypto fixtures, wrangler host
-  workers/     # workerd eval Worker wrapping BedstoneDO + /eval/diff + /eval/bench-core + /eval/do-rpc
-  fuzz/        # Stateful DAG+DO fuzzer, fail-closed mutation fuzzer, 3-runtime differential fuzzer
-  bench/       # Core 3-runtime microbenchmarks & BedstoneDO SQLite/R2 scale benchmarks
-```
+`workers/` holds the Worker that the suites run in. It is the Bedstone host with two more routes, and sets the `webcrypto_modern_algorithms` flag that ML-DSA-65 needs.

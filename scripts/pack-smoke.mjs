@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const KEEP = process.argv.includes("--keep");
+const VERSION = "0.3.0";
 const WORK_DIR = process.env["BEDSTONE_PACK_SMOKE_DIR"] || "/tmp/bedstone-pack-smoke";
 
 const PACKAGES = [
@@ -97,7 +98,7 @@ try {
     assert(!packedPkgRaw.includes("workspace:"), `${pkg.name} packed package.json contains workspace: specifier`);
     const packedPkg = JSON.parse(packedPkgRaw);
 
-    assert(packedPkg.version === "0.2.0", `${pkg.name} version expected 0.2.0, got ${packedPkg.version}`);
+    assert(packedPkg.version === VERSION, `${pkg.name} version expected ${VERSION}, got ${packedPkg.version}`);
     assert(packedPkg.license === "MIT", `${pkg.name} license expected MIT`);
     assert(packedPkg.homepage === "https://bedstone.dev", `${pkg.name} homepage mismatch`);
     assert(packedPkg.publishConfig?.access === "public", `${pkg.name} publishConfig.access must be public`);
@@ -115,9 +116,16 @@ try {
     assert(packedPkg.types === "./dist/index.d.ts", `${pkg.name} types mismatch`);
 
     const packedReadme = run("tar", ["-xOf", tgzPath, "package/README.md"]);
+    const codeFiles = files.filter((f) => /\.(?:js|d\.ts)$|\/tools\.json$/.test(f));
+    const packedCode = run("tar", ["-xOf", tgzPath, ...codeFiles], { maxBuffer: 2 ** 28 });
     for (const pat of FORBIDDEN_PATTERNS) {
       assert(!pat.test(packedPkgRaw), `${pkg.name} package.json leaked consumer identifier matching ${pat}`);
       assert(!pat.test(packedReadme), `${pkg.name} README.md leaked consumer identifier matching ${pat}`);
+      assert(!pat.test(packedCode), `${pkg.name} leaked consumer identifier matching ${pat} in dist or tools.json`);
+    }
+
+    for (const target of Object.values(packedPkg.exports).flatMap((entry) => (typeof entry === "string" ? [entry] : Object.values(entry)))) {
+      assert(files.includes(target.replace("./", "package/")), `${pkg.name} missing exported file ${target}`);
     }
 
     if (pkg.name === "@bedstone/core") {
@@ -125,6 +133,7 @@ try {
         Object.keys(packedPkg.dependencies || {}).length === 0,
         `@bedstone/core must have 0 runtime dependencies`,
       );
+      assert(packedPkg.peerDependencies === undefined, "@bedstone/core must have no peer dependencies");
       assert(files.includes("package/tools.json"), "@bedstone/core missing tools.json");
       assert(
         packedPkg.exports?.["./tools.json"] === "./tools.json",
@@ -135,7 +144,7 @@ try {
     if (pkg.name === "@bedstone/cloudflare") {
       const deps = Object.keys(packedPkg.dependencies || {});
       assert(
-        deps.length === 1 && deps[0] === "@bedstone/core" && packedPkg.dependencies["@bedstone/core"] === "^0.2.0",
+        deps.length === 1 && deps[0] === "@bedstone/core" && packedPkg.dependencies["@bedstone/core"] === `^${VERSION}`,
         `@bedstone/cloudflare dependencies mismatch: ${JSON.stringify(packedPkg.dependencies)}`,
       );
     }
@@ -143,7 +152,7 @@ try {
     if (pkg.name === "@bedstone/cli") {
       const deps = Object.keys(packedPkg.dependencies || {});
       assert(
-        deps.length === 1 && deps[0] === "@bedstone/core" && packedPkg.dependencies["@bedstone/core"] === "^0.2.0",
+        deps.length === 1 && deps[0] === "@bedstone/core" && packedPkg.dependencies["@bedstone/core"] === `^${VERSION}`,
         `@bedstone/cli dependencies mismatch: ${JSON.stringify(packedPkg.dependencies)}`,
       );
       assert(packedPkg.bin?.bedstone === "./dist/bin.js", "@bedstone/cli bin.bedstone must be ./dist/bin.js");
@@ -157,16 +166,13 @@ try {
     if (pkg.name === "@bedstone/rivet") {
       const deps = Object.keys(packedPkg.dependencies || {});
       assert(
-        deps.length === 1 && deps[0] === "@bedstone/core" && packedPkg.dependencies["@bedstone/core"] === "^0.2.0",
+        deps.length === 1 && deps[0] === "@bedstone/core" && packedPkg.dependencies["@bedstone/core"] === `^${VERSION}`,
         `@bedstone/rivet dependencies mismatch: ${JSON.stringify(packedPkg.dependencies)}`,
       );
       assert(
         packedPkg.peerDependencies?.rivetkit === "^3.1.3",
         `@bedstone/rivet peerDependencies mismatch: ${JSON.stringify(packedPkg.peerDependencies)}`,
       );
-      for (const target of Object.values(packedPkg.exports).flatMap((entry) => Object.values(entry))) {
-        assert(files.includes(target.replace("./", "package/")), `@bedstone/rivet missing exported file ${target}`);
-      }
     }
 
     report.push({
@@ -197,89 +203,71 @@ try {
     esmScript,
     `
 import {
-  EXPLAIN_SCHEMA_VERSION,
-  FORMAT_VERSION,
-  computeTreeDigest,
-  createMemoryBlobStore,
+  createSigner,
+  digestJson,
+  encodeBundle,
   explainArtifact,
-  generateEd25519KeyPair,
+  generateKeyPair,
   sha256Hex,
-  signArtifactEd25519,
+  signManifest,
   utf8Encode,
-  verifyRepository,
+  verifyBundle,
 } from "@bedstone/core";
 import toolsCatalog from "@bedstone/core/tools.json" with { type: "json" };
 
-if (!toolsCatalog || toolsCatalog.version !== "0.2.0" || !Array.isArray(toolsCatalog.tools) || !toolsCatalog.tools.some((t) => t.name === "bedstone_explain") || !toolsCatalog.$defs?.ExplainResult) {
-  throw new Error("tools.json catalog version/tools/bedstone_explain check failed");
+function must(result) {
+  if (!result.ok) throw new Error(result.error.code + ": " + result.error.message);
+  return result.value;
 }
 
-const key = await generateEd25519KeyPair();
-const blobs = createMemoryBlobStore();
+const { version, tools, $defs } = toolsCatalog;
+if (version !== "${VERSION}" || !tools.some(({ name }) => name === "bedstone_explain") || !$defs.ExplainResult || !$defs.SubmissionResult) {
+  throw new Error("tools.json catalog check failed");
+}
+
+const founder = must(await generateKeyPair("ml-dsa-65"));
 const content = utf8Encode("hello from external smoke\\n");
-const sha = await sha256Hex(content);
-await blobs.put(sha, content);
-const tree = { "hello.txt": { sha256: sha, size: content.byteLength, mode: "100644" } };
-const treeDigest = await computeTreeDigest(tree);
-if (!treeDigest.ok) throw new Error(treeDigest.error.message);
-const unsigned = {
-  format: FORMAT_VERSION,
+const sha256 = await sha256Hex(content);
+const tree = { "hello.txt": { sha256, size: content.length, mode: "100644" } };
+const { artifact, digest } = must(await signManifest({
+  version: "0.3",
   kind: "inception",
-  signed_at: Date.now(),
-  rp_id: "smoke.example",
-  allowed_origins: ["https://smoke.example"],
+  signedAt: Date.now(),
+  signers: [{ keyId: "founder" }],
+  rpId: "smoke.example",
+  allowedOrigins: ["https://smoke.example"],
   policy: {
-    signers: {
-      founder: {
-        id: "founder",
-        algorithm: "ed25519",
-        public_key: key.publicKeyBase64Url,
-        roles: ["promoter", "steward", "contributor", "stage", "approver"],
-      },
-    },
-    promotionQuorum: { k: 1, roles: ["promoter"] },
+    keys: { founder: { id: "founder", type: "ml-dsa-65", publicKey: founder.publicKey, roles: ["promoter", "steward"] } },
+    promotionQuorum: { k: 1 },
   },
-  initial_tree: tree,
-  tree_digest: treeDigest.value,
-};
-const sig = await signArtifactEd25519(key.privateKey, "founder", unsigned);
-if (!sig.ok) throw new Error(sig.error.message);
-const inception = { ...unsigned, signatures: [sig.value] };
-const verified = await verifyRepository({ artifacts: [inception], ports: { blobs } });
-const dynCore = await import("@bedstone/core");
-const dynTools = await import("@bedstone/core/tools.json", { with: { type: "json" } });
-if (typeof dynCore.verifyRepository !== "function" || typeof dynCore.explainArtifact !== "function" || !Array.isArray(dynTools.default.tools)) {
-  throw new Error("Dynamic ESM import check failed");
-}
-if (!verified.ok) throw new Error(verified.error.message);
-const explained = await explainArtifact({
-  state: verified.value,
-  blobs,
-  subject: "main",
-  asOfMs: Date.now(),
-  source: "local",
-  expectedId: verified.value.bedstoneId,
-});
-if (!explained.ok || explained.value.schemaVersion !== EXPLAIN_SCHEMA_VERSION || explained.value.status !== "committed") {
-  throw new Error("explainArtifact pack smoke check failed");
-}
+  tree,
+  treeDigest: must(await digestJson(tree)),
+}, [createSigner(founder)]));
+
+const repoId = "bedstone:" + digest;
+const { verifyRepository } = await import("@bedstone/core");
+const state = must(await verifyRepository([{ artifact }]));
+const bundle = must(await encodeBundle(state, { logId: "0".repeat(32), blobs: new Map([[sha256, content]]) }));
+const verified = must(await verifyBundle(bundle, { expectedId: repoId, verifyBlobs: true }));
+const explained = must(await explainArtifact({ state, subject: { ref: "main" }, asOfMs: Date.now(), source: "local", expectedId: repoId }));
+if (explained.schemaVersion !== 2 || explained.subject.digest !== digest) throw new Error("explainArtifact check failed");
 
 console.log(JSON.stringify({
   ok: true,
-  bedstoneId: verified.value.bedstoneId,
-  toolsCount: toolsCatalog.tools.length,
-  defsCount: Object.keys(toolsCatalog.$defs || {}).length,
+  repoId: verified.result.repoId,
+  toolsCount: tools.length,
+  defsCount: Object.keys($defs).length,
 }));
 `,
   );
   const esmResult = JSON.parse(run(process.execPath, [esmScript], { cwd: consumerDir }));
-  assert(esmResult.ok === true && esmResult.bedstoneId.startsWith("bedstone:"), "ESM import smoke failed");
+  assert(esmResult.ok === true && esmResult.repoId.startsWith("bedstone:"), "ESM import smoke failed");
 
-  // 2. Installed @bedstone/rivet: the entry points that do not load the rivetkit peer, which --offline cannot install
-  const rivetDir = mkdtempSync(join(WORK_DIR, "rivet-consumer-"));
+  // 2. Installed hosts: the entry points that load without workerd and without the rivetkit peer, which --offline cannot install
+  const hostsDir = mkdtempSync(join(WORK_DIR, "hosts-consumer-"));
   writeFileSync(
-    join(rivetDir, "package.json"),
-    JSON.stringify({ name: "bedstone-rivet-external-smoke", private: true, type: "module" }, null, 2) + "\n",
+    join(hostsDir, "package.json"),
+    JSON.stringify({ name: "bedstone-hosts-external-smoke", private: true, type: "module" }, null, 2) + "\n",
   );
   run(
     "npm",
@@ -290,30 +278,39 @@ console.log(JSON.stringify({
       "--offline",
       "--legacy-peer-deps",
       tarballs["@bedstone/core"],
+      tarballs["@bedstone/cloudflare"],
       tarballs["@bedstone/rivet"],
     ],
-    { cwd: rivetDir },
+    { cwd: hostsDir },
   );
-  const rivetScript = join(rivetDir, "rivet-smoke.mjs");
+  const hostsScript = join(hostsDir, "hosts-smoke.mjs");
   writeFileSync(
-    rivetScript,
+    hostsScript,
     `
-import { signCapabilityToken, verifyCapabilityToken } from "@bedstone/rivet/tokens";
+import { issueTokenHs256, verifyToken } from "@bedstone/cloudflare/tokens";
 import { FsBlobStore } from "@bedstone/rivet/fs-blob-store";
+import { createToken, TokenVerifier } from "@bedstone/rivet/tokens";
 
 const hmacSecret = "pack-smoke-hmac-secret-0123456789abcdef";
-const bedstoneId = "bedstone:" + "a".repeat(64);
-const token = await signCapabilityToken({ bedstoneId, scopes: ["read"], keyId: "smoke", ttlMs: 60000 }, { hmacSecret });
-if (!token.ok) throw new Error(token.error.message);
-const verified = await verifyCapabilityToken(token.value, { hmacSecret }, { expectedBedstoneId: bedstoneId, requiredScope: "read" });
-if (!verified.ok) throw new Error(verified.error.message);
+const now = Date.now();
+const claims = { repoKey: "smoke", subject: "smoke", scopes: ["read"] };
+
+const workerToken = await issueTokenHs256({ ...claims, issuedAt: now, expiresAt: now + 60000 }, hmacSecret);
+const worker = await verifyToken(workerToken, { hmacSecret }, now);
+if (!worker.ok || worker.value.repoKey !== "smoke") throw new Error("@bedstone/cloudflare/tokens check failed");
+
+const actorToken = await createToken({ ...claims, issuedAt: now, ttlMs: 60000 }, { hmacSecret });
+if (!actorToken.ok) throw new Error(actorToken.error.message);
+const actor = await new TokenVerifier({ hmacSecret }).verify(actorToken.value, now);
+if (actor?.claims.repoKey !== "smoke") throw new Error("@bedstone/rivet/tokens check failed");
+
 console.log(JSON.stringify({ ok: typeof FsBlobStore === "function" }));
 `,
   );
-  const rivetResult = JSON.parse(run(process.execPath, [rivetScript], { cwd: rivetDir }));
-  assert(rivetResult.ok === true, "@bedstone/rivet import smoke failed");
+  const hostsResult = JSON.parse(run(process.execPath, [hostsScript], { cwd: hostsDir }));
+  assert(hostsResult.ok === true, "host import smoke failed");
 
-  // 3. Installed bedstone CLI binary E2E: --help, keygen, init, policy admit, stage, promote, export, verify
+  // 3. Installed bedstone CLI binary E2E: --help, init, policy admit, stage, promote, record, export, verify, explain
   const bedstoneBin = join(consumerDir, "node_modules", ".bin", "bedstone");
   const repoDir = join(consumerDir, "smoke-repo");
   mkdirSync(repoDir, { recursive: true });
@@ -321,74 +318,31 @@ console.log(JSON.stringify({ ok: typeof FsBlobStore === "function" }));
   const helpOut = run(bedstoneBin, ["--help"], { cwd: repoDir });
   assert(helpOut.includes("Usage:") && helpOut.includes("bedstone <command>"), "--help output missing Usage");
 
-  const versionRes = JSON.parse(run(bedstoneBin, ["--version", "--json"], { cwd: repoDir }));
-  assert(versionRes.ok === true && versionRes.version === "0.2.0", "CLI --version expected 0.2.0");
+  // A command that fails exits with a code other than 0, which makes `run` throw.
+  const cli = (...args) => JSON.parse(run(bedstoneBin, [...args, "--json"], { cwd: repoDir }));
+  assert(cli("--version").version === VERSION, `CLI --version expected ${VERSION}`);
 
-  const initRes = JSON.parse(
-    run(bedstoneBin, ["init", "--rp-id", "smoke.example", "--key-id", "founder", "--json"], { cwd: repoDir }),
-  );
-  assert(initRes.ok === true && initRes.bedstoneId.startsWith("bedstone:"), "init failed");
+  const { repoId } = cli("init", "--rp-id", "smoke.example");
+  assert(repoId.startsWith("bedstone:"), "init failed");
+  const admitted = cli("policy", "admit", "agent-1", "--roles", "stage", "--generate");
+  assert(admitted.keyId === "agent-1" && admitted.profile === "ml-dsa-65", "policy admit --generate must create an ML-DSA-65 key");
 
-  const keygenRes = JSON.parse(
-    run(bedstoneBin, ["keygen", "--key-id", "agent-1", "--json"], { cwd: repoDir }),
-  );
-  assert(keygenRes.ok === true && keygenRes.keyId === "agent-1", "keygen failed");
-
-  const admitRes = JSON.parse(
-    run(
-      bedstoneBin,
-      [
-        "policy",
-        "admit",
-        "--key-id",
-        "agent-1",
-        "--roles",
-        "stage",
-        "--key",
-        "founder",
-        "--json",
-      ],
-      { cwd: repoDir },
-    ),
-  );
-  assert(admitRes.ok === true, "policy admit failed");
-
-  const filePath = join(repoDir, "README.md");
-  writeFileSync(filePath, "# Bedstone External Tarball Smoke\n");
-
-  const stageRes = JSON.parse(
-    run(
-      bedstoneBin,
-      ["stage", "--file", "README.md", "--key", "agent-1", "--summary", "Add README", "--json"],
-      { cwd: repoDir },
-    ),
-  );
-  assert(stageRes.ok === true && typeof stageRes.stageDigest === "string", "stage failed");
-
-  const promoteRes = JSON.parse(
-    run(
-      bedstoneBin,
-      ["promote", stageRes.stageDigest, "--ref", "main", "--key", "founder", "--message", "Promote README", "--json"],
-      { cwd: repoDir },
-    ),
-  );
-  assert(promoteRes.ok === true && promoteRes.ref === "main" && typeof promoteRes.promoteDigest === "string", "promote failed");
+  writeFileSync(join(repoDir, "README.md"), "# Bedstone External Tarball Smoke\n");
+  const stage = cli("stage", "--file", "README.md", "--key", "agent-1", "--summary", "Add README");
+  const promotion = cli("promote", stage.digest, "--key", "founder", "--message", "Promote README");
+  assert(promotion.ref === "main" && promotion.sourceStages[0] === stage.digest, "promote failed");
+  const record = cli("record", "--topic", "note", "--payload", '{"ok":true}', "--target", promotion.digest);
+  assert(record.kind === "record", "record failed");
 
   const bundlePath = join(consumerDir, "exported.ndjson");
-  const exportRes = JSON.parse(
-    run(bedstoneBin, ["export", "--out", bundlePath, "--json"], { cwd: repoDir }),
+  const exported = cli("export", "--out", bundlePath);
+  const verified = cli("verify", bundlePath, "--expected-id", repoId);
+  assert(
+    verified.repoId === repoId && verified.blobCount === 1 && verified.fingerprint.stateFingerprint === exported.headStateFingerprint,
+    "verify failed",
   );
-  assert(exportRes.ok === true && exportRes.blobCount >= 1, "export failed");
-
-  const verifyRes = JSON.parse(
-    run(bedstoneBin, ["verify", bundlePath, "--expected-id", initRes.bedstoneId, "--json"], { cwd: consumerDir }),
-  );
-  assert(verifyRes.ok === true && verifyRes.verified === true && verifyRes.bedstoneId === initRes.bedstoneId, "verify failed");
-
-  const explainRes = JSON.parse(
-    run(bedstoneBin, ["explain", "main", "--bundle", bundlePath, "--expected-id", initRes.bedstoneId, "--json"], { cwd: consumerDir }),
-  );
-  assert(explainRes.ok === true && explainRes.schemaVersion === 1 && explainRes.status === "promoted", "explain failed");
+  const explained = cli("explain", stage.digest, "--bundle", bundlePath, "--expected-id", repoId);
+  assert(explained.schemaVersion === 2 && explained.status === "promoted", "explain failed");
 
   console.log(
     JSON.stringify(
@@ -396,15 +350,15 @@ console.log(JSON.stringify({ ok: typeof FsBlobStore === "function" }));
         ok: true,
         tarballs: report,
         esmSmoke: esmResult,
-        rivetSmoke: rivetResult,
+        hostsSmoke: hostsResult,
         cliSmoke: {
-          bedstoneId: initRes.bedstoneId,
-          admittedKey: keygenRes.keyId,
-          stageDigest: stageRes.stageDigest,
-          promoteDigest: promoteRes.promoteDigest,
+          repoId,
+          admittedKey: admitted.keyId,
+          stageDigest: stage.digest,
+          promoteDigest: promotion.digest,
           bundleBytes: statSync(bundlePath).size,
-          verifiedArtifacts: verifyRes.artifactCount,
-          verifiedRefs: verifyRes.refs,
+          verifiedArtifacts: verified.artifactCount,
+          verifiedRefs: verified.refs,
         },
       },
       null,

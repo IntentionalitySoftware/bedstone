@@ -1,5 +1,18 @@
+import { readdir, readFile } from "node:fs/promises";
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
+
+const SUITE = new URL("../../conformance/v0.3/", import.meta.url);
+
+/**
+ * Serves the conformance suite to workerd, and the names of its fixtures at `/`. As imported modules the largest
+ * fixtures exceed the message size of the socket between Vitest and workerd, which ends the process.
+ */
+async function serveSuite(request: { readonly url: string }): Promise<Response> {
+  const path = new URL(request.url).pathname.slice(1);
+  if (path === "") return Response.json((await readdir(new URL("fixtures/", SUITE))).sort().map((name) => `fixtures/${name}`));
+  return new Response(await readFile(new URL(path, SUITE)));
+}
 
 const workerd = (configPath: string) =>
   cloudflareTest({
@@ -13,6 +26,7 @@ const workerd = (configPath: string) =>
         // A limits object of its own for each Durable Object, which a test can change.
         BEDSTONE_RESOURCE_LIMITS: "{}",
       },
+      serviceBindings: { CONFORMANCE_SUITE: serveSuite },
     },
   });
 

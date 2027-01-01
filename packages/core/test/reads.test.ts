@@ -179,6 +179,15 @@ describe("the package", () => {
     expect(new Set(tools.map(({ name }: { name: string }) => name)).size).toBe(tools.length);
   });
 
+  it("describes what core and the hosts answer to a submission with one schema", () => {
+    const { $defs, tools } = catalog;
+    const submitting = tools.filter(({ inputSchema }: { inputSchema: { properties?: object } }) => "artifact" in (inputSchema.properties ?? {}));
+    expect(submitting).toHaveLength(core.ARTIFACT_KINDS.length);
+    for (const { name, outputSchema } of submitting) expect([name, outputSchema]).toEqual([name, { $ref: "#/$defs/SubmissionResult" }]);
+    const { required, properties } = $defs.SubmissionResult;
+    expect([required, Object.keys(properties)]).toEqual([["digest"], ["digest", "seq", "logId", "stateFingerprint"]]);
+  });
+
   it("gives every error a class and a status", () => {
     expect(core.errorHttpStatus("PolicyRefStale")).toBe(409);
     expect(core.errorClass("ReferenceUnresolved")).toBe("evidence_missing");

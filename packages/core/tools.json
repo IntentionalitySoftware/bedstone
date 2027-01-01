@@ -2080,6 +2080,29 @@
         }
       }
     },
+    "SubmissionResult": {
+      "type": "object",
+      "description": "Names the accepted artifact. A store that numbers its log adds where the artifact is and the state after it.",
+      "additionalProperties": false,
+      "required": [
+        "digest"
+      ],
+      "properties": {
+        "digest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "logId": {
+          "$ref": "#/$defs/LogId"
+        },
+        "stateFingerprint": {
+          "$ref": "#/$defs/Fingerprint"
+        }
+      }
+    },
     "CheckpointResult": {
       "type": "object",
       "additionalProperties": false,
@@ -4177,16 +4200,7 @@
         }
       },
       "outputSchema": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "digest"
-        ],
-        "properties": {
-          "digest": {
-            "$ref": "#/$defs/Digest"
-          }
-        }
+        "$ref": "#/$defs/SubmissionResult"
       }
     },
     {
@@ -4205,16 +4219,7 @@
         }
       },
       "outputSchema": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "digest"
-        ],
-        "properties": {
-          "digest": {
-            "$ref": "#/$defs/Digest"
-          }
-        }
+        "$ref": "#/$defs/SubmissionResult"
       }
     },
     {
@@ -4233,16 +4238,7 @@
         }
       },
       "outputSchema": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "digest"
-        ],
-        "properties": {
-          "digest": {
-            "$ref": "#/$defs/Digest"
-          }
-        }
+        "$ref": "#/$defs/SubmissionResult"
       }
     },
     {
@@ -4261,16 +4257,7 @@
         }
       },
       "outputSchema": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "digest"
-        ],
-        "properties": {
-          "digest": {
-            "$ref": "#/$defs/Digest"
-          }
-        }
+        "$ref": "#/$defs/SubmissionResult"
       }
     },
     {
@@ -4289,16 +4276,7 @@
         }
       },
       "outputSchema": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "digest"
-        ],
-        "properties": {
-          "digest": {
-            "$ref": "#/$defs/Digest"
-          }
-        }
+        "$ref": "#/$defs/SubmissionResult"
       }
     },
     {
@@ -4317,16 +4295,7 @@
         }
       },
       "outputSchema": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "digest"
-        ],
-        "properties": {
-          "digest": {
-            "$ref": "#/$defs/Digest"
-          }
-        }
+        "$ref": "#/$defs/SubmissionResult"
       }
     },
     {
@@ -4345,16 +4314,7 @@
         }
       },
       "outputSchema": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "digest"
-        ],
-        "properties": {
-          "digest": {
-            "$ref": "#/$defs/Digest"
-          }
-        }
+        "$ref": "#/$defs/SubmissionResult"
       }
     },
     {
@@ -4373,16 +4333,7 @@
         }
       },
       "outputSchema": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "digest"
-        ],
-        "properties": {
-          "digest": {
-            "$ref": "#/$defs/Digest"
-          }
-        }
+        "$ref": "#/$defs/SubmissionResult"
       }
     },
     {
@@ -4401,16 +4352,7 @@
         }
       },
       "outputSchema": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "digest"
-        ],
-        "properties": {
-          "digest": {
-            "$ref": "#/$defs/Digest"
-          }
-        }
+        "$ref": "#/$defs/SubmissionResult"
       }
     },
     {

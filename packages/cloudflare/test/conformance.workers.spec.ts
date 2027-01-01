@@ -6,33 +6,37 @@ import { ContentCache, Store, writeParts } from "../src/store.js";
 import { core, kit, type Loose } from "./host.js";
 // @ts-expect-error The evaluator is plain JavaScript, shared with core.
 import { comparable, createEvaluator } from "../../core/scripts/evaluate-vector.mjs";
-import vectors from "../../../conformance/v0.3/vectors.json?raw";
 
-const ROOT = "../../../conformance/v0.3/";
-const files = import.meta.glob<string>("../../../conformance/v0.3/**/*.{ndjson,json}", { query: "?raw", import: "default", eager: true });
-const load = (path: string): Uint8Array => core.utf8Encode(files[ROOT + path] ?? `missing ${path}`);
+async function load(path: string): Promise<Uint8Array> {
+  const response = await env.CONFORMANCE_SUITE.fetch(`https://suite.invalid/${path}`);
+  if (!response.ok) throw new Error(`${path} is not in the suite`);
+  return new Uint8Array(await response.arrayBuffer());
+}
+const json = async (path: string) => JSON.parse(new TextDecoder().decode(await load(path)));
 const canonical = (value: unknown): string => kit.jcs(JSON.parse(JSON.stringify(value)));
 
 describe("the conformance suite of v0.3", () => {
   it("passes in workerd", async () => {
-    const suite = JSON.parse(vectors);
+    const suite = await json("vectors.json");
     const evaluate = createEvaluator(core, load);
     const failed: string[] = [];
     for (const vector of suite.vectors) {
       const actual = await evaluate(vector);
       if (canonical(comparable(actual)) !== canonical(comparable(vector.expected))) failed.push(vector.id);
     }
-    expect(suite.vectors.length).toBeGreaterThan(1_000);
+    console.log(`workerd: ${suite.vectors.length - failed.length}/${suite.vectors.length} vectors`);
+    expect(suite.vectors.length).toBeGreaterThanOrEqual(1_065);
     expect(failed).toEqual([]);
   }, 120_000);
 
   it("gives the same conclusions over the SQLite state as over the state in memory", async () => {
-    const fixtures = Object.entries(files).filter(([path]) => path.endsWith(".ndjson"));
+    const fixtures = ((await json("")) as string[]).filter((path) => path.endsWith(".ndjson"));
     const stub = env.BEDSTONE_DO.get(env.BEDSTONE_DO.idFromName("conformance"));
     const counts = await runInDurableObject(stub, async (_host: DurableObject, { storage }) => {
       const { sql } = storage;
       const seen = { logs: 0, accepted: 0, refused: 0 };
-      for (const [path, text] of fixtures) {
+      for (const path of fixtures) {
+        const text = new TextDecoder().decode(await load(path));
         const records = text.split("\n").flatMap((line) => {
           try {
             return [JSON.parse(line)];

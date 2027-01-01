@@ -9,8 +9,8 @@ permissions:
   contents: read
 
 jobs:
-  verify:
-    name: Typecheck, Build, Node 24 & Bun Parity
+  core:
+    name: Core & CLI (Node 24, Bun 1.4.4), packages
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -25,30 +25,13 @@ jobs:
           node-version: "24"
           cache: "pnpm"
 
-      - name: Setup Bun
+      - name: Setup Bun 1.4.4
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: "1.4.4"
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
-
-      - name: Verify zero external runtime dependencies (@bedstone/core and @bedstone/cli)
-        run: |
-          node -e '
-            const fs = require("node:fs");
-            const coreDeps = Object.keys(JSON.parse(fs.readFileSync("packages/core/package.json", "utf8")).dependencies || {});
-            if (coreDeps.length > 0) {
-              console.error("@bedstone/core must have zero runtime dependencies, found:", coreDeps);
-              process.exit(1);
-            }
-            const cliDeps = Object.keys(JSON.parse(fs.readFileSync("packages/cli/package.json", "utf8")).dependencies || {});
-            const unexpected = cliDeps.filter((d) => d !== "@bedstone/core");
-            if (unexpected.length > 0) {
-              console.error("@bedstone/cli must have zero external runtime dependencies, found:", unexpected);
-              process.exit(1);
-            }
-          '
 
       - name: Typecheck
         run: pnpm typecheck
@@ -56,26 +39,61 @@ jobs:
       - name: Build
         run: pnpm build
 
-      - name: Test (Node 24 / Vitest)
+      - name: Test core and CLI (Node 24)
         run: pnpm test
 
-      - name: Test (Cloudflare Workers / workerd)
-        run: pnpm test:cloudflare
-
-      - name: Test (Rivet Actors / real rivetkit engine)
-        run: pnpm test:rivet
-
-      - name: Protocol conformance suite (Node 24 + Bun)
-        run: pnpm test:conformance && bun scripts/run-conformance.mjs
-
-      - name: Cross-runtime parity (Bun + Node 24)
+      - name: Test core and CLI, compare output with Node (Bun 1.4.4)
         run: pnpm test:bun
 
-      - name: Typecheck evals & run bounded fuzz smoke suite (<5s)
+      - name: Conformance v0.3 (Node 24)
+        run: pnpm test:conformance
+
+      - name: Conformance v0.3 (Bun 1.4.4)
+        run: bun scripts/run-conformance.mjs
+
+      - name: Pack, install, and run all four packages
+        run: pnpm pack:smoke
+
+      - name: Typecheck evals and fuzz Node, Bun, and workerd
         run: pnpm evals:typecheck && pnpm fuzz:smoke
 
+  hosts:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Cloudflare host (workerd)
+            script: test:cloudflare
+          - name: Rivet host (Rivet engine)
+            script: test:rivet
+          - name: CLI against both hosts
+            script: test:hosts
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm build
+
+      - name: Test
+        run: pnpm ${{ matrix.script }}
+
   rust:
-    name: Rust Reference Verifier
+    name: Rust reference verifier
     runs-on: ubuntu-latest
     env:
       RUST_TOOLCHAIN: "1.99.0"
@@ -86,7 +104,7 @@ jobs:
 
       - name: Setup Rust
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy --component rustfmt
           rustup default "$RUST_TOOLCHAIN"
 
       - name: Cache Cargo dependencies and build output
@@ -98,8 +116,11 @@ jobs:
             reference/rust-verifier/target
           key: cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('reference/rust-verifier/Cargo.lock') }}
 
-      - name: Test (including all conformance/v0.2 vectors)
-        run: cargo test --locked --manifest-path "$MANIFEST"
+      - name: Format
+        run: cargo fmt --manifest-path "$MANIFEST" --check
 
       - name: Clippy
         run: cargo clippy --locked --manifest-path "$MANIFEST" --all-targets -- -D warnings
+
+      - name: Test, with every vector of conformance/v0.3
+        run: cargo test --locked --manifest-path "$MANIFEST"

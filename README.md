@@ -1,90 +1,104 @@
 # Bedstone
 
-Lightweight, open-source, Fossil-inspired **cryptographic artifact repository** for Cloudflare Durable Objects (SQLite + R2) and Rivet Actors.
+Signed, verifiable artifact repositories. Bedstone keeps files, decisions, and records in one append-only log of signed artifacts. It hosts a repository on Cloudflare Durable Objects or on Rivet Actors, and anyone can verify it offline.
 
-> **Core invariant:** Validity lives in the signed artifact DAG, not the host. Any consumer or offline CLI can verify an entire repository from its signed `inception` artifact without trusting the hosting platform.
+> **Core invariant:** validity lives in the signed log, not in the host. Whoever holds the log and the repository ID can verify all of it without trusting the server it came from.
+
+This is version 0.3. It does not read v0.2 repositories, bundles, or tokens.
 
 ## Packages
 
-| Package | Status | Description |
-| --- | --- | --- |
-| `@bedstone/core` | Implemented | Zero-dependency TypeScript core: RFC 8785 JCS, standard WebCrypto (`SHA-256`, `Ed25519`, `ECDSA P-256` WebAuthn assertions), V0–V7 verification engine, pure `explainArtifact`, 1-hop delegated issuers, scoped approval gates, GC-safe TUF-style checkpoints, pure reducer, deterministic tree diff, streaming NDJSON bundle codec, and `@bedstone/core/tools.json` (17 tools, 72 `$defs`). |
-| `@bedstone/cloudflare` | Implemented | `BedstoneDO` (SQLite + FTS5 + R2 spillover), configurable `BedstoneResourceLimits` with 4-band hysteresis and typed `413`/`429`/`507` capacity refusals, separately authorized `GET /telemetry/proposal-activity` (`telemetry` scope), partial-hydration HTTP endpoints with ETag/304, atomic checkpoint signing (`GET /checkpoint`), stage gate status (`GET /stages/:digest/gates`), scoped `bst1` capability tokens, and transactional Claim-Check outbox emitter. |
-| [`@bedstone/rivet`](packages/rivet/README.md) | Implemented | `createBedstoneActor()` for Rivet Actors (`rivetkit`): the same HTTP API, capability tokens, approval gates, checkpoints, resource limits, and telemetry on per-actor SQLite + FTS5, plus typed actions, a pluggable `BedstoneBlobStore`, and optional realtime `bedstone:event` broadcasts. |
-| `@bedstone/cli` | Implemented | Offline-first Unix CLI with `--json` output for signing, inspecting, single-call `bedstone explain <digest-or-ref> --json`, delegated certificates, scoped approvals, bounded remote staging (`PUT /blobs`), promoting, policy management, exporting, and zero-network bundle + checkpoint pin verification. |
+| Package | What it is |
+| --- | --- |
+| [`@bedstone/core`](packages/core/README.md) | The protocol in TypeScript, without runtime dependencies: verify, explain, sync, and sign. Includes JSON Schemas for tools in `@bedstone/core/tools.json`. |
+| [`@bedstone/cloudflare`](packages/cloudflare/README.md) | A host for Cloudflare Workers: one SQLite Durable Object for each repository, with large blobs in R2 |
+| [`@bedstone/rivet`](packages/rivet/README.md) | The same host for Rivet Actors: the HTTP API, an action for each route, and realtime events |
+| [`@bedstone/cli`](packages/cli/README.md) | The `bedstone` command: local repositories, both hosts, and offline verification |
+| [`reference/rust-verifier/`](reference/rust-verifier/README.md) | An independent verifier in Rust, written from the specification alone |
 
-## Policy Separation
+[`specs/v0.3.md`](specs/v0.3.md) defines the protocol, and [`conformance/v0.3/`](conformance/v0.3/README.md) holds 1,065 test vectors for it. The TypeScript and Rust implementations share no code and pass every vector.
 
-Bedstone enforces a strict separation between two kinds of policy:
+## Quickstart
 
-- **Bedstone policy (repository authority, outside the file tree):** Signed `inception` and `policy` artifacts live outside the repository file tree (defaulting to `--ref policy` in the CLI so authority updates never clobber `main` or invalidate open stages). They govern per-repository signer membership, roles, 1-hop delegation authority, emergency revocation, scoped approval gates, checkpoint signers, protected refs, and quorum requirements. A `stage` artifact can never modify repository authority.
-- **Application / domain policy (versioned content, inside the file tree):** Application or domain policy documents live inside the file tree as normal versioned files. They are proposed via `stage` and promoted onto committed refs via `promote` under the repository's Bedstone policy.
-
-## Design Guarantees
-
-- **Zero external runtime dependencies in `@bedstone/core`** — pure strict TypeScript + standard `crypto.subtle`; runs identically on Node 24+, Bun, Cloudflare Workers, and browsers.
-- **No Effect** — explicit discriminated `Result<T, BedstoneError>` return values and plain-object ports (`{ clock, blobs, crypto, events }`).
-- **Parent-policy verification (V0–V7)** — every committed artifact and policy update is verified against the active policy lineage, preventing self-authorization.
-- **First-class staging vs. promotion** — ephemeral or delegated keys cannot advance committed refs; promotion requires an authorized promoter quorum (including WebAuthn `UV=1` and optional `deviceBoundOnly` `BE=0`).
-- **1-hop delegated issuers & monotonic emergency revocation** — designated issuers can mint attenuated, time-bounded Ed25519 delegation certificates (`delegated-ed25519`) for `stage`, `ticket_delta`, `note`, and `alert` without mutating repository policy; `emergencyRevocation` allows low-ceremony strictly monotonic revocation with anti-lockout guards.
-- **Per-repo scoped approval gates** — `policy.approvalGates` enforce per-scope, per-ref cryptographic approval quorums (with latest-decision-wins rejection semantics, optional WebAuthn `UV=1` / `BE=0`, and `distinctFromAuthor`) before fast-forward approval-backed promotion.
-- **GC-safe TUF-style checkpoints & optional per-ticket chaining** — `policy.checkpointPolicy` authorizes monotonic signed checkpoints over committed `refs` and permanent non-branch artifacts (`ticket_delta`, `note`, `alert`, `approval`), deliberately excluding GC-able unpromoted stages so `gcStages()` never breaks offline checkpoint verification. Consumers pin checkpoints locally (`bedstone verify --pin-file <path> --require-checkpoint`) to detect rollback, equivocation, and omission, and `ticket_delta` artifacts optionally chain via `prev_ticket_delta`.
-- **Deterministic `explain` & language-agnostic conformance suite (`conformance/v0.2/`)** — `bedstone explain <digest-or-ref> --json` (backed by pure `explainArtifact`) explains open stages, historical promotions/commits, and signed decisions (including GC'd targets) in one deterministic call. `conformance/v0.2/` ships 83 normative vectors across 53 fixtures so independent TypeScript, Rust, or Go implementations reach identical protocol conclusions.
-- **Host resource budgets & separately authorized observer telemetry (`@bedstone/cloudflare`)** — Configurable `BedstoneResourceLimits` protect busy Durable Objects with 4-band storage utilization hysteresis (`normal` / `elevated` / `constrained` / `critical` + `recoveryReserveBytes`), typed `413 PayloadTooLarge` / `429 RateLimited` / `507 CapacityExceeded` refusals distinct from protocol errors, indexed O(1) expiry alarms, and `SQLITE_FULL`-safe GC preserving replay tombstones. `GET /telemetry/proposal-activity` exposes bounded expiring time-bucket aggregates under a dedicated `telemetry` capability scope strictly outside signed history, bundles, checkpoints, and portable `explain`.
-
-## Quickstart (Offline)
+The packages are not on npm yet, so build them from this repository. You need Node.js 24 or later and pnpm.
 
 ```bash
-# 1. Initialize a signed repository with a local Ed25519 founding key
-bedstone init --rp-id bedstone.dev --allowed-origin https://bedstone.dev
+pnpm install && pnpm build
+alias bedstone="node --no-warnings $PWD/packages/cli/dist/bin.js"
+```
 
-# 2. Admit a staging key (authority updates default to --ref policy)
-bedstone policy admit --key-id builder --roles stage --generate
+Then create a repository, propose a change with one key, and land it with another:
 
-# 3. Stage file changes without advancing main, then promote onto main
-bedstone stage --from ./workspace --key builder --summary "Add release config"
-bedstone promote <stage_digest> --ref main --key founder
+```bash
+mkdir demo && cd demo
+bedstone init
+bedstone policy admit builder --roles stage --generate
 
-# 4. Export a deterministic NDJSON bundle and verify it completely offline
+echo '{"channel":"stable"}' > release.json
+bedstone stage --file release.json --key builder --summary "Add the release"
+bedstone promote <stage digest> --key founder
+
 bedstone export --out repo.ndjson
 bedstone verify repo.ndjson
 ```
 
-To bootstrap a remote `BedstoneDO` Worker, run `bedstone init` locally (it intentionally rejects `--remote`), submit the signed inception artifact to `POST /inception`, and pass `--remote <url>` on subsequent commands. Add `--require-checkpoint --pin-file <path>` on `bedstone verify` once `policy.checkpointPolicy` and a checkpoint signer are configured (see [bedstone.dev/deploy](https://bedstone.dev/deploy/)).
+`init` creates the key `founder`. Both keys are ML-DSA-65, the default. To work against a host instead, add `--remote <url>` and set `BEDSTONE_TOKEN`.
 
-## Write Complexity & Checkpoint Scaling
+## How it works
 
-Measured on a fixed 10-file tree in Cloudflare `workerd` across **0**, **1,000**, and **10,000** prior permanent non-branch artifacts (`note`, `approval`, `alert`, `ticket_delta`):
+Nine kinds of signed artifact make up a repository:
 
-- **O(1) incremental verification, `stage`, & non-checkpointed `promote` writes:** `verifyArtifactIncremental()` and `stage` writes stay O(1) in history length (**2–3 ms** `workerd` p50 across 0–10,000 prior permanent non-branch artifacts, checkpoint signing OFF or ON). Non-checkpointed `promote` uses O(1) `search_fts_keys` rowid cleanup (**63 SQLite rows read**, **3.0 ms** `workerd` p50 across 0–10,000 prior artifacts).
-- **O(N) permanent writes when host checkpoint signing is active:** When 1-of-1 host checkpoint signing is enabled, permanent writes (`promote`, `policy`, `commit`, `note`, `approval`, `alert`, `ticket_delta`) recompute `permanent_non_branch_digest` over the ordered permanent log (**4.0 ms** @ 0, **6.0 ms** @ 1k, **33.0 ms** @ 10k `workerd` p50). Run `pnpm bench:checkpoints` to reproduce.
+| Kind | Purpose |
+| --- | --- |
+| `inception` | Creates the repository. Its digest is the repository ID. |
+| `policy` | Replaces the rules: keys, roles, quorums, approval gates, and ref modes |
+| `commit` | Puts content on a ref directly, where the policy allows it |
+| `stage` | Proposes content for a ref without changing it |
+| `approval` | Approves or rejects a stage |
+| `promote` | Lands a stage on its ref |
+| `delegation` | Lets another key sign stages or records, within bounds and for a limited time |
+| `revocation` | Revokes keys and delegations, permanently |
+| `record` | Adds a signed statement about artifacts or anything else: a note, a tag, an alert, a receipt |
+
+- **Proposing and landing are separate.** A key that may only stage can never move a ref. Approval gates can require several approvers, a passkey, or someone other than the author.
+- **Authority lives outside the files.** A stage cannot change who may sign. Only a `policy` artifact can, under the quorum of the policy it replaces.
+- **History is permanent.** A correction is a new `record` that points at the old artifact. A host may discard only expired stages that nothing durable refers to, together with the approvals and ephemeral records on them.
+- **Large trees stay cheap to change.** A commit or stage can carry a `treeDelta` of the changed paths. Its `treeDigest` still covers the whole tree.
+- **One fingerprint for the state.** Two copies with the same `stateFingerprint` hold the same durable history in the same order. Collecting old stages does not change it.
+- **Delta sync.** A replica asks for what follows its last position and verifies what it adds.
+- **Expected failures are values.** Functions return `Result<T, BedstoneError>`. An invalid artifact, missing evidence, an algorithm the runtime lacks, and a host that refuses are four different outcomes.
+
+## Keys
+
+| Type | Use |
+| --- | --- |
+| `ml-dsa-65` | The default: post-quantum signatures (FIPS 204) |
+| `ecdsa-p384` | Classical keys that remain acceptable on their own for now |
+| `ecdsa-p256`, `ed25519` | Existing hardware and interoperability |
+| `webauthn-es256` | Passkeys |
+
+Each classical type can be paired with an ML-DSA-65 key as one hybrid key. `bedstone keygen` prints how long each choice stays acceptable under the NIST transition schedule as revised on December 30, 2026. That schedule is guidance. What a repository accepts is decided by its policy, with `allowedKeyTypes` and `allowedKeyTypesByKind`.
+
+Node.js 24 and Bun verify all five types. Cloudflare Workers need the `webcrypto_modern_algorithms` compatibility flag for ML-DSA-65.
 
 ## Development
 
-```bash
-pnpm install
-pnpm typecheck
-pnpm build
-
-# Test & cross-runtime parity suites
-pnpm test              # Node 24 Vitest (core + CLI)
-pnpm test:conformance  # 83 language-agnostic protocol conformance vectors (conformance/v0.2/)
-pnpm test:cli          # CLI tests only
-pnpm test:cloudflare   # Cloudflare Workers (workerd) Durable Object suite
-pnpm test:rivet        # Rivet Actors host against the real rivetkit engine
-pnpm test:bun          # Bun runtime tests + Node/Bun core & CLI byte-parity checks
-
-# Fuzzing, evaluations & benchmarks
-pnpm evals:typecheck   # Typecheck all fuzzers, benchmarks, and workload evals
-pnpm fuzz:smoke        # Quick smoke run across stateful, v0.2, mutation & 3-runtime differential fuzzers
-pnpm fuzz              # Full fuzzing suite (fuzz:stateful, fuzz:v02, fuzz:mutation, fuzz:diff)
-pnpm eval:workloads    # End-to-end Workloads A-D (catalog validation + 11-attack HTTP containment)
-pnpm bench:all         # Core + Workers microbenchmarks (bench, bench:workers)
-```
+| Command | What it checks |
+| --- | --- |
+| `pnpm typecheck` and `pnpm build` | All packages |
+| `pnpm test` | Core and the CLI on Node.js |
+| `pnpm test:bun` | Core and the CLI on Bun, and that both runtimes print the same bytes |
+| `pnpm test:conformance` | The conformance vectors |
+| `pnpm test:cloudflare` | The Cloudflare host in workerd, conformance vectors included |
+| `pnpm test:rivet` | The Rivet host on a real local engine |
+| `pnpm test:hosts` | The CLI against both hosts, which must give the same answers |
+| `pnpm pack:smoke` | The four packed packages, installed outside the repository |
+| `pnpm fuzz` and `pnpm bench` | See [`evals/`](evals/README.md) |
+| `cargo test --locked --manifest-path reference/rust-verifier/Cargo.toml` | The Rust verifier, conformance vectors included |
 
 ## Security
 
-See [SECURITY.md](SECURITY.md) for the threat model, explicit trust boundaries, and vulnerability reporting instructions.
+[SECURITY.md](SECURITY.md) describes what Bedstone protects against, what it does not, and how to report a vulnerability.
 
 ## Continuous Integration
 

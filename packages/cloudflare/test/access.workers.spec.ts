@@ -51,11 +51,13 @@ describe("access tokens", () => {
     const log = await newLog();
     const client = new Client("scopes");
     await client.follow(log);
+    const open = await log.stage();
+    await client.follow(log, 1);
     const body = await log.commitBody();
     const delegation = await log.make("delegation", await log.delegationBody());
     const samples: [string, Loose][] = [
       ["stage", await log.make("stage", await log.stageBody(), { by: "builder" })],
-      ["approve", await log.make("approval", log.approvalBody(log.heads.main), { by: "reviewer" })],
+      ["approve", await log.make("approval", log.approvalBody(open), { by: "reviewer" })],
       ["record", await log.make("record", log.recordBody(), { by: "auditor" })],
       ["promote", await log.make("commit", body)],
       ["promote", delegation],

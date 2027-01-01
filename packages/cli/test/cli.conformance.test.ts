@@ -34,9 +34,10 @@ function flags(options: Options): readonly string[] {
 const subjectOf = ({ digest, ref }: Input["subject"]): readonly string[] => (ref !== undefined ? ["--ref", ref] : [digest!]);
 
 /** The command line for a vector, or undefined when its input has no command line form. */
-const COMMANDS: Readonly<Record<string, (input: Input) => readonly string[] | undefined>> = {
-  explain: ({ subject, asOfMs, expectedId, bounds, source }) =>
-    typeof subject === "string" || source !== undefined
+const COMMANDS: Readonly<Record<string, (input: Input, expected: Vector["expected"]) => readonly string[] | undefined>> = {
+  // The command line works out the checkpoint member itself, so a malformed one cannot be given.
+  explain: ({ subject, asOfMs, expectedId, bounds, source, checkpoint }, { ok }) =>
+    typeof subject === "string" || source !== undefined || (checkpoint !== undefined && !ok)
       ? undefined
       : ["explain", ...subjectOf(subject), ...flags({ asOfMs: asOfMs as number, expectedId: expectedId as string | undefined, ...bounds })],
   timeline: ({ externalTarget, ...filter }) => {
@@ -80,7 +81,7 @@ describe("the conformance suite through the command line", () => {
     it(`prints the expected result of every ${category} vector that a command line can express`, async () => {
       let compared = 0;
       for (const { id, fixture, input, expected } of vectors.filter((vector) => vector.category === category)) {
-        const args = toArgs(input as unknown as Input);
+        const args = toArgs(input as unknown as Input, expected);
         if (!args) continue;
         const bundle = fileURLToPath(new URL(fixture, SUITE));
         const { json, stdout } = await work.run([...args, "--bundle", bundle, "--json"]);
