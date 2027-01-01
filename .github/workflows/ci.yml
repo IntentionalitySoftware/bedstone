@@ -92,6 +92,32 @@ jobs:
       - name: Test
         run: pnpm ${{ matrix.script }}
 
+  site:
+    name: Site (Astro build)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+          cache-dependency-path: site/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm --dir site install --frozen-lockfile
+
+      - name: Build, from the error codes, tool catalog, and vectors of this commit
+        run: pnpm --dir site build
+
+      - name: Publish the tool catalog of the package, byte for byte
+        run: cmp site/dist/schemas/tools-v0.3.json packages/core/tools.json
+
   rust:
     name: Rust reference verifier
     runs-on: ubuntu-latest

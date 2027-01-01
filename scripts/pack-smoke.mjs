@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import {
   mkdirSync,
   mkdtempSync,
@@ -10,8 +10,10 @@ import {
 } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
+const execFileAsync = promisify(execFile);
 const KEEP = process.argv.includes("--keep");
 const VERSION = "0.3.0";
 const WORK_DIR = process.env["BEDSTONE_PACK_SMOKE_DIR"] || "/tmp/bedstone-pack-smoke";
@@ -348,6 +350,78 @@ console.log(JSON.stringify({ ok: typeof FsBlobStore === "function" }));
   const explained = cli("explain", stage.digest, "--bundle", bundlePath, "--expected-id", repoId);
   assert(explained.schemaVersion === 2 && explained.status === "promoted", "explain failed");
 
+  // 4. The installed CLI where passing unit tests can share a wrong assumption: writers that overlap, a store that
+  //    must stay writable, a log whose tail was collected, and pages of checkpoints.
+  const failure = (...args) => {
+    try {
+      run(bedstoneBin, [...args, "--json"], { cwd: repoDir });
+    } catch (error) {
+      return JSON.parse(error.stdout).error;
+    }
+    throw new Error(`PACK SMOKE ASSERTION FAILED: bedstone ${args.join(" ")} must fail`);
+  };
+  const fixture = (name) => join(REPO_ROOT, "conformance/v0.3/fixtures", name);
+  const lastSeq = cli("inspect").lastSeq;
+
+  const WRITERS = 8;
+  const written = await Promise.all(
+    Array.from({ length: WRITERS }, (_, n) =>
+      execFileAsync(bedstoneBin, ["record", "--topic", "note", "--payload", JSON.stringify({ n }), "--json"], { cwd: repoDir }).then(
+        ({ stdout }) => JSON.parse(stdout).seq,
+      ),
+    ),
+  );
+  assert(
+    written.sort((a, b) => a - b).every((seq, at) => seq === lastSeq + 1 + at),
+    `overlapping writers must each get a position of their own, got ${written}`,
+  );
+  assert(cli("verify", ".").artifactCount === lastSeq + WRITERS, "the log of overlapping writers must verify");
+
+  const originLog = join(repoDir, ".bedstone", "log.ndjson");
+  const originBytes = readFileSync(originLog, "utf8");
+  for (const from of [["--bundle", bundlePath], ["--full", "--bundle", bundlePath]]) {
+    const refused = failure("sync", ...from);
+    assert(refused.code === "CliError" && refused.message.includes("--dir ./replica"), `sync into the origin must be refused, got ${refused.message}`);
+    assert(readFileSync(originLog, "utf8") === originBytes, "a refused sync must leave the log as it was");
+  }
+  assert(cli("record", "--topic", "note", "--payload", "{}").seq === lastSeq + WRITERS + 1, "the origin must stay writable after a refused sync");
+
+  const collected = fixture("sync-replica-at-3-collected.ndjson");
+  cli("sync", "--dir", "collected", "--bundle", collected);
+  for (const from of [["--bundle", collected], ["--dir", "collected"]]) {
+    for (const sinceSeq of [1, 3]) {
+      const delta = cli("export", ...from, "--since-seq", String(sinceSeq), "--out", join(consumerDir, "delta.ndjson"));
+      assert(delta.mode === "delta" && delta.toSeq === 3, `a delta of a log with a collected tail must end at seq 3, got ${delta.toSeq}`);
+    }
+    assert(failure("export", ...from, "--since-seq", "4", "--out", join(consumerDir, "delta.ndjson")).code === "CursorStale", "a cursor after the end is stale");
+  }
+
+  const signed = fixture("checkpoint-v1-to-v2-valid.ndjson");
+  cli("sync", "--dir", "signed", "--bundle", signed);
+  const versions = (...from) => {
+    const found = [];
+    for (let after = 0; after !== undefined; ) {
+      const page = cli("checkpoint", "--after-version", String(after), "--limit", "1", ...from);
+      assert(Array.isArray(page.checkpoints) && page.checkpoints.length <= 1, "checkpoint --after-version must print a page object");
+      found.push(...page.checkpoints.map(({ checkpoint }) => checkpoint.checkpointVersion));
+      after = page.nextAfterVersion;
+    }
+    return found.join();
+  };
+  assert(versions("--bundle", signed) === "2" && versions("--dir", "signed") === "2", "the pages of checkpoints must be the same from a bundle and a store");
+  for (const from of [["--bundle", signed], ["--dir", "signed"]]) {
+    const empty = JSON.stringify(cli("checkpoint", "--after-version", "2", ...from));
+    assert(empty === '{"checkpoints":[]}', `a page without checkpoints must be an object as well, got ${empty}`);
+  }
+  const bare = join(consumerDir, "bare.ndjson");
+  cli("export", "--bundle", signed, "--checkpoints-after", "2", "--out", bare);
+  cli("sync", "--dir", "signed", "--full", "--bundle", bare);
+  assert(versions("--dir", "signed") === "2", "sync --full must keep the checkpoints that still describe the log");
+  assert(cli("verify", "signed", "--require-checkpoint").checkpoint.checkpointVersion === 2, "the refreshed copy must still verify with its checkpoint");
+  const afterCheckpoint = join(consumerDir, "after-checkpoint.ndjson");
+  cli("export", "--bundle", signed, "--since-seq", "3", "--out", afterCheckpoint);
+  assert(!readFileSync(afterCheckpoint, "utf8").includes('"type":"checkpoint"'), "a delta from after the last checkpoint must carry none");
+
   console.log(
     JSON.stringify(
       {
@@ -357,6 +431,7 @@ console.log(JSON.stringify({ ok: typeof FsBlobStore === "function" }));
         hostsSmoke: hostsResult,
         cliSmoke: {
           repoId,
+          overlappingWriters: WRITERS,
           admittedKey: admitted.keyId,
           stageDigest: stage.digest,
           promoteDigest: promotion.digest,
