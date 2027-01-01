@@ -493,6 +493,11 @@ const bundleExample = `{"blobs":"all","fromSeq":0,"headStateFingerprint":"sha256
       </table>
     </div>
     <p style="margin-top: 20px;">
+      The status covers the head, the lifetime, and the gates. It does not look at revocation: a stage
+      whose author was revoked can still read <code>ready_to_promote</code>, and promoting it fails
+      with <code>KeyRevoked</code>.
+    </p>
+    <p style="margin-top: 20px;">
       For a promotion, <code>explain</code> reports the gates as they were met at that time. Nothing
       logged later changes that answer.
     </p>

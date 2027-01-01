@@ -169,7 +169,8 @@ bedstone policy admit ci-issuer-2 --roles steward --generate`;
     <h2>When a key is stolen</h2>
     <CodeBlock label="Contain it" code={compromiseCode} />
     <p style="margin-top: 20px;">
-      Open stages that the key signed can no longer land. What already landed stays valid history, so
+      Open stages that the key signed can no longer land, even where a listing still shows them as
+      <code>ready_to_promote</code>. What already landed stays valid history, so
       review it and replace what you do not trust with a new change. Hosts never delay a revocation
       for rate limits or quotas.
     </p>
