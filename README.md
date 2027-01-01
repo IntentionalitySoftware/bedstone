@@ -16,7 +16,7 @@ This is version 0.3. It does not read v0.2 repositories, bundles, or tokens.
 | [`@bedstone/cli`](packages/cli/README.md) | The `bedstone` command: local repositories, both hosts, and offline verification |
 | [`reference/rust-verifier/`](reference/rust-verifier/README.md) | An independent verifier in Rust, written from the specification alone |
 
-[`specs/v0.3.md`](specs/v0.3.md) defines the protocol, and [`conformance/v0.3/`](conformance/v0.3/README.md) holds 1,065 test vectors for it. The TypeScript and Rust implementations share no code and pass every vector.
+[`specs/v0.3.md`](specs/v0.3.md) defines the protocol, and [`conformance/v0.3/`](conformance/v0.3/README.md) holds 1,070 test vectors for it. The TypeScript and Rust implementations share no code and pass every vector.
 
 ## Quickstart
 

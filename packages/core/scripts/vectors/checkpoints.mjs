@@ -197,17 +197,25 @@ export async function syncVectors(suite) {
   assert.deepEqual(answers[0]?.reads, answers[1]?.reads);
 
   /** An `export` vector: the artifact records of the delta after `sinceSeq` have exactly these digests, in this order. */
-  const exported = async (id, description, whole, sinceSeq, digests) =>
+  const exported = async (id, description, whole, sinceSeq, digests, mode = "delta") =>
     suite.add(id, "export", description, {
       fixture: await suite.log(id, whole, { logId }),
       input: { sinceSeq },
-      expect: { bundle: (lines) => assert.deepEqual(lines.trimEnd().split("\n").slice(1, -1).map((line) => JSON.parse(line).digest), digests) },
+      expect: {
+        bundle: (lines) => {
+          const [header, ...records] = lines.trimEnd().split("\n").map((line) => JSON.parse(line));
+          assert.equal(header.mode, mode);
+          assert.deepEqual(records.slice(0, -1).map(({ digest }) => digest), digests);
+        },
+      },
     });
   const aside = await split.stage({ summary: "aside" });
   await split.reject(aside, { by: "deputy" });
   await split.record();
   await exported("export-prerequisite-rejection-of-open-stage", "An approval after the cursor brings its open stage, and every earlier decision on and ephemeral record of that stage", split.upTo(5), 4, [disputed, no, remark, yes]);
   await exported("export-leaves-out-untouched-stage", "An open stage that nothing after the cursor names is not a prerequisite, and neither is its rejection", split, 7, [split.entries.at(-1).digest]);
+  await suite.verify("neg-verify-expected-id-malformed", "expectedId is not a repository ID, so it is not this one", split, "DigestMismatch", { input: { expectedId: "main" } });
+  await exported("export-since-seq-0", "A cursor of 0 is before every artifact, so the answer is a full bundle", split, 0, split.entries.map(({ digest }) => digest), "full");
   const woven = await base(kit, WITNESSED);
   const [left, right] = [await woven.stage({ summary: "left" }), await woven.stage({ summary: "right" }), await woven.stage({ summary: "lone" })];
   const against = await woven.reject(left, { scope: "security" });

@@ -104,6 +104,7 @@ export async function changesVectors(suite) {
   await changes("changes-without-blobs", "The two commits without blobs", from, to, (result) =>
     result.truncated === false && result.evidenceGaps.length === 4 && result.changes.every(({ omittedReason }) => omittedReason === "blob_unavailable"), { blobs: "none" });
   await changes("neg-changes-unknown-digest", "An artifact that carries no tree against a digest that is not in the log", record, "ab".repeat(32), "NotFound");
+  await changes("neg-changes-malformed-digest", "A digest in upper case, which resolves to nothing", from, to.toUpperCase(), "NotFound");
   await changes("neg-changes-not-content", "A log commit against a record", entry, record, "InvalidManifest");
   await changes("neg-changes-log-artifact", "A tree artifact against a log artifact", to, entry, "RefModeMismatch");
   await changes("neg-changes-bad-bounds", "maxChanges of 0 and a digest that is not in the log", "ab".repeat(32), to, "InvalidManifest", { bounds: { maxChanges: 0 } });
@@ -146,6 +147,7 @@ export async function diffVectors(suite) {
   await diff("neg-diff-mixed-modes", "A tree artifact against a log artifact", commit, one, "RefModeMismatch");
   await diff("neg-diff-log-not-ancestor", "A log commit against an earlier one", two, one, "BindingMismatch");
   await diff("neg-diff-unknown-digest", "A digest that is not in the log", commit, "ab".repeat(32), "NotFound");
+  await diff("neg-diff-malformed-digest", "The name of a ref in place of a digest", commit, "main", "NotFound");
   await diff("neg-diff-not-content", "An approval", commit, approval, "InvalidManifest");
   await diff("neg-diff-max-entries-0", "maxEntries of 0", one, two, "InvalidManifest", { maxEntries: 0 });
 }

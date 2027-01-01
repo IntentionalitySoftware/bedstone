@@ -146,11 +146,12 @@ export function createEvaluator(core, load) {
 
     async export({ fixture, input: { sinceSeq } }) {
       const { bundle, state } = await open(fixture);
-      const base = core.stateFingerprintAt(state, sinceSeq);
-      if (!base.ok) return failure(base.error);
-      const { stateFingerprint: baseStateFingerprint } = base.value;
       const { logId } = bundle.header;
-      return outcome(await core.encodeBundle(state, { logId, sinceSeq, baseStateFingerprint, blobs: "none" }), (text) => ({ bundle: text }));
+      const encode = async (cursor) => outcome(await core.encodeBundle(state, { logId, ...cursor, blobs: "none" }), (text) => ({ bundle: text }));
+      // Position 0 is before every artifact, so what follows it is the whole log (§16.6).
+      if (sinceSeq === 0) return encode({});
+      const base = core.stateFingerprintAt(state, sinceSeq);
+      return base.ok ? encode({ sinceSeq, baseStateFingerprint: base.value.stateFingerprint }) : failure(base.error);
     },
 
     async timeline({ fixture, input }) {

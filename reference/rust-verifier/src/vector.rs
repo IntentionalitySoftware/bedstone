@@ -13,7 +13,7 @@ use crate::checkpoint::{CheckpointOptions, Pin, verify_checkpoint};
 use crate::crypto::{KeyType, PublicKey, decode_b64u};
 use crate::error::{Code, Result, ensure, err, valid};
 use crate::explain::{CheckpointStatus, ExplainInput, explain};
-use crate::fields::{Fields, is_digest, is_fingerprint, is_log_id, is_repo_id};
+use crate::fields::{Fields, is_digest, is_fingerprint, is_log_id};
 use crate::gates::evaluate_stage_gates;
 use crate::history::{blame, diff};
 use crate::json::MAX_SAFE_INTEGER;
@@ -88,6 +88,11 @@ fn shape(outcome: Result<Value>) -> Value {
             value
         },
     )
+}
+
+/// For an argument that only has to match something. Text of another form then matches nothing.
+fn any(_: &str) -> bool {
+    true
 }
 
 fn text<'a>(input: &'a Value, name: &str, check: fn(&str) -> bool) -> Result<&'a str> {
@@ -192,7 +197,7 @@ fn crypto(input: &Value) -> Result<Value> {
 fn verify(bytes: &[u8], input: &Value) -> Result<Value> {
     let pin = pin(input)?;
     let options = VerifyOptions {
-        expected_id: opt_text(input, "expectedId", is_repo_id)?,
+        expected_id: opt_text(input, "expectedId", any)?,
         verify_blobs: input["verifyBlobs"] == true,
         require_checkpoint: input["requireCheckpoint"] == true,
         pin: pin.as_ref(),
@@ -325,17 +330,11 @@ fn reader(category: &str) -> std::result::Result<Reader, HarnessError> {
         "fingerprint" => |_, state, input| Ok(at_position(state, input)?.fingerprint().to_json()),
         "timeline" => |_, state, input| timeline(state, input),
         "diff" => |_, state, input| {
-            let (from, to) = (
-                text(input, "from", is_digest)?,
-                text(input, "to", is_digest)?,
-            );
+            let (from, to) = (text(input, "from", any)?, text(input, "to", any)?);
             diff(state, from, to, input.get("bounds"))
         },
         "changes" => |blobs, state, input| {
-            let (from, to) = (
-                text(input, "from", is_digest)?,
-                text(input, "to", is_digest)?,
-            );
+            let (from, to) = (text(input, "from", any)?, text(input, "to", any)?);
             changes(state, from, to, input.get("bounds"), blobs)
         },
         "blame" => |_, state, input| {
@@ -360,7 +359,7 @@ fn read(category: &str, evaluate: Reader, bytes: &[u8], input: &Value) -> Result
     let bundle = Bundle::decode(bytes)?;
     let options = Options {
         blobs: None,
-        expected_id: opt_text(input, "expectedId", is_repo_id)?
+        expected_id: opt_text(input, "expectedId", any)?
             .filter(|_| !matches!(category, "explain" | "timeline")),
     };
     let state = verify_repository(&bundle.artifacts, options)?;
@@ -392,7 +391,7 @@ fn explain_request(blobs: Option<&Blobs>, state: &State, input: &Value) -> Resul
                 matches!(s, "local" | "bundle" | "remote")
             })?
             .unwrap_or("bundle"),
-            expected_id: opt_text(input, "expectedId", is_repo_id)?,
+            expected_id: opt_text(input, "expectedId", any)?,
             checkpoint: input
                 .get("checkpoint")
                 .map(CheckpointStatus::parse)
@@ -421,7 +420,7 @@ fn replay(bytes: Option<&[u8]>, input: &Value) -> Result<Value> {
     let now = opt_integer(input, "nowMs")?;
     let options = Options {
         blobs: (input["verifyBlobs"] == true).then_some(&blobs),
-        expected_id: opt_text(input, "expectedId", is_repo_id)?,
+        expected_id: opt_text(input, "expectedId", any)?,
     };
     let mut results = Vec::new();
     for artifact in input["artifacts"].as_array().into_iter().flatten() {

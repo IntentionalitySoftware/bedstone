@@ -40,6 +40,7 @@ async function lifecycleVectors(suite, explain) {
   for (const [name, description] of [["gated", "A policy adds a gate after the stage"], ["blocked", "The same log, as a host exports it after it refused a promotion"], ["blocked-gc", "The same log after a collection that had nothing to collect"]]) await lifecycle(name, description, log);
   await explain("explain-gated", "The stage after the gate was added", log, stage, { ...open("awaiting_approval", REQUEST), gates: [{ scope: "security", required: 1, achieved: 0, distinctFromAuthor: true }] }, { name: "gated" });
   await explain("neg-explain-expected-id-mismatch", "expectedId names another repository", log, stage, "DigestMismatch", { name: "gated", expectedId: `bedstone:${"0".repeat(64)}` });
+  await explain("neg-explain-expected-id-malformed", "expectedId is not a repository ID, so it is not this one", log, stage, "DigestMismatch", { name: "gated", expectedId: "main" });
   await explain("explain-expected-id-matched", "expectedId names this repository", log, stage, { basis: { expectedIdMatched: true } }, { name: "gated", expectedId: log.repoId });
 
   const rejected = log.clone();

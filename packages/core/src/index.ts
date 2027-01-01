@@ -189,6 +189,7 @@ export {
 } from "./explain.js";
 export {
   changes,
+  DEFAULT_CHANGE_BOUNDS,
   type Change,
   type ChangeBounds,
   type EvidenceGap,

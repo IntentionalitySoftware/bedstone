@@ -1,4 +1,3 @@
-const STRING = /"[^"\\\u0000-\u001f]*(?:\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})[^"\\\u0000-\u001f]*)*"/y;
 const SCALAR = /true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
 const WHITESPACE = /[ \t\r\n]*/y;
 const DECIMAL = /^-?(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/;
@@ -9,6 +8,29 @@ export interface JsonInspection {
   readonly depth: number;
   /** True when parsing keeps everything the text says (§19.4 rule 9). */
   readonly lossless: boolean;
+}
+
+const HEX4 = /^[0-9a-fA-F]{4}$/;
+
+/**
+ * Where the string that opens at `start` ends, after its closing quote, or undefined when it is not a JSON string. A
+ * loop and not one regular expression: a file can hold millions of escapes, and each would take a frame of the stack.
+ */
+function endOfString(text: string, start: number): number | undefined {
+  for (let at = start + 1; at < text.length; at++) {
+    const code = text.charCodeAt(at);
+    if (code === 0x22) return at + 1;
+    if (code < 0x20) return undefined;
+    if (code !== 0x5c) continue;
+    at++;
+    if (text[at] === "u") {
+      if (!HEX4.test(text.slice(at + 1, at + 5))) return undefined;
+      at += 4;
+    } else if (at >= text.length || !'"\\/bfnrt'.includes(text[at]!)) {
+      return undefined;
+    }
+  }
+  return undefined;
 }
 
 /** Reduces a number token to a form that is equal exactly when the unsigned decimal values are. */
@@ -46,9 +68,10 @@ export function inspectJson(text: string): JsonInspection | undefined {
     return token;
   };
   const takeString = (): string | undefined => {
-    const token = take(STRING);
-    if (token === undefined) return undefined;
-    const value = JSON.parse(token) as string;
+    const end = text[position] === '"' ? endOfString(text, position) : undefined;
+    if (end === undefined) return undefined;
+    const value = JSON.parse(text.slice(position, end)) as string;
+    position = end;
     if (LONE_SURROGATE.test(value)) lossless = false;
     return value;
   };

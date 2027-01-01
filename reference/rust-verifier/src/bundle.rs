@@ -291,7 +291,7 @@ impl Decoder {
 #[derive(Clone, Copy, Default)]
 pub struct ExportOptions<'a> {
     pub log_id: &'a str,
-    /// The cursor a delta starts after. Absent for a full bundle.
+    /// The cursor a delta starts after. Absent, or 0, for a full bundle (§16.6).
     pub since_seq: Option<u64>,
     /// Writes every blob the exported artifacts name.
     pub blobs: Option<&'a Blobs>,
@@ -307,7 +307,12 @@ pub fn export(state: &State, options: ExportOptions<'_>) -> Result<String> {
         Code::CursorStale,
         "the cursor is ahead of the log",
     )?;
-    let base = options.since_seq.map(|seq| state.at_seq(seq));
+    let base = (from_seq > 0).then(|| state.at_seq(from_seq));
+    ensure(
+        !base.as_ref().is_some_and(State::is_empty),
+        Code::CursorStale,
+        "the cursor precedes the repository",
+    )?;
     let wanted = base.as_ref().map(|base| prerequisites(state, base));
     let artifacts: Vec<_> = state
         .entries()

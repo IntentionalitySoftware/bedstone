@@ -19,14 +19,15 @@ export interface ChangeBounds {
   readonly maxTextPatchBytes: number;
 }
 
-const DEFAULT_BOUNDS: ChangeBounds = { maxChanges: 256, maxJsonBytes: 65_536, maxTextPatchBytes: 16_384 };
+/** What `changes` and `explainArtifact` use for a bound that is not given (§19.1). */
+export const DEFAULT_CHANGE_BOUNDS: ChangeBounds = { maxChanges: 256, maxJsonBytes: 65_536, maxTextPatchBytes: 16_384 };
 const boundsShape = object({}, { maxChanges: integer(1), maxJsonBytes: integer(1), maxTextPatchBytes: integer(1) });
 
 /** Checks the bounds of §19.1 and fills in their defaults. */
 export function changeBounds(bounds: Partial<ChangeBounds> = {}): Result<ChangeBounds, PlainError> {
   const given = defined(bounds);
   const malformed = boundsShape(given, "bounds");
-  return malformed ? err(invalid(malformed.message, malformed.path)) : ok({ ...DEFAULT_BOUNDS, ...given });
+  return malformed ? err(invalid(malformed.message, malformed.path)) : ok({ ...DEFAULT_CHANGE_BOUNDS, ...given });
 }
 
 /** One difference in one file (§19.4). */
@@ -192,7 +193,7 @@ export async function describeChanges(
     const nowSide: Side = { entry: now, text: now && texts.at(-1) };
     const details = (isJson ? compareJson(oldSide, nowSide, bounds) : undefined) ?? compareText(oldSide, nowSide, bounds);
     const room = bounds.maxChanges - changes.length;
-    changes.push(...details.slice(0, room).map((detail) => ({ path, ...sides, ...detail })));
+    for (const detail of details.slice(0, room)) changes.push({ path, ...sides, ...detail });
     truncated ||= details === OVERSIZED || details.length > room;
   }
   return ok({ changes, evidenceGaps, truncated });

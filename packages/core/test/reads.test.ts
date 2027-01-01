@@ -93,6 +93,23 @@ describe("buildIntegratedStage", () => {
   });
 });
 
+describe("changes of a large JSON file", () => {
+  it("reads a string with millions of escapes, which no stack holds one frame for", async () => {
+    const escapes = 4_000_000;
+    const log = await base();
+    const before = await log.commit({ files: { "a.json": '"a"', "b.json": "1", "c.json": "1" } });
+    const after = await log.commit({
+      files: { "a.json": `"${"\\n".repeat(escapes)}"`, "b.json": `"${"\\u0041".repeat(1000)}\\x"`, "c.json": `"${"\\\\".repeat(1000)}` },
+    });
+    const bounds = { maxJsonBytes: 16 * 1024 * 1024 };
+    const { changes } = must(await core.changes(await kit.stateOf(log), before, after, { bounds, blobs: log.blobs }));
+    expect(changes).toMatchObject([{ path: "a.json", pointer: "", before: "a" }, { path: "b.json" }, { path: "c.json" }]);
+    expect((changes[0] as { after: string }).after).toBe("\n".repeat(escapes));
+    // Neither of the others is JSON, so each is compared as text.
+    for (const change of changes.slice(1)) expect(change).toHaveProperty("patch");
+  });
+});
+
 describe("members set to undefined", () => {
   it("are absent from the options of a read", async () => {
     const log = await base();

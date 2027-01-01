@@ -1108,7 +1108,7 @@ class Scenario {
         this.invariant("a delta can be cut from any cursor", false, { seq, error: delta.error });
         continue;
       }
-      if (seq <= origin.log.at(-1).seq) await this.ask("export", { bundle: await this.bundle(origin, { blobs: "none" }), input: { sinceSeq: seq } });
+      if (seq <= origin.log.at(-1).seq) await this.ask("export", { bundle: await this.bundle(origin, { blobs: "none" }), input: { sinceSeq: r.chance(0.9) ? seq : 0 } });
       const bare = await this.bundle(held, { toSeq: seq, blobs: "none" });
       const plain = must(await core.encodeBundle(origin, { logId, toSeq: last, sinceSeq: seq, baseStateFingerprint: core.computeStateFingerprint(held).stateFingerprint, blobs: log.blobs }));
       await this.equivalence({ origin, delta: plain, base: bare, seq });
