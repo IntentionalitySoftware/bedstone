@@ -1370,6 +1370,11 @@ describe("Security Review #2 Regressions (@bedstone/cloudflare, BEDS-11)", () =>
     const repoKey = "reg2-m5-inline-pin";
     const t0 = Date.now() - 60_000;
     const repo = await setupRepo(repoKey, t0, ["read", "stage", "append", "promote"], 600_000);
+    // s1 is already expired, so its alarm is due in one second and on a slow machine would collect it before s2 arrives.
+    const disableScheduledGc = (instance: any) => {
+      instance.alarm = async () => {};
+    };
+    await runInDurableObject(repo.stub, disableScheduledGc);
 
     const shared = await makeTreeWithBlobs({ "a-shared.md": "shared inline blob protected across concurrent GC" });
     const sharedSha = shared.tree["a-shared.md"]!.sha256;
@@ -1545,6 +1550,7 @@ describe("Security Review #2 Regressions (@bedstone/cloudflare, BEDS-11)", () =>
     // (c) Re-check inside transactionSync: if an inline blob vanishes after verification before commit, fail closed with 422
     const repoKey2 = "reg2-m5-fail-closed";
     const repo2 = await setupRepo(repoKey2, t0, ["read", "stage", "append", "promote"], 600_000);
+    await runInDurableObject(repo2.stub, disableScheduledGc);
     const vanishBytes = new TextEncoder().encode("inline blob deleted between verify and transactionSync");
     const putVanish = await repo2.stub.putBlob({ bytes: vanishBytes, token: repo2.agentToken });
     expect(putVanish.ok).toBe(true);
