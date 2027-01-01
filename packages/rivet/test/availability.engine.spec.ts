@@ -122,7 +122,8 @@ describe("transaction queue", () => {
         fillQueue: (c) => {
           const { host } = c.vars;
           const keepWaiting = async () => {
-            while (isFlooded) await host.sql.transaction("held", () => sleep(5));
+            // Another transaction can take the place of one of these, which then tries again.
+            while (isFlooded) await host.sql.transaction("held", () => sleep(5)).catch(() => sleep(1));
           };
           for (let i = 0; i < 65; i++) void keepWaiting();
           // Statements outside transactions wait as well, so this asks for a transaction directly.
